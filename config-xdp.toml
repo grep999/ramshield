@@ -62,6 +62,8 @@ enabled = false
 interface = "lo"
 mode = "skb"
 
+# DEV/TEST ONLY: mesh enabled with hardcoded, publicly known keys.
+# Never deploy this file; generate unique per-peer keys for any real node.
 [mesh]
 enabled = true
 peers = ["127.0.0.1:7900"]

@@ -6,7 +6,7 @@ announce/withdraw integration.
 
 ## Current status
 
-The crate is implemented and tested but **not production-ready** and not enabled by default. It is a substantial BGP speaker library. At HEAD `a85a4d0d` it had wire defects preventing interoperability with a standards-compliant peer: OPEN length, FlowSpec NLRI length, FlowSpec next-hop length, ORIGIN/AS_PATH, MP_REACH flags, zero-ID NOTIFICATION, KEEPALIVE length, and discard T-bit. Those defects are fixed in the local worktree; see `BGP_IMPLEMENTATION_RESEARCH_2026-11-26.md` for exact file:line evidence and reproduction.
+The crate is implemented and tested but **not production-ready** and not enabled by default. It is a substantial BGP speaker library. At `a85a4d0d` it had wire defects preventing interoperability with a standards-compliant peer: OPEN length, FlowSpec NLRI length, FlowSpec next-hop length, ORIGIN/AS_PATH, MP_REACH flags, zero-ID NOTIFICATION, KEEPALIVE length, and discard T-bit. Those defects are fixed in `4cb692d8`; see `BGP_IMPLEMENTATION_RESEARCH_2026-11-26.md` for exact file:line evidence and reproduction.
 
 Implemented on the current tree:
 
@@ -18,10 +18,10 @@ Implemented on the current tree:
   pipe), Schmitt trigger hysteresis, and saturation detection. This is the only live BGP path.
 - `ramshield-metrics`: BGP session state, announce/withdraw counts, HMAC
   failures, FSM flaps, and last error exposed in Prometheus output. These series are not incremented by current code.
-- Tests: 13 unit/integration tests + 8 fault injection tests (FSM convergence,
-  HMAC tamper rejection, header validation, Schmitt trigger, config redaction).
+- Tests: 46 unit + 14 integration + 8 fault injection tests (FSM convergence,
+  HMAC tamper rejection, header validation, Schmitt trigger, config redaction) = 71, all passing at `4cb692d8`.
 
-Current implementation is not a production candidate. The remaining gaps include the P0 wire defects, hold-time negotiation, UPDATE receive handling, live-path metrics, and explicit owner decisions.
+Current implementation is not a production candidate. The remaining gaps include full RFC 7606 treat-as-withdraw/RIB, hold-time negotiation, UPDATE receive handling, live-path metrics, and explicit owner decisions.
 
 ## Boundaries
 

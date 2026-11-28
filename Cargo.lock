@@ -1327,6 +1327,7 @@ dependencies = [
  "bytes",
  "hex",
  "hmac",
+ "ramshield-bgp-intel",
  "ramshield-metrics",
  "ramshield-types",
  "serde",
@@ -1337,6 +1338,10 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
 ]
+
+[[package]]
+name = "ramshield-bgp-intel"
+version = "0.1.0"
 
 [[package]]
 name = "ramshield-cgnat"

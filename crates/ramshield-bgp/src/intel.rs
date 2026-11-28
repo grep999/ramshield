@@ -1,0 +1,98 @@
+//! Adapter from PSF decisions to BGP wire bytes.
+//!
+//! RTBH /32 and explicit FlowSpec rules are mapped. FlowSpec is never
+//! inferred from a target node; the caller supplies an authorized rule.
+
+use crate::flowspec::FlowSpecNLRI;
+use crate::{BgpError, Result, announce_rtbh};
+use ramshield_bgp_intel::{ActionKind, Decision, Field, Intent};
+use std::net::IpAddr;
+
+/// Explicit FlowSpec rule. The adapter never infers ports or prefix from a
+/// target node; the caller supplies the authorized rule.
+#[derive(Debug, Clone, Copy)]
+pub struct FlowRule<'a> {
+    pub dest_prefix: &'a str,
+    /// Empty means a dest-prefix-only FlowSpec; otherwise UDP source ports.
+    pub ports: &'a [u16],
+}
+
+/// Map an explicit FlowSpec rule to an NLRI. The decision/intent must match
+/// and the intent must be unexpired.
+pub fn to_flowspec(
+    rule: &FlowRule<'_>,
+    decision: &Decision,
+    intent: &Intent,
+    now: u64,
+) -> Result<Option<Vec<u8>>> {
+    if intent.is_expired(now) {
+        return Err(BgpError::Session("FlowSpec intent expired".into()));
+    }
+    if !intent.matches(decision) {
+        return Err(BgpError::Session("FlowSpec intent mismatch".into()));
+    }
+    let Some(action) = &decision.action else {
+        return Ok(None);
+    };
+    if action.kind != ActionKind::Flowspec {
+        return Ok(None);
+    }
+    let nlri = if rule.ports.is_empty() {
+        FlowSpecNLRI::rtbh_flowspec(rule.dest_prefix)?
+    } else {
+        FlowSpecNLRI::udp_reflection(rule.dest_prefix, rule.ports)?
+    };
+    Ok(Some(nlri.encode()?))
+}
+
+/// Map a decision to an RTBH UPDATE. Returns `Ok(None)` when the decision
+/// is not an authorized RTBH action. An expired or mismatched intent is an
+/// error; the adapter never emits without a valid intent.
+pub fn to_rtbh(
+    field: &Field,
+    decision: &Decision,
+    intent: &Intent,
+    local_asn: u16,
+    peer_asn: u16,
+    now: u64,
+) -> Result<Option<Vec<u8>>> {
+    if intent.is_expired(now) {
+        return Err(BgpError::Session("RTBH intent expired".into()));
+    }
+    if !intent.matches(decision) {
+        return Err(BgpError::Session("RTBH intent mismatch".into()));
+    }
+    let Some(action) = &decision.action else {
+        return Ok(None);
+    };
+    if action.kind != ActionKind::Rtbh {
+        return Ok(None);
+    }
+    let Some(target) = action.target else {
+        return Ok(None);
+    };
+    let node = field
+        .nodes
+        .get(target)
+        .ok_or_else(|| BgpError::Session("RTBH target node missing".into()))?;
+    let (ip, len) = match node.prefix.split_once('/') {
+        Some((ip, len)) => (
+            ip,
+            len.parse::<u8>()
+                .map_err(|_| BgpError::Session(format!("bad RTBH prefix length: {len}")))?,
+        ),
+        None => (node.prefix.as_str(), 32),
+    };
+    if len != 32 {
+        return Err(BgpError::Session(format!(
+            "RTBH adapter requires /32, got /{len}"
+        )));
+    }
+    let addr: IpAddr = ip
+        .parse()
+        .map_err(|_| BgpError::Session(format!("bad RTBH address: {ip}")))?;
+    let IpAddr::V4(v4) = addr else {
+        return Err(BgpError::Session("RTBH adapter is IPv4-only".into()));
+    };
+    Ok(Some(announce_rtbh(&v4.to_string(), local_asn, peer_asn)?))
+}

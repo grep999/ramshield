@@ -13,6 +13,7 @@ pub mod config;
 pub mod controller;
 pub mod flowspec;
 pub mod fsm;
+pub mod intel;
 pub mod messages;
 pub mod rtbh;
 pub mod session;

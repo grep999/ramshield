@@ -1134,26 +1134,27 @@ impl MeshHandle {
             if messages.len() > MAX_RECOVERY_FRAMES {
                 return (false, None);
             }
-            let frames = messages
-                .into_iter()
-                .enumerate()
-                .map(|(index, message)| {
-                    let (blocks, unblocks) = match message {
-                        MeshMessage::Sync { blocks, unblocks } => (blocks, unblocks),
-                        _ => unreachable!("chunk_sync only returns Sync"),
-                    };
-                    WireMessage::Recovery(RecoveryWireMessage::Frame {
-                        generation: ctx.generation,
-                        recovery_id: ctx.recovery_id,
-                        boundary_lsn: ctx.boundary_lsn,
-                        snapshot_digest: digest.clone(),
-                        frame_index: index as u32,
-                        frame_count,
-                        blocks,
-                        unblocks,
-                    })
-                })
-                .collect::<Vec<_>>();
+            let mut frames = Vec::with_capacity(messages.len());
+            for (index, message) in messages.into_iter().enumerate() {
+                // `panic = "abort"` in release: never panic on a variant mismatch.
+                let MeshMessage::Sync { blocks, unblocks } = message else {
+                    warn!(peer = %peer, "chunk_sync produced non-Sync message; aborting recovery send");
+                    return (false, None);
+                };
+                let Ok(frame_index) = u32::try_from(index) else {
+                    return (false, None);
+                };
+                frames.push(WireMessage::Recovery(RecoveryWireMessage::Frame {
+                    generation: ctx.generation,
+                    recovery_id: ctx.recovery_id,
+                    boundary_lsn: ctx.boundary_lsn,
+                    snapshot_digest: digest.clone(),
+                    frame_index,
+                    frame_count,
+                    blocks,
+                    unblocks,
+                }));
+            }
             (frames, Some((ctx.clone(), digest, frame_count)))
         } else {
             (

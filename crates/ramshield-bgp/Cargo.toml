@@ -17,3 +17,4 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 ramshield-types = { path = "../ramshield-types" }
 ramshield-metrics = { path = "../ramshield-metrics" }
+ramshield-bgp-intel = { path = "../ramshield-bgp-intel" }

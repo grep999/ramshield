@@ -1,7 +1,7 @@
 # RamShield BGP implementation research
 
 Date: 2026-11-26
-Branch / HEAD: `master` @ `a85a4d0d06d5de6890d93519cffecc1620b9b91b`
+Branch / HEAD: `master` @ `a85a4d0d06d5de6890d93519cffecc1620b9b91b` (findings verified there; fixes since landed as `4cb692d8`)
 Scope: `crates/ramshield-bgp`, its root-daemon relationship, checked-in BGP docs, and the standards/operator requirements for a DDoS-signaling speaker.
 Method: source read of every BGP module and test, live wire probes against a local TCP listener, RFC text checks, and vendor documentation comparison. No master code was changed for this report.
 
@@ -33,15 +33,15 @@ A verified patch fixing all three, plus focused regression tests, is at:
 
 `/home/m/.hermes/profiles/ramshield/cache/bgp_research_p0_patch.diff`
 
-It is applied to the local `master` worktree for verification only; it is not committed or pushed.
+The patch is now committed as `4cb692d8` ("fix(bgp): harden wire encoding and session validation") and pushed to `origin/master`; the copy at `/home/m/.hermes/profiles/ramshield/cache/bgp_research_p0_patch.diff` is the pre-commit P0-only artifact.
 
 Scratch verification after the patch:
 
-- `cargo test -p ramshield-bgp --all-targets` — PASS: 36 lib + 8 fault + 14 integration + 1 length + 1 UPDATE + 1 OPEN = 61 tests (re-verified 2026-11-26 on clean `a85a4d0d` worktree, exit 0).
+- `cargo test -p ramshield-bgp --all-targets` — PASS: 46 lib + 8 fault + 14 integration + 1 length + 1 UPDATE + 1 OPEN = 71 tests (re-verified 2026-11-26 on `4cb692d8`, exit 0).
 - `cargo clippy -p ramshield-bgp --all-targets -- -D warnings` — PASS.
 - `git diff --check` — PASS.
 
-The patch is not applied to `master` and was not pushed.
+The patch is applied to `master` as `4cb692d8` and pushed.
 
 ## P1 findings (correctness / operability)
 

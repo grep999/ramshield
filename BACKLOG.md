@@ -1,10 +1,12 @@
 # RamShield Production-Essential Audit Backlog
 
-**Target branch:** `master` · **Assessed at:** `2c225d57` · **master HEAD:** `2c225d57`
+**Target branch:** `master` · **Assessed at:** `2c225d57` · **master HEAD at assessment:** `2c225d57`
 
 **Status note:** the row assessments below were rebuilt against `2c225d57`
 (2026-11-08). The 0.6.0 release commits and subsequent remediation landed on
-master through `2c225d57`. Revalidate each row against the current HEAD before
+master through `2c225d57`. Rows have NOT been revalidated against `4cb692d8` (BGP wire-hardening
+commits `a85a4d0d`, `5de0af53`, `35d4dbf0`, `eb2fb455`, `4cb692d8` post-date
+this assessment). Revalidate each row against the current HEAD before
 acting; treat the text below as the audit-era ledger, not current truth.
 
 **CI on `2adc966`:** CI 39587482510 · Review Pipeline 39587482567 · lint-no-unwrap 39587482557 · Subnet Stress Pin 39587482512 — all success. Local 14-gate run on the same tree: 14/14 EXIT=0, 1858 passed / 0 failed / 42 ignored.
