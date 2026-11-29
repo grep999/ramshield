@@ -2240,9 +2240,33 @@ async fn incoming_mesh_mutation_must_match_command_ip_and_action() {
     ));
 
     for invalid in [
-        PendingMeshMutation::Block { ip: target, node_id: 0, incarnation, counter: 1, created_at_ms: 1, expires_at_ms: None, tier: 2 },
-        PendingMeshMutation::Block { ip: target, node_id: 88, incarnation, counter: 0, created_at_ms: 1, expires_at_ms: None, tier: 2 },
-        PendingMeshMutation::Block { ip: target, node_id: 88, incarnation: Uuid::nil(), counter: 1, created_at_ms: 1, expires_at_ms: None, tier: 2 },
+        PendingMeshMutation::Block {
+            ip: target,
+            node_id: 0,
+            incarnation,
+            counter: 1,
+            created_at_ms: 1,
+            expires_at_ms: None,
+            tier: 2,
+        },
+        PendingMeshMutation::Block {
+            ip: target,
+            node_id: 88,
+            incarnation,
+            counter: 0,
+            created_at_ms: 1,
+            expires_at_ms: None,
+            tier: 2,
+        },
+        PendingMeshMutation::Block {
+            ip: target,
+            node_id: 88,
+            incarnation: Uuid::nil(),
+            counter: 1,
+            created_at_ms: 1,
+            expires_at_ms: None,
+            tier: 2,
+        },
     ] {
         let result = service.enforce_mesh_mutation(block_cmd(target, 0), invalid).await;
         assert!(matches!(result, Err(EnforcementError::InvalidCommand(_))));
