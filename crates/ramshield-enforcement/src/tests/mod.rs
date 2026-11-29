@@ -1880,6 +1880,91 @@ async fn enforcement_actor_stops_on_uncertain_mesh_wal_outcome() {
 }
 
 #[cfg(feature = "mesh")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mesh_mutation_cannot_cross_checkpoint_barrier_before_snapshot_boundary() {
+    use ramshield_mesh::aworset::AworsetBlocklist;
+    use ramshield_storage::checkpoint_shared::CheckpointShared;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_mesh_checkpoint_barrier_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::None,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    let store = Arc::new(Store::new(16));
+    store.traffic.ram_limit_mb.store(512, Ordering::Relaxed);
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let checkpoint = Arc::new(CheckpointShared::new());
+    let service = EnforcementService::new(
+        store.clone(),
+        Arc::new(Metrics::new()),
+        Box::new(RecordingApplier::new()),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .with_wal(Arc::clone(&wal))
+    .with_mesh_blocklist(Arc::clone(&mesh))
+    .with_checkpoint_shared(Arc::clone(&checkpoint));
+    let target = ip([203, 0, 113, 88]);
+
+    // Hold the same barrier used by checkpoint capture. The enforcement
+    // transaction must not append its WAL intent or publish CRDT/Store state
+    // until the snapshot boundary releases the lock.
+    let guard = checkpoint.barrier.lock().expect("checkpoint barrier");
+    let runtime = tokio::runtime::Handle::current();
+    let worker = std::thread::spawn(move || {
+        let mut service = service;
+        runtime.block_on(service.enforce(block_cmd(target, 60)))
+    });
+    std::thread::sleep(Duration::from_millis(50));
+
+    assert!(
+        wal.replay().expect("replay while checkpoint holds barrier").is_empty(),
+        "WAL intent must remain outside the captured checkpoint boundary"
+    );
+    assert!(mesh.is_empty(), "CRDT state must wait behind checkpoint barrier");
+    assert!(
+        !matches!(
+            store.get(&target),
+            Some(Value::IpRecord(record))
+                if matches!(record.block_state, BlockState::Blocked { .. })
+        ),
+        "Store projection must wait behind checkpoint barrier"
+    );
+    assert!(
+        checkpoint.state().ip_expirations.is_empty(),
+        "expiration mirror must not publish before the transaction"
+    );
+
+    drop(guard);
+    worker
+        .join()
+        .expect("enforcement worker")
+        .expect("enforcement after checkpoint boundary");
+
+    assert_eq!(wal.replay().expect("replay committed WAL").len(), 1);
+    assert!(mesh.active_ips(u64::MAX - 1).contains(&target));
+    assert!(matches!(
+        store.get(&target),
+        Some(Value::IpRecord(record))
+            if matches!(record.block_state, BlockState::Blocked { .. })
+    ));
+    assert!(checkpoint.state().ip_expirations.contains_key(&target));
+
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "mesh")]
 #[tokio::test]
 async fn inbound_mesh_tombstone_wal_failure_preserves_origin_dot() {
     use crate::service::PendingMeshMutation;
