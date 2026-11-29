@@ -1981,7 +1981,7 @@ async fn inbound_mesh_tombstone_wal_failure_preserves_origin_dot() {
             dir.to_str().expect("WAL path"),
             false,
             ramshield_types::Durability::None,
-            64,
+            64 * 1024 * 1024,
             0,
         )
         .expect("open WAL"),
@@ -1992,8 +1992,7 @@ async fn inbound_mesh_tombstone_wal_failure_preserves_origin_dot() {
     })
     .expect("seed WAL segment");
     wal.sync().expect("sync seed record");
-    let poison = next_segment_path(&dir);
-    std::fs::create_dir_all(&poison).expect("poison next WAL segment");
+    wal.fail_next_write();
 
     let target = ip([203, 0, 113, 87]);
     let incarnation = Uuid::new_v4();
