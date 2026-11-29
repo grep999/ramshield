@@ -1495,6 +1495,11 @@ async fn mesh_enforcement_fails_closed_without_attached_wal() {
         service.store.get(&target),
         Some(Value::IpRecord(record)) if matches!(record.block_state, BlockState::Blocked { .. })
     ));
+    assert!(matches!(
+        service.enforce(unblock_cmd(target)).await,
+        Err(EnforcementError::Wal(message)) if message.contains("durable WAL")
+    ));
+    assert!(mesh.is_empty(), "WAL-less unblock must not mutate mesh state");
 }
 
 #[cfg(feature = "mesh")]
