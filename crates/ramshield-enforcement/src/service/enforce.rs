@@ -142,9 +142,16 @@ impl EnforcementService {
                     },
                 },
             };
-            let lsn = wal
-                .append(&entry)
-                .map_err(|e| EnforcementError::Wal(e.to_string()))?;
+            let lsn = match wal.append(&entry) {
+                Ok(lsn) => lsn,
+                Err(error) => {
+                    #[cfg(feature = "mesh")]
+                    {
+                        self.wal_uncertain = true;
+                    }
+                    return Err(EnforcementError::Wal(error.to_string()));
+                }
+            };
             // Make the record durable before anything else observes it.
             //
             // The caller merges this decision into the CRDT and then into the
@@ -161,9 +168,14 @@ impl EnforcementService {
             // `append_is_durable()` keeps the cost honest: under `SyncEach`
             // the append already fsynced, and a second fsync would be pure
             // waste on the hot path.
-            if !wal.append_is_durable() {
-                wal.sync()
-                    .map_err(|e| EnforcementError::Wal(e.to_string()))?;
+            if !wal.append_is_durable()
+                && let Err(error) = wal.sync()
+            {
+                #[cfg(feature = "mesh")]
+                {
+                    self.wal_uncertain = true;
+                }
+                return Err(EnforcementError::Wal(error.to_string()));
             }
             self.last_wal_lsn = Some(lsn);
             Some(lsn)
