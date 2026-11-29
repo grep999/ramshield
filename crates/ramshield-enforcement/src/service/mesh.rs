@@ -108,6 +108,11 @@ impl EnforcementService {
         if let Some(mesh) = &self.mesh_blocklist {
             mesh.merge_unblock_delta(delta);
         }
+        // A concurrent expiry/maintenance pass may remove the final remaining
+        // origin dot after the pre-merge prediction above. Reconcile this IP
+        // after every tombstone-only transition so Store cannot remain blocked
+        // after the CRDT's effective state becomes empty.
+        self.mesh_projection_pending.insert(delta.ip);
         Ok(())
     }
 
