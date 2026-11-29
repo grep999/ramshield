@@ -820,6 +820,10 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
         res = &mut enforcement_handle => {
             tracing::error!(result = ?res, "enforcement actor terminated unexpectedly");
             engine.pipeline_failed.store(true, Ordering::Release);
+            // An enforcement WAL durability failure is a pipeline-fatal state:
+            // stop checkpointing, native workers and all watch-driven services
+            // rather than letting them continue from a possibly divergent view.
+            engine.shutdown();
             return Err(std::io::Error::other("enforcement actor terminated; pipeline FATAL"));
         }
         _ = server.start() => {}
