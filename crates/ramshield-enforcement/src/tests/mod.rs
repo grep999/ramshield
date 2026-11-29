@@ -1403,12 +1403,11 @@ async fn local_enforce_makes_its_wal_record_durable_before_merging() {
     );
 }
 
-
 #[cfg(feature = "mesh")]
 #[tokio::test]
 async fn local_mesh_wal_records_match_block_and_unblock_actions() {
-    use ramshield_storage::wal::MeshMutationAction;
     use ramshield_mesh::aworset::AworsetBlocklist;
+    use ramshield_storage::wal::MeshMutationAction;
 
     let dir = std::env::temp_dir().join(format!(
         "rs_enf_mesh_wal_actions_{}_{}",
@@ -1432,9 +1431,16 @@ async fn local_mesh_wal_records_match_block_and_unblock_actions() {
         .with_mesh_blocklist(Arc::clone(&mesh));
     let target = ip([203, 0, 113, 77]);
 
-    service.enforce(block_cmd(target, 0)).await.expect("permanent block");
+    service
+        .enforce(block_cmd(target, 0))
+        .await
+        .expect("permanent block");
     let block_entries = wal.replay().expect("replay block WAL");
-    assert_eq!(block_entries.len(), 1, "mesh block must not also append BlockIp");
+    assert_eq!(
+        block_entries.len(),
+        1,
+        "mesh block must not also append BlockIp"
+    );
     match &block_entries[0] {
         WalEntry::MeshMutation {
             action,
@@ -1449,7 +1455,11 @@ async fn local_mesh_wal_records_match_block_and_unblock_actions() {
 
     service.enforce(unblock_cmd(target)).await.expect("unblock");
     let entries = wal.replay().expect("replay block and unblock WAL");
-    assert_eq!(entries.len(), 2, "unblock must not append a duplicate generic record");
+    assert_eq!(
+        entries.len(),
+        2,
+        "unblock must not append a duplicate generic record"
+    );
     match &entries[1] {
         WalEntry::MeshMutation { action, .. } => {
             assert_eq!(*action, MeshMutationAction::Unblock);
