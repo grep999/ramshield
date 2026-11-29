@@ -426,7 +426,11 @@ impl EnforcementService {
         {
             match cmd.action {
                 EnforceAction::Block => {
-                    let ttl_ms = if cmd.ttl_seconds == 0 { 0 } else { cmd.ttl_seconds.saturating_mul(1000) };
+                    let ttl_ms = if cmd.ttl_seconds == 0 {
+                        0
+                    } else {
+                        cmd.ttl_seconds.saturating_mul(1000)
+                    };
                     let tier = if cmd.ttl_seconds == 0 { 0 } else { 2 };
                     let delta = mesh.prepare_ban(cmd.ip, ttl_ms, tier);
                     let mutation = PendingMeshMutation::Block {
@@ -545,12 +549,23 @@ impl EnforcementService {
                 if let Some(delta) = local_block_delta.take()
                     && let Some(handle) = &self.mesh_handle
                 {
-                    let report = handle.broadcast(ramshield_mesh::MeshMessage::Block(delta)).await;
-                    for peer in report.peers.iter().filter(|peer| peer.outcome != ramshield_mesh::transport::PeerSendOutcome::Written) {
-                        warn!(peer = %peer.peer, outcome = ?peer.outcome, "mesh block was committed locally but broadcast was not delivered");
+                    let report = handle
+                        .broadcast(ramshield_mesh::MeshMessage::Block(delta))
+                        .await;
+                    for peer in report.peers.iter().filter(|peer| {
+                        peer.outcome != ramshield_mesh::transport::PeerSendOutcome::Written
+                    }) {
+                        warn!(
+                            peer = %peer.peer,
+                            outcome = ?peer.outcome,
+                            "mesh block was committed locally but broadcast was not delivered"
+                        );
                     }
                     if report.task_failures > 0 {
-                        warn!(task_failures = report.task_failures, "mesh block broadcast tasks failed before reporting outcomes");
+                        warn!(
+                            task_failures = report.task_failures,
+                            "mesh block broadcast tasks failed before reporting outcomes"
+                        );
                     }
                 }
                 // Step 3: dataplane (barrier released — XDP stays outside).
@@ -599,12 +614,10 @@ impl EnforcementService {
                     // live unblock activity. A CIDR unblock is NOT an IP unban.
                     #[cfg(feature = "mesh")]
                     {
-                        if let Some(mesh) = &self.mesh_blocklist {
-                            // Local tombstones were prepared, journaled and merged
-                            // before the Store mutation. Incoming tombstones were
-                            // merged from their provenance-bearing WAL record.
-                            // Never generate a second, unjournaled tombstone.
-                        }
+                        // Local tombstones were prepared, journaled and merged
+                        // before the Store mutation. Incoming tombstones were
+                        // merged from their provenance-bearing WAL record.
+                        // Never generate a second, unjournaled tombstone.
                         if cmd.source != "mesh" {
                             self.mesh_operator_suppressions.insert(cmd.ip);
                         }
