@@ -178,7 +178,7 @@ impl EnforcementService {
     /// The record is synced before the CRDT merge so a crash can never leave
     /// the CRDT ahead of the durable log.
     #[cfg(feature = "mesh")]
-    fn append_mesh_wal(
+    pub(super) fn append_mesh_wal(
         &mut self,
         mutation: &PendingMeshMutation,
     ) -> Result<Option<u64>, EnforcementError> {
