@@ -2108,3 +2108,51 @@ async fn incoming_mesh_mutation_must_match_command_ip_and_action() {
     drop(wal);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn failed_generic_wal_sync_fail_stops_mesh_enabled_enforcement() {
+    use ramshield_mesh::aworset::AworsetBlocklist;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_generic_wal_sync_failure_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::None,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    wal.fail_next_sync();
+
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let mut service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(mesh);
+    let network = IpNetwork::new("192.0.2.0".parse().unwrap(), 24).unwrap();
+
+    assert!(matches!(
+        service.enforce(block_cidr_command(network, 0)).await,
+        Err(EnforcementError::Wal(_))
+    ));
+    assert!(wal.is_poisoned());
+    assert!(service.wal_uncertain);
+    assert!(!service.store.active_cidrs.contains_key(&network));
+
+    assert!(matches!(
+        service.enforce(block_cmd(ip([203, 0, 113, 89]), 0)).await,
+        Err(EnforcementError::Wal(message)) if message.contains("uncertain")
+    ));
+
+    drop(service);
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
