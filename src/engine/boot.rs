@@ -824,6 +824,11 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
             // stop checkpointing, native workers and all watch-driven services
             // rather than letting them continue from a possibly divergent view.
             engine.shutdown();
+            if cfg_snapshot.synproxy.enabled
+                && let Err(error) = crate::engine::synproxy::uninstall()
+            {
+                tracing::warn!(error = %error, "failed to remove SYNPROXY ruleset after enforcement failure");
+            }
             return Err(std::io::Error::other("enforcement actor terminated; pipeline FATAL"));
         }
         _ = server.start() => {}
