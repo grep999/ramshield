@@ -191,11 +191,11 @@ impl Wal {
 
     /// True if the underlying handle is poisoned (rotation failure etc.).
     pub fn is_poisoned(&self) -> bool {
-        self.guard
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_none()
+        let guard = self.guard.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(inner) => inner.is_poisoned(),
+            None => true,
+        }
     }
 
     /// Append a record. Returns its LSN (1-based).
