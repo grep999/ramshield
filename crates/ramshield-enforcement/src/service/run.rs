@@ -212,6 +212,9 @@ impl EnforcementService {
     fn ensure_mesh_wal_certain(&self) -> Result<()> {
         if self.wal_uncertain {
             self.shutdown.store(true, Ordering::Release);
+            if let Some(handle) = &self.mesh_handle {
+                handle.shutdown();
+            }
             return Err(EnforcementError::Wal(
                 "mesh WAL commit outcome is uncertain; shutting down for restart recovery"
                     .into(),
