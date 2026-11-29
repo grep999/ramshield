@@ -83,6 +83,17 @@ impl EnforcementService {
         &mut self,
         delta: &ramshield_mesh::aworset::ClusterUnblockDelta,
     ) -> Result<(), EnforcementError> {
+        let mutation = PendingMeshMutation::Unblock {
+            ip: delta.ip,
+            node_id: delta.dot.node_id,
+            incarnation: delta.dot.incarnation,
+            counter: delta.dot.counter,
+        };
+        if !mutation.is_valid() {
+            return Err(EnforcementError::InvalidCommand(
+                "mesh tombstone has an invalid origin dot".into(),
+            ));
+        }
         if self.wal_uncertain {
             return Err(EnforcementError::Wal(
                 "mesh WAL commit outcome is uncertain; enforcement is fail-stopped until restart recovery"
@@ -93,12 +104,6 @@ impl EnforcementService {
         let _checkpoint_guard = checkpoint_arc
             .as_ref()
             .map(|shared| shared.barrier.lock().unwrap_or_else(|e| e.into_inner()));
-        let mutation = PendingMeshMutation::Unblock {
-            ip: delta.ip,
-            node_id: delta.dot.node_id,
-            incarnation: delta.dot.incarnation,
-            counter: delta.dot.counter,
-        };
         let _lsn = self.append_mesh_wal(&mutation)?;
         if let Some(mesh) = &self.mesh_blocklist {
             mesh.merge_unblock_delta(delta);
@@ -592,6 +597,18 @@ impl EnforcementService {
         delta: ramshield_mesh::aworset::ClusterBlockDelta,
         now_ms: u64,
     ) -> (bool, Result<MeshApplyOutcome, EnforcementError>) {
+        if delta.ip.is_unspecified()
+            || delta.dot.node_id == 0
+            || delta.dot.counter == 0
+            || delta.dot.incarnation.is_nil()
+        {
+            return (
+                false,
+                Err(EnforcementError::InvalidCommand(
+                    "mesh block has an invalid origin dot".into(),
+                )),
+            );
+        }
         if delta.expires_at_ms <= now_ms {
             return (false, Ok(MeshApplyOutcome::Ignored));
         }
@@ -672,6 +689,18 @@ impl EnforcementService {
         delta: ramshield_mesh::aworset::ClusterUnblockDelta,
         now_ms: u64,
     ) -> (bool, Result<MeshApplyOutcome, EnforcementError>) {
+        if delta.ip.is_unspecified()
+            || delta.dot.node_id == 0
+            || delta.dot.counter == 0
+            || delta.dot.incarnation.is_nil()
+        {
+            return (
+                false,
+                Err(EnforcementError::InvalidCommand(
+                    "mesh tombstone has an invalid origin dot".into(),
+                )),
+            );
+        }
         let Some(mesh) = self.mesh_blocklist.clone() else {
             return (false, Ok(MeshApplyOutcome::Ignored));
         };
