@@ -720,7 +720,7 @@ impl EnforcementService {
                 // store-side); gossip IO happens after drop so the std mutex
                 // never lives across .await (P0-A: run() future must be Send).
                 #[cfg(feature = "mesh")]
-                let mut pending_unban_deltas = std::mem::take(&mut local_unblock_deltas);
+                let pending_unban_deltas = std::mem::take(&mut local_unblock_deltas);
                 if let Some(network) = cmd.cidr {
                     self.cidr_expirations.remove(&network);
                     if let Some(shared) = &self.checkpoint_shared {
