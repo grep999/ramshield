@@ -169,9 +169,9 @@ impl EnforcementService {
             // missing: the local block was merged into the CRDT while its WAL
             // record was still only in the writer's buffer.
             //
-            // `append_is_durable()` keeps the cost honest: under `SyncEach`
-            // the append already fsynced, and a second fsync would be pure
-            // waste on the hot path.
+            // Compare against the actual durable LSN: SyncEach and a
+            // GroupCommit append whose window elapsed may already have crossed
+            // the barrier. A second fsync in either case is redundant.
             if wal.durable_lsn() < lsn
                 && let Err(error) = wal.sync()
             {
