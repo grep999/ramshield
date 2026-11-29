@@ -473,7 +473,7 @@ impl EnforcementService {
                 }
                 PendingMeshMutation::Unblock { ip, .. } => {
                     (*ip, matches!(&cmd.action, EnforceAction::Unblock))
-                },
+                }
             };
             if cmd.cidr.is_some() || cmd.ip != mutation_ip || !action_matches {
                 return Err(EnforcementError::InvalidCommand(
