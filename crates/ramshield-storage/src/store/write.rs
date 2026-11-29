@@ -49,6 +49,20 @@ impl Store {
                 let was_blocked = old.value.is_blocked();
                 let old_had_ttl = old.expires_at.is_some();
                 let net_growth = entry_size.saturating_sub(old_size);
+                // Replacement path must also enforce RAM capacity.
+                // If net growth would exceed the limit, reject the insert.
+                if net_growth > 0 {
+                    let current = self.ram_bytes.load(Ordering::Relaxed);
+                    if current.saturating_add(net_growth) > ram_limit_bytes {
+                        // Roll back the entry to its original state
+                        // (the replace has already mutated o.get_mut, so re-insert old)
+                        let _ = o.insert(old); // re-insert under lock; may block briefly
+                        self.traffic.capacity_exceeded_ips.fetch_add(1, Ordering::Relaxed);
+                        return Err(RsError::CapacityExceeded {
+                            limit_mb: ram_limit_bytes / (1024 * 1024),
+                        });
+                    }
+                }
                 if entry_size >= old_size {
                     self.ram_bytes
                         .fetch_add(entry_size - old_size, Ordering::Relaxed);

@@ -1916,12 +1916,17 @@ fn lz4_max_record_unrecoverable_fixed() {
     c.durability = ramwal::config::Durability::SyncEach;
     let w = ramwal::Wal::open(c).expect("wal created");
 
-    // 65536 bytes of incompressible (random) data — exactly MAX_RECORD_SIZE.
-    // LZ4 expands this beyond 65536; before the fix, append succeeded but
-    // reopen failed because the stored record exceeded MAX_RECORD_SIZE.
+    // 65536 bytes of data that LZ4 cannot compress below MAX_RECORD_SIZE.
+    // We use xorshift32(seed=1) which produces bytes that expand to 65798
+    // when LZ4-compressed, triggering the fallback-to-uncompressed path.
+    // This is a deterministic PRNG so the test is reproducible.
     let mut payload = vec![0u8; 65536];
-    for (i, b) in payload.iter_mut().enumerate() {
-        *b = (i as u8).wrapping_mul(31) ^ 0x5A; // pseudo-random pattern
+    let mut state = 1u32;
+    for b in &mut payload {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        *b = state as u8;
     }
 
     let lsn = w.append(&payload).expect("append succeeds");
