@@ -1710,12 +1710,24 @@ async fn failed_local_mesh_wal_append_does_not_publish_crdt_or_store_state() {
         Err(EnforcementError::Wal(_))
     ));
     assert!(mesh.is_empty(), "failed WAL append must not publish a CRDT dot");
+    assert!(service.wal_uncertain);
     assert!(!service.blocked_ips.contains(&target));
     assert!(!matches!(
         service.store.get(&target),
         Some(Value::IpRecord(record))
             if matches!(record.block_state, BlockState::Blocked { .. })
     ));
+
+    // The failed append may have an uncertain disk outcome. Do not allow a
+    // later unblock/block to proceed against an in-memory CRDT that may differ
+    // from restart replay; recovery on restart is the only safe reset.
+    let second_target = ip([203, 0, 113, 81]);
+    assert!(matches!(
+        service.enforce(block_cmd(second_target, 0)).await,
+        Err(EnforcementError::Wal(message)) if message.contains("uncertain")
+    ));
+    assert!(mesh.is_empty());
+    assert!(!service.blocked_ips.contains(&second_target));
 
     drop(service);
     drop(wal);
