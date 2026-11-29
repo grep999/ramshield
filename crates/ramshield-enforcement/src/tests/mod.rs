@@ -2046,6 +2046,55 @@ async fn inbound_mesh_tombstone_wal_failure_preserves_origin_dot() {
 
     drop(service);
     drop(wal);
+
+    // A restart reopens a healthy WAL and retries the same inbound tombstone.
+    // The failed attempt wrote nothing, so the retry is the first durable
+    // tombstone and must remove the origin dot exactly once.
+    let retry_wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::None,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("reopen WAL for retry"),
+    );
+    let retry_mesh = Arc::new(AworsetBlocklist::new(77));
+    retry_mesh.merge_delta(&ClusterBlockDelta {
+        ip: target,
+        dot: ClusterDot {
+            node_id: 88,
+            incarnation,
+            counter: 1,
+        },
+        created_at_ms: 1,
+        expires_at_ms: u64::MAX,
+        tier: 2,
+    });
+    let mut retry_service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&retry_wal))
+        .with_mesh_blocklist(Arc::clone(&retry_mesh));
+    retry_service
+        .enforce_mesh_mutation(
+            unblock_cmd(target),
+            PendingMeshMutation::Unblock {
+                ip: target,
+                node_id: 88,
+                incarnation,
+                counter: 1,
+            },
+        )
+        .await
+        .expect("retry inbound tombstone after WAL recovery");
+    assert!(
+        !retry_mesh.active_ips(u64::MAX - 1).contains(&target),
+        "replayed and retried tombstone must remove the origin dot"
+    );
+    assert_eq!(retry_wal.replay().expect("replay retried WAL").len(), 2);
+
+    drop(retry_service);
+    drop(retry_wal);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
