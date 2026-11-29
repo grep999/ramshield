@@ -1881,6 +1881,87 @@ async fn enforcement_actor_stops_on_uncertain_mesh_wal_outcome() {
 
 #[cfg(feature = "mesh")]
 #[tokio::test]
+async fn inbound_mesh_tombstone_wal_failure_preserves_origin_dot() {
+    use crate::service::PendingMeshMutation;
+    use ramshield_mesh::aworset::{AworsetBlocklist, ClusterBlockDelta, ClusterDot};
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_inbound_tombstone_failure_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::None,
+            64,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    wal.append(&WalEntry::Delete {
+        key: "seed".into(),
+        ts_ns: 1,
+    })
+    .expect("seed WAL segment");
+    wal.sync().expect("sync seed record");
+    let poison = next_segment_path(&dir);
+    std::fs::create_dir_all(&poison).expect("poison next WAL segment");
+
+    let target = ip([203, 0, 113, 87]);
+    let incarnation = Uuid::new_v4();
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    mesh.merge_delta(&ClusterBlockDelta {
+        ip: target,
+        dot: ClusterDot {
+            node_id: 88,
+            incarnation,
+            counter: 1,
+        },
+        created_at_ms: 1,
+        expires_at_ms: u64::MAX,
+        tier: 2,
+    });
+    let mut service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+
+    let result = service
+        .enforce_mesh_mutation(
+            unblock_cmd(target),
+            PendingMeshMutation::Unblock {
+                ip: target,
+                node_id: 88,
+                incarnation,
+                counter: 1,
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(EnforcementError::Wal(_))));
+    assert!(service.wal_uncertain);
+    assert!(
+        mesh.active_ips(u64::MAX - 1).contains(&target),
+        "failed inbound tombstone persistence must not remove the origin dot"
+    );
+    assert!(
+        mesh.export_snapshot().unblocks.is_empty(),
+        "failed inbound tombstone must not be published to the CRDT"
+    );
+    assert_eq!(
+        wal.replay().expect("replay WAL").len(),
+        1,
+        "the failed inbound tombstone must not appear in the WAL"
+    );
+
+    drop(service);
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
 async fn incoming_mesh_mutation_must_match_command_ip_and_action() {
     use crate::service::PendingMeshMutation;
     use ramshield_mesh::aworset::AworsetBlocklist;
