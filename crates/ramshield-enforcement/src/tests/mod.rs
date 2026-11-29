@@ -2246,3 +2246,93 @@ async fn multi_origin_unblock_sync_failure_keeps_all_origin_dots_active() {
     drop(wal);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn multi_origin_unblock_partial_wal_append_does_not_publish_tombstones() {
+    use ramshield_mesh::aworset::{AworsetBlocklist, ClusterBlockDelta, ClusterDot};
+    use ramshield_storage::wal::MeshMutationAction;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_mesh_multi_unblock_partial_append_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::GroupCommit,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let target = ip([203, 0, 113, 91]);
+    let remote_incarnation = Uuid::new_v4();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock")
+        .as_millis() as u64;
+    let remote_block = ClusterBlockDelta {
+        ip: target,
+        dot: ClusterDot {
+            node_id: 88,
+            incarnation: remote_incarnation,
+            counter: 1,
+        },
+        created_at_ms: now_ms,
+        expires_at_ms: u64::MAX,
+        tier: 2,
+    };
+    wal.append(&WalEntry::MeshMutation {
+        schema_version: 1,
+        origin_node_id: 88,
+        origin_incarnation: remote_incarnation.to_string(),
+        origin_counter: 1,
+        ip: target.to_string(),
+        action: MeshMutationAction::Block,
+        created_at_ms: now_ms,
+        expires_at_ms: Some(u64::MAX),
+        tier: 2,
+        signature: None,
+        ts_ns: now_ms.saturating_mul(1_000_000),
+    })
+    .expect("append remote origin block");
+    wal.sync().expect("sync remote origin block");
+    mesh.merge_delta(&remote_block);
+
+    let mut service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+    service
+        .enforce(block_cmd(target, 0))
+        .await
+        .expect("persist local origin block");
+    assert_eq!(mesh.export_snapshot().blocks.len(), 2);
+
+    // Permit the first origin tombstone append, then fail the second. The
+    // WAL becomes uncertain, so the live CRDT must retain both active dots.
+    wal.fail_write_after(1);
+    assert!(matches!(
+        service.enforce(unblock_cmd(target)).await,
+        Err(EnforcementError::Wal(_))
+    ));
+    assert!(wal.is_poisoned());
+    assert!(service.wal_uncertain);
+    assert!(
+        mesh.active_ips(u64::MAX - 1).contains(&target),
+        "a partially appended tombstone batch must not unblock the IP"
+    );
+    assert!(
+        mesh.export_snapshot().unblocks.is_empty(),
+        "no tombstone may be published until every origin event is durable"
+    );
+
+    drop(service);
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
