@@ -43,7 +43,9 @@ impl EnforcementService {
                     #[cfg(feature = "mesh")]
                     {
                         let report = self.apply_mesh_messages().await;
+                        self.ensure_mesh_wal_certain()?;
                         self.reconcile_mesh_projection().await;
+                        self.ensure_mesh_wal_certain()?;
                         self.replicate_mesh_wal().await;
                         if report.received > 0 {
                             debug!(
@@ -56,6 +58,8 @@ impl EnforcementService {
                         }
                     }
                     self.expire_due().await;
+                    #[cfg(feature = "mesh")]
+                    self.ensure_mesh_wal_certain()?;
                     let now_unix = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
@@ -181,7 +185,11 @@ impl EnforcementService {
                 cmd = command_rx.recv() => {
                     match cmd {
                         Some(cmd) => {
-                            if let Err(e) = self.enforce(cmd).await { error!("Enforcement failed: {}", e); }
+                            if let Err(e) = self.enforce(cmd).await {
+                                error!("Enforcement failed: {}", e);
+                            }
+                            #[cfg(feature = "mesh")]
+                            self.ensure_mesh_wal_certain()?;
                         }
                         // All senders dropped — clean shutdown.
                         None => break,
@@ -197,6 +205,19 @@ impl EnforcementService {
             handle.shutdown();
         }
         info!("Enforcement service stopped");
+        Ok(())
+    }
+
+    #[cfg(feature = "mesh")]
+    fn ensure_mesh_wal_certain(&self) -> Result<()> {
+        if self.wal_uncertain {
+            self.shutdown.store(true, Ordering::Release);
+            return Err(EnforcementError::Wal(
+                "mesh WAL commit outcome is uncertain; shutting down for restart recovery"
+                    .into(),
+            )
+            .into());
+        }
         Ok(())
     }
 
