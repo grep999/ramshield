@@ -41,6 +41,16 @@ pub(crate) enum PendingMeshMutation {
 }
 
 impl PendingMeshMutation {
+    /// Reject malformed provenance before it can enter the WAL or CRDT.
+    pub(crate) fn is_valid(&self) -> bool {
+        match self {
+            Self::Block { ip, node_id, incarnation, counter, .. }
+            | Self::Unblock { ip, node_id, incarnation, counter } => {
+                !ip.is_unspecified() && *node_id != 0 && !incarnation.is_nil() && *counter != 0
+            }
+        }
+    }
+
     /// Encode the mutation as a WAL entry that preserves the origin dot.
     ///
     /// Only the mesh path encodes mutations, so the helper is dead code in
@@ -199,7 +209,9 @@ impl EnforcementService {
         mutation: &PendingMeshMutation,
     ) -> Result<Option<u64>, EnforcementError> {
         let Some(ref wal) = self.wal else {
-            return Ok(None);
+            return Err(EnforcementError::Wal(
+                "mesh mutation requires an attached durable WAL".into(),
+            ));
         };
         let ts_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -236,7 +248,9 @@ impl EnforcementService {
         mutations: &[PendingMeshMutation],
     ) -> Result<Option<u64>, EnforcementError> {
         let Some(ref wal) = self.wal else {
-            return Ok(None);
+            return Err(EnforcementError::Wal(
+                "mesh mutation requires an attached durable WAL".into(),
+            ));
         };
         let ts_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -487,7 +501,11 @@ impl EnforcementService {
                     (*ip, matches!(&cmd.action, EnforceAction::Unblock))
                 }
             };
-            if cmd.cidr.is_some() || cmd.ip != mutation_ip || !action_matches {
+            if !mutation.is_valid()
+                || cmd.cidr.is_some()
+                || cmd.ip != mutation_ip
+                || !action_matches
+            {
                 return Err(EnforcementError::InvalidCommand(
                     "mesh mutation IP/action must match its enforcement command".into(),
                 ));
