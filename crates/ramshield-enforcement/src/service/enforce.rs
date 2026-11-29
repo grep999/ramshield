@@ -319,33 +319,115 @@ impl EnforcementService {
             false
         });
         self.metrics.inc_blocks();
-        // First-party local/operator blocks clear a prior mesh suppression
-        // and may publish the decision to peers. Mesh-originated blocks do
-        // not rebroadcast, preventing gossip amplification.
+        // First-party local/operator blocks with mesh feature:
+        // Persist CRDT provenance to WAL before CRDT merge, so recovery
+        // can reconstruct the local node's own CRDT operations. This mirrors
+        // the durable-first pattern used by `append_mesh_wal` for externally-
+        // sourced mutations — without it, a crash before the next checkpoint
+        // leaves the local node without its own CRDT dot even though peers
+        // may already have received it.
         #[cfg(feature = "mesh")]
         if cmd.cidr.is_none() && cmd.source != "mesh" {
             self.mesh_operator_suppressions.remove(&cmd.ip);
             if let (Some(mesh), Some(handle)) = (&self.mesh_blocklist, &self.mesh_handle) {
-                let ttl_ms = cmd.ttl_seconds.saturating_mul(1000);
-                let delta = mesh.record_ban(cmd.ip, ttl_ms, 2);
-                self.metrics.inc_mesh_record_ban();
-                let report = handle
-                    .broadcast(ramshield_mesh::MeshMessage::Block(delta))
-                    .await;
-                for peer in report.peers.iter().filter(|peer| {
-                    peer.outcome != ramshield_mesh::transport::PeerSendOutcome::Written
-                }) {
-                    warn!(
-                        peer = %peer.peer,
-                        outcome = ?peer.outcome,
-                        "mesh block was committed locally but broadcast was not delivered"
-                    );
+                // Step 1: Prepare CRDT dot without mutating state.
+                // The dot carries the local node's identity so it survives
+                // recovery via WAL MeshMutation entries.
+                let (ttl_ms, tier) = if cmd.ttl_seconds > 0 {
+                    (cmd.ttl_seconds.saturating_mul(1000), 2u8)
+                } else {
+                    (0, 0)
+                };
+                let ban_delta = mesh.prepare_ban(cmd.ip, ttl_ms, tier);
+                let unban_deltas = if cmd.ttl_seconds == 0 {
+                    Some(mesh.prepare_unban(cmd.ip))
+                } else {
+                    None
+                };
+
+                // Step 2: Write MeshMutation WAL entry with origin dot, sync
+                // before CRDT merge so the log is authoritative.
+                let mesh_mutation = PendingMeshMutation::Block {
+                    ip: cmd.ip,
+                    node_id: mesh.node_id(),
+                    incarnation: mesh.incarnation(),
+                    counter: ban_delta.dot.counter,
+                    created_at_ms: ban_delta.created_at_ms,
+                    expires_at_ms: ban_delta.expires_at_ms,
+                    tier: ban_delta.tier,
+                };
+
+                let lsn = self
+                    .append_mesh_wal(&mesh_mutation)
+                    .transpose()
+                    .unwrap_or(None);
+                // Belt-and-suspenders sync: the comment in append_wal already
+                // warns that a second fsync is cheap under SyncEach.
+                if let Some(lsn) = lsn {
+                    let _ = self.wal.as_mut().unwrap().sync();
+                    self.last_wal_lsn = Some(lsn);
                 }
-                if report.task_failures > 0 {
-                    warn!(
-                        task_failures = report.task_failures,
-                        "mesh block broadcast tasks failed before reporting outcomes"
-                    );
+
+                // Step 3: Merge CRDT delta after WAL durability.
+                if !ban_delta.ip.is_none() {
+                    mesh.merge_delta(&ban_delta);
+                    self.metrics.inc_mesh_record_ban();
+                }
+
+                // Step 4: Broadcast to peers.
+                if !ban_delta.ip.is_none() {
+                    let report = handle
+                        .broadcast(ramshield_mesh::MeshMessage::Block(ban_delta))
+                        .await;
+                    for peer in report.peers.iter().filter(|peer| {
+                        peer.outcome != ramshield_mesh::transport::PeerSendOutcome::Written
+                    }) {
+                        warn!(
+                            peer = %peer.peer,
+                            outcome = ?peer.outcome,
+                            "mesh block was committed locally but broadcast was not delivered"
+                        );
+                    }
+                    if report.task_failures > 0 {
+                        warn!(
+                            task_failures = report.task_failures,
+                            "mesh block broadcast tasks failed before reporting outcomes"
+                        );
+                    }
+                }
+
+                // Handle unblock if TTL expired (cmd.ttl_seconds == 0).
+                if let Some(deltas) = unban_deltas {
+                    for delta in deltas {
+                        mesh.merge_unblock_delta(&delta);
+                        self.metrics.inc_mesh_record_unban();
+                    }
+
+                    if let Some(handle) = &self.mesh_handle {
+                        let report = handle
+                            .broadcast(ramshield_mesh::MeshMessage::Unblock(
+                                ramshield_mesh::UnblockDelta {
+                                    ip: cmd.ip,
+                                    dot: deltas.last().map(|d| d.dot).unwrap_or_default(),
+                                },
+                            ))
+                            .await;
+                        for peer in report.peers.iter().filter(|peer| {
+                            peer.outcome != ramshield_mesh::transport::PeerSendOutcome::Written
+                        }) {
+                            warn!(
+                                peer = %peer.peer,
+                                outcome = ?peer.outcome,
+                                "mesh unblock was committed locally but broadcast was not delivered"
+                            );
+                        }
+                        if report.task_failures > 0 {
+                            warn!(
+                                task_failures = report.task_failures,
+                                "mesh unblock broadcast tasks failed before reporting outcomes"
+                            );
+                        }
+                    }
                 }
             }
         }
