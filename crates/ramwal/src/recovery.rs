@@ -277,11 +277,14 @@ pub fn scan_dir(dir: &str, repair: bool) -> Result<RecoveryReport, Error> {
             last_lsn: slice.last().map(|r| r.lsn),
         });
 
-        // Cap records to bound memory during WAL recovery. Beyond this limit,
-        // LSN/offset state is still tracked (via prev_lsn and append_offset) but
-        // the record payload vector is truncated.
+        // Cap records to bound memory during WAL recovery. Fail closed if
+        // the WAL contains more records than we can safely reconstruct.
         if all_records.len() > MAX_RECOVERY_RECORDS {
-            all_records.truncate(MAX_RECOVERY_RECORDS);
+            return Err(Error::Manifest(format!(
+                "WAL recovery exceeds {} records ({}) — failing closed to avoid silent truncation",
+                MAX_RECOVERY_RECORDS,
+                all_records.len()
+            )));
         }
     }
 

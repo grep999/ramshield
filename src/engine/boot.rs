@@ -379,20 +379,25 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
                                 "Checkpoint snapshot found (snap_lsn={}) — replaying tail only",
                                 snap_lsn
                             );
-                            snapshot_seed = Some(restore_from_snapshot(&store, &snap));
-                            #[cfg(feature = "mesh")]
-                            if let Some(mesh_state) = snap.mesh_state.as_ref() {
-                                mesh_state.validate().map_err(|error| {
-                                    std::io::Error::other(format!(
-                                        "invalid mesh checkpoint state: {error}"
-                                    ))
-                                })?;
-                                if let Some(mesh) = mesh_blocklist.as_ref() {
-                                    mesh.restore_snapshot(mesh_state);
+                            if let Ok(restored) = restore_from_snapshot(&store, &snap) {
+                                snapshot_seed = Some(restored);
+                                #[cfg(feature = "mesh")]
+                                if let Some(mesh_state) = snap.mesh_state.as_ref() {
+                                    mesh_state.validate().map_err(|error| {
+                                        std::io::Error::other(format!(
+                                            "invalid mesh checkpoint state: {error}"
+                                        ))
+                                    })?;
+                                    if let Some(mesh) = mesh_blocklist.as_ref() {
+                                        mesh.restore_snapshot(mesh_state);
+                                    }
+                                    mesh_snapshot_seed = Some(mesh_state.clone());
                                 }
-                                mesh_snapshot_seed = Some(mesh_state.clone());
+                                true
+                            } else {
+                                snapshot_seed = None;
+                                false
                             }
-                            true
                         }
                         _ => {
                             tracing::warn!(

@@ -218,7 +218,7 @@ fn classify(expires_at_ns: Option<u64>, now_ns: u64) -> ExpiryVerdict {
 /// must re-arm (`restore_expirations` / `restore_cidr_blocks`), plus the
 /// snapshot LSN for the WAL tail replay. Expired snapshot entries are
 /// dropped here (they must not resurrect as live blocks).
-pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> SnapshotRestore {
+pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Result<SnapshotRestore> {
     let now_ns = now_unix_ns();
     let ram_lim = store.get_stats().ram_limit_mb.max(1) * 1024 * 1024;
     let mut snapshot_blocked_ips = Vec::new();
@@ -271,7 +271,7 @@ pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Snapsh
             };
             // Store-level TTL (secs) for its passive expiry wheel; the
             // enforcement ring re-arms below from the same deadline.
-            let ttl_secs = match verdict {
+            let _ttl_secs = match verdict {
                 ExpiryVerdict::Live { remaining_ns } => {
                     let secs = remaining_ns.div_ceil(1_000_000_000);
                     if let Some(deadline) = snap_ip.expires_at_ns {
@@ -281,7 +281,7 @@ pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Snapsh
                 }
                 _ => None,
             };
-            let _ = store.insert(snap_ip.ip, Value::IpRecord(rec), ttl_secs, ram_lim);
+            store.insert(snap_ip.ip, Value::IpRecord(rec), None, ram_lim)?;
         }
     }
     for c in snap.active_cidrs.iter() {
@@ -297,14 +297,14 @@ pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Snapsh
             cidr_states.push((c.network, c.expires_at_ns));
         }
     }
-    SnapshotRestore {
+    Ok(SnapshotRestore {
         snapshot_blocked_ips,
         ip_states,
         ip_expirations,
         cidr_expirations,
         cidr_states,
         lsn: snap.lsn,
-    }
+    })
 }
 
 /// Expiration schedules + LSN handed back by `restore_from_snapshot`.
@@ -427,7 +427,7 @@ mod tests {
 
         // Restore into a fresh store.
         let store2 = Store::new(16);
-        let restored = restore_from_snapshot(&store2, &snap);
+        let restored = restore_from_snapshot(&store2, &snap).unwrap();
         assert!(store2.get(&ip).unwrap().is_blocked());
         assert!(store2.active_cidrs.get(&net([172, 16, 9, 0])).is_some());
         assert_eq!(restored.lsn, 42);
@@ -490,7 +490,7 @@ mod tests {
             #[cfg(feature = "mesh")]
             mesh_state: None,
         };
-        let restored = restore_from_snapshot(&store, &snap);
+        let restored = restore_from_snapshot(&store, &snap).unwrap();
         assert!(store.get(&ip).is_none(), "expired block must not resurrect");
         assert!(restored.ip_expirations.is_empty());
     }
@@ -534,7 +534,7 @@ mod tests {
         let snap = build_snapshot(&store, &state, 1);
         assert_eq!(snap.blocked_ips[0].expires_at_ns, None);
         let store2 = Store::new(16);
-        let restored = restore_from_snapshot(&store2, &snap);
+        let restored = restore_from_snapshot(&store2, &snap).unwrap();
         assert!(store2.get(&ip).unwrap().is_blocked());
         assert!(restored.ip_expirations.is_empty(), "permanent → no re-arm");
     }

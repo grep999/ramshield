@@ -620,7 +620,7 @@ fn restart_from_snapshot(
     let snap_path = snapshot_path(dir, snap_lsn);
     let snap = load_snapshot(&snap_path).unwrap().expect("snapshot file");
     drop(wal);
-    let restored = restore_from_snapshot(&store, &snap);
+    let restored = restore_from_snapshot(&store, &snap).unwrap();
     // Tail replay starts from snapshot block state (seed-fold), so snapshot
     // IPs untouched by the tail remain blocked; tail UnblockIp removes them.
     let seed: std::collections::HashMap<std::net::IpAddr, (String, u64, u64)> = restored

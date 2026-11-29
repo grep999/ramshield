@@ -552,19 +552,7 @@ impl EnforcementService {
                     }
                     self.store.active_cidrs.remove(&network);
                 } else {
-                    if let Some(Value::IpRecord(mut rec)) = self.store.get(&cmd.ip) {
-                        rec.block_state = BlockState::Clean;
-                        self.store
-                            .insert(
-                                cmd.ip,
-                                Value::IpRecord(rec),
-                                None,
-                                self.store.traffic.ram_limit_mb.load(Ordering::Relaxed)
-                                    * 1024
-                                    * 1024,
-                            )
-                            .map_err(|e| EnforcementError::Storage(e.to_string()))?;
-                    }
+                    self.store.unblock_ip(&cmd.ip);
                     self.blocked_ips.remove(&cmd.ip);
                     self.drops_by_blocked.remove(&cmd.ip);
                     // Ponytail: mesh CRDT unbans — publish so dashboard reflects
