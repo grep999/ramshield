@@ -1957,7 +1957,11 @@ async fn mesh_mutation_cannot_cross_checkpoint_barrier_before_snapshot_boundary(
         .expect("enforcement after checkpoint boundary");
 
     assert_eq!(wal.replay().expect("replay committed WAL").len(), 1);
-    assert!(mesh.active_ips(u64::MAX - 1).contains(&target));
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock")
+        .as_millis() as u64;
+    assert!(mesh.active_ips(now_ms).contains(&target));
     assert!(matches!(
         store.get(&target),
         Some(Value::IpRecord(record))
