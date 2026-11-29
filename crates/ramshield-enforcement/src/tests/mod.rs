@@ -1475,7 +1475,6 @@ async fn local_mesh_wal_records_match_block_and_unblock_actions() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 #[cfg(feature = "mesh")]
 #[tokio::test]
 async fn local_mesh_unblock_journals_every_observed_origin_dot() {
@@ -1549,23 +1548,27 @@ async fn local_mesh_unblock_journals_every_observed_origin_dot() {
     let entries = wal.replay().expect("replay WAL");
     let blocks = entries
         .iter()
-        .filter(|entry| matches!(
-            entry,
-            WalEntry::MeshMutation {
-                action: MeshMutationAction::Block,
-                ..
-            }
-        ))
+        .filter(|entry| {
+            matches!(
+                entry,
+                WalEntry::MeshMutation {
+                    action: MeshMutationAction::Block,
+                    ..
+                }
+            )
+        })
         .count();
     let unblocks = entries
         .iter()
-        .filter(|entry| matches!(
-            entry,
-            WalEntry::MeshMutation {
-                action: MeshMutationAction::Unblock,
-                ..
-            }
-        ))
+        .filter(|entry| {
+            matches!(
+                entry,
+                WalEntry::MeshMutation {
+                    action: MeshMutationAction::Unblock,
+                    ..
+                }
+            )
+        })
         .count();
     assert_eq!(blocks, 2, "both origin blocks must be represented");
     assert_eq!(unblocks, 2, "every observed origin dot needs a tombstone");
@@ -1635,7 +1638,11 @@ async fn failed_local_mesh_store_projection_is_repaired_without_minting_a_second
 
     // Force the first Store insertion to fail after the mesh mutation has
     // crossed its WAL durability boundary.
-    service.store.traffic.ram_limit_mb.store(0, Ordering::Relaxed);
+    service
+        .store
+        .traffic
+        .ram_limit_mb
+        .store(0, Ordering::Relaxed);
     assert!(matches!(
         service.enforce(command.clone()).await,
         Err(EnforcementError::Storage(_))
@@ -1655,7 +1662,11 @@ async fn failed_local_mesh_store_projection_is_repaired_without_minting_a_second
     assert_eq!(wal.replay().expect("replay WAL").len(), 1);
 
     // The background repair path reuses the already durable CRDT decision.
-    service.store.traffic.ram_limit_mb.store(512, Ordering::Relaxed);
+    service
+        .store
+        .traffic
+        .ram_limit_mb
+        .store(512, Ordering::Relaxed);
     service.reconcile_mesh_projection().await;
     assert!(!service.mesh_projection_pending.contains(&target));
     assert!(matches!(
@@ -1709,7 +1720,10 @@ async fn failed_local_mesh_wal_append_does_not_publish_crdt_or_store_state() {
         service.enforce(block_cmd(target, 0)).await,
         Err(EnforcementError::Wal(_))
     ));
-    assert!(mesh.is_empty(), "failed WAL append must not publish a CRDT dot");
+    assert!(
+        mesh.is_empty(),
+        "failed WAL append must not publish a CRDT dot"
+    );
     assert!(service.wal_uncertain);
     assert!(!service.blocked_ips.contains(&target));
     assert!(!matches!(
@@ -1733,7 +1747,6 @@ async fn failed_local_mesh_wal_append_does_not_publish_crdt_or_store_state() {
     drop(wal);
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 
 #[cfg(feature = "mesh")]
 #[tokio::test]
@@ -1787,24 +1800,29 @@ async fn enforcement_actor_stops_on_uncertain_mesh_wal_outcome() {
         .await
         .expect("enforcement actor must fail-stop promptly")
         .expect("join enforcement actor");
-    assert!(result.is_err(), "uncertain WAL outcome must terminate actor");
+    assert!(
+        result.is_err(),
+        "uncertain WAL outcome must terminate actor"
+    );
     assert!(
         shutdown.load(Ordering::Acquire),
         "fatal WAL state must set the shared enforcement shutdown flag"
     );
-    assert!(mesh.is_empty(), "failed WAL write must not publish mesh state");
+    assert!(
+        mesh.is_empty(),
+        "failed WAL write must not publish mesh state"
+    );
 
     drop(tx);
     drop(wal);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 #[cfg(feature = "mesh")]
 #[tokio::test]
 async fn incoming_mesh_mutation_must_match_command_ip_and_action() {
-    use ramshield_mesh::aworset::AworsetBlocklist;
     use crate::service::PendingMeshMutation;
+    use ramshield_mesh::aworset::AworsetBlocklist;
 
     let dir = std::env::temp_dir().join(format!(
         "rs_enf_mesh_mutation_contract_{}_{}",
