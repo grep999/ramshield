@@ -405,8 +405,8 @@ impl EnforcementService {
         #[cfg(feature = "mesh")]
         if let Some(mutation) = incoming_mesh_mutation.as_ref() {
             let (mutation_ip, action_matches) = match mutation {
-                PendingMeshMutation::Block { ip, .. } => (*ip, matches!(cmd.action, EnforceAction::Block)),
-                PendingMeshMutation::Unblock { ip, .. } => (*ip, matches!(cmd.action, EnforceAction::Unblock)),
+                PendingMeshMutation::Block { ip, .. } => (*ip, matches!(&cmd.action, EnforceAction::Block)),
+                PendingMeshMutation::Unblock { ip, .. } => (*ip, matches!(&cmd.action, EnforceAction::Unblock)),
             };
             if cmd.cidr.is_some() || cmd.ip != mutation_ip || !action_matches {
                 return Err(EnforcementError::InvalidCommand(
