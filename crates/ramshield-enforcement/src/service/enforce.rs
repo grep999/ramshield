@@ -145,6 +145,14 @@ impl EnforcementService {
             let lsn = match wal.append(&entry) {
                 Ok(lsn) => lsn,
                 Err(error) => {
+                    #[cfg(feature = "mesh")]
+                    {
+                        // A failed append can leave an uncertain tail even for
+                        // non-mesh commands (for example CIDR enforcement).
+                        // Do not let the mesh-enabled actor continue from a WAL
+                        // whose recovery boundary is no longer established.
+                        self.wal_uncertain = true;
+                    }
                     return Err(EnforcementError::Wal(error.to_string()));
                 }
             };
@@ -167,6 +175,10 @@ impl EnforcementService {
             if !wal.append_is_durable()
                 && let Err(error) = wal.sync()
             {
+                #[cfg(feature = "mesh")]
+                {
+                    self.wal_uncertain = true;
+                }
                 return Err(EnforcementError::Wal(error.to_string()));
             }
             self.last_wal_lsn = Some(lsn);
