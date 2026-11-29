@@ -1477,6 +1477,70 @@ async fn local_mesh_wal_records_match_block_and_unblock_actions() {
 
 #[cfg(feature = "mesh")]
 #[tokio::test]
+async fn caller_controlled_source_cannot_bypass_local_mesh_provenance() {
+    use ramshield_mesh::aworset::AworsetBlocklist;
+    use ramshield_storage::wal::MeshMutationAction;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_mesh_source_spoof_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::GroupCommit,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let mut service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+    let target = ip([203, 0, 113, 92]);
+
+    // Source is metadata, not proof of a durable remote origin dot.
+    let mut block = block_cmd(target, 0);
+    block.source = "mesh".into();
+    service.enforce(block).await.expect("source-labelled local block");
+    let entries = wal.replay().expect("replay block WAL");
+    assert_eq!(entries.len(), 1);
+    assert!(matches!(
+        &entries[0],
+        WalEntry::MeshMutation {
+            action: MeshMutationAction::Block,
+            expires_at_ms: Some(u64::MAX),
+            ..
+        }
+    ));
+    assert!(mesh.is_blocked(&target, u64::MAX - 1));
+
+    let mut unblock = unblock_cmd(target);
+    unblock.source = "mesh".into();
+    service.enforce(unblock).await.expect("source-labelled local unblock");
+    let entries = wal.replay().expect("replay block and unblock WAL");
+    assert_eq!(entries.len(), 2);
+    assert!(matches!(
+        &entries[1],
+        WalEntry::MeshMutation {
+            action: MeshMutationAction::Unblock,
+            ..
+        }
+    ));
+    assert!(mesh.active_ips(u64::MAX - 1).is_empty());
+    assert!(service.mesh_operator_suppressions.contains(&target));
+
+    drop(service);
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
 async fn local_mesh_unblock_journals_every_observed_origin_dot() {
     use ramshield_mesh::aworset::{AworsetBlocklist, ClusterBlockDelta, ClusterDot};
     use ramshield_storage::wal::MeshMutationAction;
