@@ -57,7 +57,9 @@ impl Store {
                         // Roll back the entry to its original state
                         // (the replace has already mutated o.get_mut, so re-insert old)
                         let _ = o.insert(old); // re-insert under lock; may block briefly
-                        self.traffic.capacity_exceeded_ips.fetch_add(1, Ordering::Relaxed);
+                        self.traffic
+                            .capacity_exceeded_ips
+                            .fetch_add(1, Ordering::Relaxed);
                         return Err(RsError::CapacityExceeded {
                             limit_mb: ram_limit_bytes / (1024 * 1024),
                         });

@@ -1390,6 +1390,13 @@ dependencies = [
 [[package]]
 name = "ramshield-discovery"
 version = "0.1.0"
+dependencies = [
+ "ahash",
+ "ramshield-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "ramshield-enforcement"
