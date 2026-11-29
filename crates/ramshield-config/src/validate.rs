@@ -167,6 +167,9 @@ impl Config {
 
     fn validate_mesh(&self) -> anyhow::Result<()> {
         if self.mesh.enabled {
+            if !self.wal.enabled {
+                anyhow::bail!("mesh.enabled=true requires wal.enabled=true for durable replication");
+            }
             if self.mesh.node_id == 0 {
                 anyhow::bail!("mesh.node_id must be non-zero when mesh is enabled");
             }
@@ -509,6 +512,7 @@ mod mesh_peer_identity_tests {
 
     fn configured_mesh() -> Config {
         let mut config = Config::default();
+        config.wal.enabled = true;
         config.mesh.enabled = true;
         config.mesh.node_id = 1;
         config.mesh.listen_addr = "127.0.0.1:7900".into();
@@ -517,6 +521,14 @@ mod mesh_peer_identity_tests {
         config.mesh.peer_auth_keys = vec!["22".repeat(32)];
         config.mesh.auth_key = "11".repeat(32);
         config
+    }
+
+    #[test]
+    fn mesh_rejects_volatile_mode_without_wal() {
+        let mut config = configured_mesh();
+        config.wal.enabled = false;
+        let error = config.validate().expect_err("mesh must not start without durable WAL");
+        assert!(error.to_string().contains("wal.enabled=true"));
     }
 
     #[test]
