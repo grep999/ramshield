@@ -1402,3 +1402,63 @@ async fn local_enforce_makes_its_wal_record_durable_before_merging() {
         wal.durable_lsn()
     );
 }
+
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn local_mesh_wal_records_match_block_and_unblock_actions() {
+    use ramshield_storage::wal::MeshMutationAction;
+    use ramshield_mesh::aworset::AworsetBlocklist;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_mesh_wal_actions_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::GroupCommit,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let mut service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+    let target = ip([203, 0, 113, 77]);
+
+    service.enforce(block_cmd(target, 0)).await.expect("permanent block");
+    let block_entries = wal.replay().expect("replay block WAL");
+    assert_eq!(block_entries.len(), 1, "mesh block must not also append BlockIp");
+    match &block_entries[0] {
+        WalEntry::MeshMutation {
+            action,
+            expires_at_ms,
+            ..
+        } => {
+            assert_eq!(*action, MeshMutationAction::Block);
+            assert_eq!(*expires_at_ms, Some(u64::MAX));
+        }
+        other => panic!("expected provenance-bearing mesh block, got {other:?}"),
+    }
+
+    service.enforce(unblock_cmd(target)).await.expect("unblock");
+    let entries = wal.replay().expect("replay block and unblock WAL");
+    assert_eq!(entries.len(), 2, "unblock must not append a duplicate generic record");
+    match &entries[1] {
+        WalEntry::MeshMutation { action, .. } => {
+            assert_eq!(*action, MeshMutationAction::Unblock);
+        }
+        other => panic!("expected provenance-bearing mesh tombstone, got {other:?}"),
+    }
+
+    assert!(mesh.active_ips(u64::MAX - 1).is_empty());
+    drop(service);
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
