@@ -2340,6 +2340,8 @@ async fn multi_origin_unblock_sync_failure_keeps_all_origin_dots_active() {
         .await
         .expect("persist local origin block");
     assert_eq!(mesh.export_snapshot().blocks.len(), 2);
+    let durable_lsn_before_unblock = wal.durable_lsn();
+    assert_eq!(service.last_wal_lsn, Some(durable_lsn_before_unblock));
 
     // Both tombstones are appended as one batch. If its durability barrier
     // fails, neither tombstone may become visible in the live CRDT.
@@ -2350,6 +2352,11 @@ async fn multi_origin_unblock_sync_failure_keeps_all_origin_dots_active() {
     ));
     assert!(wal.is_poisoned());
     assert!(service.wal_uncertain);
+    assert_eq!(
+        service.last_wal_lsn,
+        Some(durable_lsn_before_unblock),
+        "a failed tombstone batch must not advance the replication ceiling"
+    );
     assert!(
         mesh.active_ips(u64::MAX - 1).contains(&target),
         "a failed batch sync must not remove either observed origin dot"
@@ -2430,6 +2437,8 @@ async fn multi_origin_unblock_partial_wal_append_does_not_publish_tombstones() {
         .await
         .expect("persist local origin block");
     assert_eq!(mesh.export_snapshot().blocks.len(), 2);
+    let durable_lsn_before_unblock = wal.durable_lsn();
+    assert_eq!(service.last_wal_lsn, Some(durable_lsn_before_unblock));
 
     // Permit the first origin tombstone append, then fail the second. The
     // WAL becomes uncertain, so the live CRDT must retain both active dots.
@@ -2440,6 +2449,11 @@ async fn multi_origin_unblock_partial_wal_append_does_not_publish_tombstones() {
     ));
     assert!(wal.is_poisoned());
     assert!(service.wal_uncertain);
+    assert_eq!(
+        service.last_wal_lsn,
+        Some(durable_lsn_before_unblock),
+        "a failed tombstone batch must not advance the replication ceiling"
+    );
     assert!(
         mesh.active_ips(u64::MAX - 1).contains(&target),
         "a partially appended tombstone batch must not unblock the IP"
