@@ -372,6 +372,11 @@ impl EnforcementService {
         // from every retry consumer.
         if let Some(cached) = self.processed_results.get(&cmd.decision_id) {
             trace!(decision_id = %cmd.decision_id, "duplicate decision — returning cached original result");
+            if cached.committed && !cached.applied
+                && let Some(error) = &cached.error
+            {
+                return Err(EnforcementError::Storage(error.clone()));
+            }
             return Ok(cached.clone());
         }
         if cmd.ip.is_unspecified() {
@@ -395,6 +400,19 @@ impl EnforcementService {
             return Err(EnforcementError::InvalidCommand(
                 "loopback/multicast IP is not blockable".into(),
             ));
+        }
+
+        #[cfg(feature = "mesh")]
+        if let Some(mutation) = incoming_mesh_mutation.as_ref() {
+            let (mutation_ip, action_matches) = match mutation {
+                PendingMeshMutation::Block { ip, .. } => (*ip, matches!(cmd.action, EnforceAction::Block)),
+                PendingMeshMutation::Unblock { ip, .. } => (*ip, matches!(cmd.action, EnforceAction::Unblock)),
+            };
+            if cmd.cidr.is_some() || cmd.ip != mutation_ip || !action_matches {
+                return Err(EnforcementError::InvalidCommand(
+                    "mesh mutation IP/action must match its enforcement command".into(),
+                ));
+            }
         }
 
         // Checkpoint barrier: serialize [WAL append + store mutation] against
@@ -544,7 +562,35 @@ impl EnforcementService {
             .unwrap_or(0);
         match cmd.action {
             EnforceAction::Block => {
-                self.commit_block_state(&cmd, now_ns)?;
+                if let Err(error) = self.commit_block_state(&cmd, now_ns) {
+                    #[cfg(feature = "mesh")]
+                    if local_block_delta.is_some()
+                        || incoming_mesh_mutation
+                            .as_ref()
+                            .is_some_and(|mutation| matches!(mutation, PendingMeshMutation::Block { .. }))
+                    {
+                        // The mesh mutation is already durable and merged. Preserve
+                        // its identity across caller retries and let the bounded
+                        // reconciler repair the Store projection without minting
+                        // another local CRDT dot.
+                        self.mesh_projection_pending.insert(cmd.ip);
+                        let failed_projection = EnforceResult {
+                            decision_id: cmd.decision_id,
+                            committed: true,
+                            applied: false,
+                            wal_lsn,
+                            xdp_applied: false,
+                            error: Some(error.to_string()),
+                        };
+                        self.remember_result(&failed_projection);
+                    }
+                    return Err(error);
+                }
+                #[cfg(feature = "mesh")]
+                if self.mesh_blocklist.is_some() && cmd.cidr.is_none() {
+                    self.mesh_applied_ips.insert(cmd.ip);
+                    self.mesh_projection_pending.remove(&cmd.ip);
+                }
 
                 drop(_ckpt_guard);
                 #[cfg(feature = "mesh")]
