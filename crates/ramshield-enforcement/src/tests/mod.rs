@@ -1804,7 +1804,7 @@ async fn enforcement_actor_stops_on_uncertain_mesh_wal_outcome() {
 #[tokio::test]
 async fn incoming_mesh_mutation_must_match_command_ip_and_action() {
     use ramshield_mesh::aworset::AworsetBlocklist;
-    use crate::service::enforce::PendingMeshMutation;
+    use crate::service::PendingMeshMutation;
 
     let dir = std::env::temp_dir().join(format!(
         "rs_enf_mesh_mutation_contract_{}_{}",
