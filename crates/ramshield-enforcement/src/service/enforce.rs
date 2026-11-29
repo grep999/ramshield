@@ -193,10 +193,49 @@ impl EnforcementService {
         let lsn = wal
             .append(&entry)
             .map_err(|e| EnforcementError::Wal(e.to_string()))?;
-        wal.sync()
-            .map_err(|e| EnforcementError::Wal(e.to_string()))?;
+        if !wal.append_is_durable() {
+            wal.sync()
+                .map_err(|e| EnforcementError::Wal(e.to_string()))?;
+        }
         self.last_wal_lsn = Some(lsn);
         Ok(Some(lsn))
+    }
+
+    /// Append a set of observed-remove tombstones under one durability barrier.
+    ///
+    /// Each tombstone remains an independently replayable WAL event. If an
+    /// append fails partway through, the CRDT and Store are left untouched;
+    /// replay of the durable prefix can remove only those origin dots whose
+    /// tombstones made it to the log, so any surviving origin dot keeps the
+    /// aggregate IP blocked. A single sync avoids one fsync per origin dot.
+    #[cfg(feature = "mesh")]
+    fn append_mesh_wal_batch(
+        &mut self,
+        mutations: &[PendingMeshMutation],
+    ) -> Result<Option<u64>, EnforcementError> {
+        let Some(ref wal) = self.wal else {
+            return Ok(None);
+        };
+        let ts_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mut last_lsn = None;
+        for mutation in mutations {
+            let entry = mutation.to_wal_entry(ts_ns);
+            let lsn = wal
+                .append(&entry)
+                .map_err(|e| EnforcementError::Wal(e.to_string()))?;
+            last_lsn = Some(lsn);
+        }
+        if !wal.append_is_durable() {
+            wal.sync()
+                .map_err(|e| EnforcementError::Wal(e.to_string()))?;
+        }
+        if let Some(lsn) = last_lsn {
+            self.last_wal_lsn = Some(lsn);
+        }
+        Ok(last_lsn)
     }
 
     fn commit_block_state(
@@ -471,16 +510,16 @@ impl EnforcementService {
                     if deltas.is_empty() {
                         self.append_wal(&cmd)?
                     } else {
-                        let mut last_lsn = None;
-                        for delta in &deltas {
-                            let mutation = PendingMeshMutation::Unblock {
+                        let mutations: Vec<_> = deltas
+                            .iter()
+                            .map(|delta| PendingMeshMutation::Unblock {
                                 ip: delta.ip,
                                 node_id: delta.dot.node_id,
                                 incarnation: delta.dot.incarnation,
                                 counter: delta.dot.counter,
-                            };
-                            last_lsn = self.append_mesh_wal(&mutation)?;
-                        }
+                            })
+                            .collect();
+                        let last_lsn = self.append_mesh_wal_batch(&mutations)?;
                         local_unblock_deltas = deltas;
                         last_lsn
                     }
