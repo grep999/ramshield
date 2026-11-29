@@ -319,118 +319,6 @@ impl EnforcementService {
             false
         });
         self.metrics.inc_blocks();
-        // First-party local/operator blocks with mesh feature:
-        // Persist CRDT provenance to WAL before CRDT merge, so recovery
-        // can reconstruct the local node's own CRDT operations. This mirrors
-        // the durable-first pattern used by `append_mesh_wal` for externally-
-        // sourced mutations — without it, a crash before the next checkpoint
-        // leaves the local node without its own CRDT dot even though peers
-        // may already have received it.
-        #[cfg(feature = "mesh")]
-        if cmd.cidr.is_none() && cmd.source != "mesh" {
-            self.mesh_operator_suppressions.remove(&cmd.ip);
-            if let (Some(mesh), Some(handle)) = (&self.mesh_blocklist, &self.mesh_handle) {
-                // Step 1: Prepare CRDT dot without mutating state.
-                // The dot carries the local node's identity so it survives
-                // recovery via WAL MeshMutation entries.
-                let (ttl_ms, tier) = if cmd.ttl_seconds > 0 {
-                    (cmd.ttl_seconds.saturating_mul(1000), 2u8)
-                } else {
-                    (0, 0)
-                };
-                let ban_delta = mesh.prepare_ban(cmd.ip, ttl_ms, tier);
-                let unban_deltas = if cmd.ttl_seconds == 0 {
-                    Some(mesh.prepare_unban(cmd.ip))
-                } else {
-                    None
-                };
-
-                // Step 2: Write MeshMutation WAL entry with origin dot, sync
-                // before CRDT merge so the log is authoritative.
-                let mesh_mutation = PendingMeshMutation::Block {
-                    ip: cmd.ip,
-                    node_id: mesh.node_id(),
-                    incarnation: mesh.incarnation(),
-                    counter: ban_delta.dot.counter,
-                    created_at_ms: ban_delta.created_at_ms,
-                    expires_at_ms: ban_delta.expires_at_ms,
-                    tier: ban_delta.tier,
-                };
-
-                let lsn = self
-                    .append_mesh_wal(&mesh_mutation)
-                    .transpose()
-                    .unwrap_or(None);
-                // Belt-and-suspenders sync: the comment in append_wal already
-                // warns that a second fsync is cheap under SyncEach.
-                if let Some(lsn) = lsn {
-                    let _ = self.wal.as_mut().unwrap().sync();
-                    self.last_wal_lsn = Some(lsn);
-                }
-
-                // Step 3: Merge CRDT delta after WAL durability.
-                if !ban_delta.ip.is_none() {
-                    mesh.merge_delta(&ban_delta);
-                    self.metrics.inc_mesh_record_ban();
-                }
-
-                // Step 4: Broadcast to peers.
-                if !ban_delta.ip.is_none() {
-                    let report = handle
-                        .broadcast(ramshield_mesh::MeshMessage::Block(ban_delta))
-                        .await;
-                    for peer in report.peers.iter().filter(|peer| {
-                        peer.outcome != ramshield_mesh::transport::PeerSendOutcome::Written
-                    }) {
-                        warn!(
-                            peer = %peer.peer,
-                            outcome = ?peer.outcome,
-                            "mesh block was committed locally but broadcast was not delivered"
-                        );
-                    }
-                    if report.task_failures > 0 {
-                        warn!(
-                            task_failures = report.task_failures,
-                            "mesh block broadcast tasks failed before reporting outcomes"
-                        );
-                    }
-                }
-
-                // Handle unblock if TTL expired (cmd.ttl_seconds == 0).
-                if let Some(deltas) = unban_deltas {
-                    for delta in deltas {
-                        mesh.merge_unblock_delta(&delta);
-                        self.metrics.inc_mesh_record_unban();
-                    }
-
-                    if let Some(handle) = &self.mesh_handle {
-                        let report = handle
-                            .broadcast(ramshield_mesh::MeshMessage::Unblock(
-                                ramshield_mesh::UnblockDelta {
-                                    ip: cmd.ip,
-                                    dot: deltas.last().map(|d| d.dot).unwrap_or_default(),
-                                },
-                            ))
-                            .await;
-                        for peer in report.peers.iter().filter(|peer| {
-                            peer.outcome != ramshield_mesh::transport::PeerSendOutcome::Written
-                        }) {
-                            warn!(
-                                peer = %peer.peer,
-                                outcome = ?peer.outcome,
-                                "mesh unblock was committed locally but broadcast was not delivered"
-                            );
-                        }
-                        if report.task_failures > 0 {
-                            warn!(
-                                task_failures = report.task_failures,
-                                "mesh unblock broadcast tasks failed before reporting outcomes"
-                            );
-                        }
-                    }
-                }
-            }
-        }
         xdp_applied
     }
 
@@ -521,18 +409,90 @@ impl EnforcementService {
             .as_ref()
             .map(|s| s.barrier.lock().unwrap_or_else(|e| e.into_inner()));
 
+        // Prepare first-party mesh operations without publishing them. The
+        // exact origin dots are journalled before either the CRDT or Store is
+        // mutated. Permanent blocks (TTL=0) are blocks, never implicit unblocks.
+        #[cfg(feature = "mesh")]
+        let local_mesh_block = if incoming_mesh_mutation.is_none()
+            && wal_durability == WalDurability::Append
+            && cmd.action == EnforceAction::Block
+            && cmd.cidr.is_none()
+            && cmd.source != "mesh"
+        {
+            if self.wal.is_none() {
+                return Err(EnforcementError::Wal(
+                    "mesh-enabled local enforcement requires a WAL".into(),
+                ));
+            }
+            self.mesh_operator_suppressions.remove(&cmd.ip);
+            self.mesh_blocklist.as_ref().map(|mesh| {
+                let ttl_ms = cmd.ttl_seconds.saturating_mul(1_000);
+                let tier = if cmd.ttl_seconds > 0 { 2 } else { 0 };
+                mesh.prepare_ban(cmd.ip, ttl_ms, tier)
+            })
+        } else {
+            None
+        };
+
+        #[cfg(feature = "mesh")]
+        let local_mesh_unblocks = if incoming_mesh_mutation.is_none()
+            && wal_durability == WalDurability::Append
+            && cmd.action == EnforceAction::Unblock
+            && cmd.cidr.is_none()
+            && cmd.source != "mesh"
+        {
+            if self.wal.is_none() {
+                return Err(EnforcementError::Wal(
+                    "mesh-enabled local enforcement requires a WAL".into(),
+                ));
+            }
+            self.mesh_blocklist
+                .as_ref()
+                .map(|mesh| mesh.prepare_unban(cmd.ip))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        #[cfg(feature = "mesh")]
+        let local_mesh_block_mutation = local_mesh_block.as_ref().map(|delta| {
+            PendingMeshMutation::Block {
+                ip: delta.ip,
+                node_id: delta.dot.node_id,
+                incarnation: delta.dot.incarnation,
+                counter: delta.dot.counter,
+                created_at_ms: delta.created_at_ms,
+                expires_at_ms: (delta.expires_at_ms != u64::MAX)
+                    .then_some(delta.expires_at_ms),
+                tier: delta.tier,
+            }
+        });
+
         // Step 1: commit intent to WAL (durable) — before any state change.
         // A mesh mutation is persisted with its original CRDT dot so recovery
         // can rebuild the CRDT from the log; a second, provenance-free record
         // is never written for it.
         #[cfg(feature = "mesh")]
-        let wal_lsn = match incoming_mesh_mutation.as_ref() {
-            Some(mutation) => self.append_mesh_wal(mutation)?,
-            // The caller states that this decision is already durable (a mesh
-            // delta that was journalled with its origin dot when it was first
-            // applied), so only the projection is repaired here.
-            None if wal_durability == WalDurability::AlreadyDurable => None,
-            None => self.append_wal(&cmd)?,
+        let wal_lsn = if let Some(mutation) = incoming_mesh_mutation.as_ref() {
+            self.append_mesh_wal(mutation)?
+        } else if let Some(mutation) = local_mesh_block_mutation.as_ref() {
+            self.append_mesh_wal(mutation)?
+        } else if !local_mesh_unblocks.is_empty() {
+            let mut last_lsn = None;
+            for delta in &local_mesh_unblocks {
+                let mutation = PendingMeshMutation::Unblock {
+                    ip: delta.ip,
+                    node_id: delta.dot.node_id,
+                    incarnation: delta.dot.incarnation,
+                    counter: delta.dot.counter,
+                };
+                last_lsn = self.append_mesh_wal(&mutation)?.or(last_lsn);
+            }
+            last_lsn
+        } else if wal_durability == WalDurability::AlreadyDurable {
+            None
+        } else {
+            self.append_wal(&cmd)?
         };
         #[cfg(not(feature = "mesh"))]
         let wal_lsn = self.append_wal(&cmd)?;
@@ -585,6 +545,20 @@ impl EnforcementService {
             }
         }
 
+        #[cfg(feature = "mesh")]
+        if let Some(mesh) = &self.mesh_blocklist {
+            if let Some(delta) = local_mesh_block.as_ref() {
+                if mesh.merge_delta(delta) {
+                    self.metrics.inc_mesh_record_ban();
+                }
+            }
+            for delta in &local_mesh_unblocks {
+                if mesh.merge_unblock_delta(delta) {
+                    self.metrics.inc_mesh_record_unban();
+                }
+            }
+        }
+
         // Step 2: storage mutation.
         let now_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -595,6 +569,30 @@ impl EnforcementService {
                 self.commit_block_state(&cmd, now_ns)?;
 
                 drop(_ckpt_guard);
+                // The exact CRDT operation is already durable and merged.
+                // Network delivery is deliberately outside the checkpoint
+                // barrier; a failed send is repaired by WAL replication.
+                #[cfg(feature = "mesh")]
+                if let Some(delta) = local_mesh_block.clone()
+                    && let Some(handle) = &self.mesh_handle
+                {
+                    let report = handle
+                        .broadcast(ramshield_mesh::MeshMessage::Block(delta))
+                        .await;
+                    for peer in report.peers.iter().filter(|peer| {
+                        peer.outcome != ramshield_mesh::transport::PeerSendOutcome::Written
+                    }) {
+                        warn!(
+                            peer = %peer.peer,
+                            outcome = ?peer.outcome,
+                            "durable local mesh block was not delivered; WAL replication will retry"
+                        );
+                    }
+                    if report.task_failures > 0 {
+                        warn!(task_failures = report.task_failures,
+                            "durable local mesh block broadcast task failed; WAL replication will retry");
+                    }
+                }
                 // Step 3: dataplane (barrier released — XDP stays outside).
                 let xdp_applied = self.apply_block_projection(&cmd).await;
                 let result = EnforceResult {
@@ -626,7 +624,7 @@ impl EnforcementService {
                 // store-side); gossip IO happens after drop so the std mutex
                 // never lives across .await (P0-A: run() future must be Send).
                 #[cfg(feature = "mesh")]
-                let mut pending_unban_deltas = Vec::new();
+                let pending_unban_deltas = local_mesh_unblocks.clone();
                 if let Some(network) = cmd.cidr {
                     self.cidr_expirations.remove(&network);
                     if let Some(shared) = &self.checkpoint_shared {
@@ -641,16 +639,9 @@ impl EnforcementService {
                     // live unblock activity. A CIDR unblock is NOT an IP unban.
                     #[cfg(feature = "mesh")]
                     {
-                        if let Some(mesh) = &self.mesh_blocklist {
-                            if cmd.source != "mesh" {
-                                // A local/operator unblock originates its own
-                                // tombstone and publishes it to the peers.
-                                pending_unban_deltas = mesh.record_unban(cmd.ip);
-                            }
-                            // An incoming mesh tombstone was already merged with
-                            // its origin dot and must not be re-originated here.
-                            self.metrics.inc_mesh_record_unban();
-                        }
+                        // Local tombstones were prepared, journalled and
+                        // merged above. Incoming mesh tombstones were merged
+                        // with their original dots and are never re-originated.
                         if cmd.source != "mesh" {
                             self.mesh_operator_suppressions.insert(cmd.ip);
                         }
