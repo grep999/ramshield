@@ -220,6 +220,9 @@ impl EnforcementService {
 
     /// Attach WAL for durable enforcement (append-before-mutate ordering).
     pub fn with_wal(mut self, wal: Arc<Wal>) -> Self {
+        // On startup, the WAL has already been replayed by the boot path;
+        // its durable tail is therefore the safe replication ceiling.
+        self.last_wal_lsn = Some(wal.durable_lsn());
         self.wal = Some(wal);
         self
     }
