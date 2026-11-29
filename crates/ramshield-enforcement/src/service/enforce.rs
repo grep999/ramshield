@@ -172,7 +172,7 @@ impl EnforcementService {
             // `append_is_durable()` keeps the cost honest: under `SyncEach`
             // the append already fsynced, and a second fsync would be pure
             // waste on the hot path.
-            if !wal.append_is_durable()
+            if wal.durable_lsn() < lsn
                 && let Err(error) = wal.sync()
             {
                 #[cfg(feature = "mesh")]
@@ -213,7 +213,7 @@ impl EnforcementService {
                 return Err(EnforcementError::Wal(error.to_string()));
             }
         };
-        if !wal.append_is_durable()
+        if wal.durable_lsn() < lsn
             && let Err(error) = wal.sync()
         {
             self.wal_uncertain = true;
@@ -254,13 +254,13 @@ impl EnforcementService {
             };
             last_lsn = Some(lsn);
         }
-        if !wal.append_is_durable()
-            && let Err(error) = wal.sync()
-        {
-            self.wal_uncertain = true;
-            return Err(EnforcementError::Wal(error.to_string()));
-        }
         if let Some(lsn) = last_lsn {
+            if wal.durable_lsn() < lsn
+                && let Err(error) = wal.sync()
+            {
+                self.wal_uncertain = true;
+                return Err(EnforcementError::Wal(error.to_string()));
+            }
             self.last_wal_lsn = Some(lsn);
         }
         Ok(last_lsn)
