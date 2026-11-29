@@ -519,8 +519,7 @@ impl EnforcementService {
             self.append_mesh_wal(mutation)?
         } else if wal_durability == WalDurability::AlreadyDurable {
             None
-        } else if cmd.source != "mesh"
-            && cmd.cidr.is_none()
+        } else if cmd.cidr.is_none()
             && let Some(mesh) = self.mesh_blocklist.as_ref()
         {
             match cmd.action {
@@ -751,7 +750,9 @@ impl EnforcementService {
                         // before the Store mutation. Incoming tombstones were
                         // merged from their provenance-bearing WAL record.
                         // Never generate a second, unjournaled tombstone.
-                        if cmd.source != "mesh" {
+                        if incoming_mesh_mutation.is_none()
+                            && wal_durability != WalDurability::AlreadyDurable
+                        {
                             self.mesh_operator_suppressions.insert(cmd.ip);
                         }
                         self.mesh_applied_ips.remove(&cmd.ip);
