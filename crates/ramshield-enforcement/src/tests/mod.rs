@@ -1750,6 +1750,67 @@ async fn failed_local_mesh_wal_append_does_not_publish_crdt_or_store_state() {
 
 #[cfg(feature = "mesh")]
 #[tokio::test]
+async fn failed_local_mesh_wal_sync_does_not_publish_crdt_or_store_state() {
+    use ramshield_mesh::aworset::AworsetBlocklist;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_mesh_wal_sync_failure_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::None,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    wal.append(&WalEntry::Delete {
+        key: "seed".into(),
+        ts_ns: 1,
+    })
+    .expect("append seed record");
+    wal.sync().expect("sync seed record");
+    wal.fail_next_sync();
+
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let mut service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+    let target = ip([203, 0, 113, 85]);
+
+    assert!(matches!(
+        service.enforce(block_cmd(target, 0)).await,
+        Err(EnforcementError::Wal(_))
+    ));
+    assert!(wal.is_poisoned(), "failed sync must poison the WAL writer");
+    assert!(service.wal_uncertain);
+    assert!(mesh.is_empty(), "failed sync must not publish the CRDT dot");
+    assert!(!service.blocked_ips.contains(&target));
+    assert!(!matches!(
+        service.store.get(&target),
+        Some(Value::IpRecord(record))
+            if matches!(record.block_state, BlockState::Blocked { .. })
+    ));
+
+    let retry_target = ip([203, 0, 113, 86]);
+    assert!(matches!(
+        service.enforce(block_cmd(retry_target, 0)).await,
+        Err(EnforcementError::Wal(message)) if message.contains("uncertain")
+    ));
+    assert!(mesh.is_empty());
+
+    drop(service);
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
 async fn enforcement_actor_stops_on_uncertain_mesh_wal_outcome() {
     use ramshield_mesh::aworset::AworsetBlocklist;
 
