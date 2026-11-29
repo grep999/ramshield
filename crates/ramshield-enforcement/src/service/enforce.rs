@@ -455,18 +455,18 @@ impl EnforcementService {
         };
 
         #[cfg(feature = "mesh")]
-        let local_mesh_block_mutation = local_mesh_block.as_ref().map(|delta| {
-            PendingMeshMutation::Block {
-                ip: delta.ip,
-                node_id: delta.dot.node_id,
-                incarnation: delta.dot.incarnation,
-                counter: delta.dot.counter,
-                created_at_ms: delta.created_at_ms,
-                expires_at_ms: (delta.expires_at_ms != u64::MAX)
-                    .then_some(delta.expires_at_ms),
-                tier: delta.tier,
-            }
-        });
+        let local_mesh_block_mutation =
+            local_mesh_block
+                .as_ref()
+                .map(|delta| PendingMeshMutation::Block {
+                    ip: delta.ip,
+                    node_id: delta.dot.node_id,
+                    incarnation: delta.dot.incarnation,
+                    counter: delta.dot.counter,
+                    created_at_ms: delta.created_at_ms,
+                    expires_at_ms: (delta.expires_at_ms != u64::MAX).then_some(delta.expires_at_ms),
+                    tier: delta.tier,
+                });
 
         // Step 1: commit intent to WAL (durable) — before any state change.
         // A mesh mutation is persisted with its original CRDT dot so recovery
@@ -589,8 +589,10 @@ impl EnforcementService {
                         );
                     }
                     if report.task_failures > 0 {
-                        warn!(task_failures = report.task_failures,
-                            "durable local mesh block broadcast task failed; WAL replication will retry");
+                        warn!(
+                            task_failures = report.task_failures,
+                            "durable local mesh block broadcast task failed; WAL replication will retry"
+                        );
                     }
                 }
                 // Step 3: dataplane (barrier released — XDP stays outside).
@@ -714,7 +716,6 @@ impl EnforcementService {
     }
 }
 
-
 #[cfg(all(test, feature = "mesh"))]
 mod mesh_durability_regression_tests {
     use super::{PendingMeshMutation, WalEntry};
@@ -735,15 +736,21 @@ mod mesh_durability_regression_tests {
             incarnation: delta.dot.incarnation,
             counter: delta.dot.counter,
             created_at_ms: delta.created_at_ms,
-            expires_at_ms: (delta.expires_at_ms != u64::MAX)
-                .then_some(delta.expires_at_ms),
+            expires_at_ms: (delta.expires_at_ms != u64::MAX).then_some(delta.expires_at_ms),
             tier: delta.tier,
         };
-        let WalEntry::MeshMutation { action, expires_at_ms, .. } = mutation.to_wal_entry(1)
+        let WalEntry::MeshMutation {
+            action,
+            expires_at_ms,
+            ..
+        } = mutation.to_wal_entry(1)
         else {
             panic!("local mesh block must be encoded as MeshMutation");
         };
         assert_eq!(action, MeshMutationAction::Block);
-        assert_eq!(expires_at_ms, None, "None is the WAL representation of a permanent block");
+        assert_eq!(
+            expires_at_ms, None,
+            "None is the WAL representation of a permanent block"
+        );
     }
 }
