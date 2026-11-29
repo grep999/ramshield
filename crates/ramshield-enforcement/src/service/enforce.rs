@@ -424,7 +424,6 @@ impl EnforcementService {
                     "mesh-enabled local enforcement requires a WAL".into(),
                 ));
             }
-            self.mesh_operator_suppressions.remove(&cmd.ip);
             self.mesh_blocklist.as_ref().map(|mesh| {
                 let ttl_ms = cmd.ttl_seconds.saturating_mul(1_000);
                 let tier = if cmd.ttl_seconds > 0 { 2 } else { 0 };
@@ -515,7 +514,7 @@ impl EnforcementService {
                     expires_at_ms,
                     tier,
                 } => {
-                    mesh.merge_delta(&ramshield_mesh::aworset::ClusterBlockDelta {
+                    let delta = ramshield_mesh::aworset::ClusterBlockDelta {
                         ip: *ip,
                         dot: ramshield_mesh::aworset::ClusterDot {
                             node_id: *node_id,
@@ -525,7 +524,11 @@ impl EnforcementService {
                         created_at_ms: *created_at_ms,
                         expires_at_ms: expires_at_ms.unwrap_or(u64::MAX),
                         tier: *tier,
-                    });
+                    };
+                    if mesh.merge_delta(&delta) {
+                        self.metrics.inc_mesh_record_ban();
+                    }
+                    self.mesh_projection_pending.insert(*ip);
                 }
                 PendingMeshMutation::Unblock {
                     ip,
@@ -533,14 +536,18 @@ impl EnforcementService {
                     incarnation,
                     counter,
                 } => {
-                    mesh.merge_unblock_delta(&ramshield_mesh::aworset::ClusterUnblockDelta {
+                    let delta = ramshield_mesh::aworset::ClusterUnblockDelta {
                         ip: *ip,
                         dot: ramshield_mesh::aworset::ClusterDot {
                             node_id: *node_id,
                             incarnation: *incarnation,
                             counter: *counter,
                         },
-                    });
+                    };
+                    if mesh.merge_unblock_delta(&delta) {
+                        self.metrics.inc_mesh_record_unban();
+                    }
+                    self.mesh_projection_pending.insert(*ip);
                 }
             }
         }
@@ -548,14 +555,17 @@ impl EnforcementService {
         #[cfg(feature = "mesh")]
         if let Some(mesh) = &self.mesh_blocklist {
             if let Some(delta) = local_mesh_block.as_ref() {
+                self.mesh_operator_suppressions.remove(&cmd.ip);
                 if mesh.merge_delta(delta) {
                     self.metrics.inc_mesh_record_ban();
                 }
+                self.mesh_projection_pending.insert(cmd.ip);
             }
             for delta in &local_mesh_unblocks {
                 if mesh.merge_unblock_delta(delta) {
                     self.metrics.inc_mesh_record_unban();
                 }
+                self.mesh_projection_pending.insert(delta.ip);
             }
         }
 
