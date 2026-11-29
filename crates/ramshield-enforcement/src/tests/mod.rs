@@ -1572,6 +1572,34 @@ async fn local_mesh_unblock_journals_every_observed_origin_dot() {
     assert!(mesh.active_ips(u64::MAX - 1).is_empty());
     assert_eq!(mesh.export_snapshot().unblocks.len(), 2);
 
+    // Independent boot replay must fold both origin tombstones and leave no
+    // aggregate Store block behind after restart.
+    let recovered_store = Arc::new(Store::new(16));
+    recovered_store
+        .traffic
+        .ram_limit_mb
+        .store(512, Ordering::Relaxed);
+    let restored = replay_wal_into_store_seeded_with_mesh(
+        &recovered_store,
+        &wal,
+        0,
+        std::collections::HashMap::new(),
+        None,
+    )
+    .expect("replay mesh WAL after restart");
+    assert!(
+        restored.is_empty(),
+        "a fully tombstoned multi-origin IP must not be restored"
+    );
+    assert!(
+        !matches!(
+            recovered_store.get(&target),
+            Some(Value::IpRecord(record))
+                if matches!(record.block_state, BlockState::Blocked { .. })
+        ),
+        "replay must not resurrect the IP after all origin dots were removed"
+    );
+
     drop(service);
     drop(wal);
     let _ = std::fs::remove_dir_all(&dir);
