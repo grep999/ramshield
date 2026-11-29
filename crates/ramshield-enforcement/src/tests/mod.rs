@@ -1435,6 +1435,7 @@ async fn local_mesh_wal_records_match_block_and_unblock_actions() {
         .enforce(block_cmd(target, 0))
         .await
         .expect("permanent block");
+    assert!(service.mesh_applied_ips.contains(&target));
     let block_entries = wal.replay().expect("replay block WAL");
     assert_eq!(
         block_entries.len(),
@@ -1454,6 +1455,7 @@ async fn local_mesh_wal_records_match_block_and_unblock_actions() {
     }
 
     service.enforce(unblock_cmd(target)).await.expect("unblock");
+    assert!(!service.mesh_applied_ips.contains(&target));
     let entries = wal.replay().expect("replay block and unblock WAL");
     assert_eq!(
         entries.len(),
@@ -1661,10 +1663,8 @@ async fn failed_local_mesh_wal_append_does_not_publish_crdt_or_store_state() {
         )
         .expect("open WAL"),
     );
-    wal.append(&WalEntry::Insert {
+    wal.append(&WalEntry::Delete {
         key: "seed".into(),
-        value_json: "{}".into(),
-        ttl_secs: None,
         ts_ns: 1,
     })
     .expect("seed WAL segment");
