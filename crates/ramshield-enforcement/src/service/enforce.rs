@@ -414,14 +414,16 @@ impl EnforcementService {
         #[cfg(feature = "mesh")]
         let mut local_block_delta: Option<ramshield_mesh::aworset::ClusterBlockDelta> = None;
         #[cfg(feature = "mesh")]
-        let mut local_unblock_deltas: Vec<ramshield_mesh::aworset::ClusterUnblockDelta> = Vec::new();
+        let mut local_unblock_deltas: Vec<ramshield_mesh::aworset::ClusterUnblockDelta> =
+            Vec::new();
 
         #[cfg(feature = "mesh")]
         let wal_lsn = if let Some(mutation) = incoming_mesh_mutation.as_ref() {
             self.append_mesh_wal(mutation)?
         } else if wal_durability == WalDurability::AlreadyDurable {
             None
-        } else if cmd.source != "mesh" && cmd.cidr.is_none()
+        } else if cmd.source != "mesh"
+            && cmd.cidr.is_none()
             && let Some(mesh) = self.mesh_blocklist.as_ref()
         {
             match cmd.action {
