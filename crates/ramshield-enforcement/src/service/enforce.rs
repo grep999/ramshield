@@ -145,10 +145,6 @@ impl EnforcementService {
             let lsn = match wal.append(&entry) {
                 Ok(lsn) => lsn,
                 Err(error) => {
-                    #[cfg(feature = "mesh")]
-                    {
-                        self.wal_uncertain = true;
-                    }
                     return Err(EnforcementError::Wal(error.to_string()));
                 }
             };
@@ -171,10 +167,6 @@ impl EnforcementService {
             if !wal.append_is_durable()
                 && let Err(error) = wal.sync()
             {
-                #[cfg(feature = "mesh")]
-                {
-                    self.wal_uncertain = true;
-                }
                 return Err(EnforcementError::Wal(error.to_string()));
             }
             self.last_wal_lsn = Some(lsn);
@@ -435,7 +427,8 @@ impl EnforcementService {
         // from every retry consumer.
         if let Some(cached) = self.processed_results.get(&cmd.decision_id) {
             trace!(decision_id = %cmd.decision_id, "duplicate decision — returning cached original result");
-            if cached.committed && !cached.applied
+            if cached.committed
+                && !cached.applied
                 && let Some(error) = &cached.error
             {
                 return Err(EnforcementError::Storage(error.clone()));
@@ -475,8 +468,12 @@ impl EnforcementService {
         #[cfg(feature = "mesh")]
         if let Some(mutation) = incoming_mesh_mutation.as_ref() {
             let (mutation_ip, action_matches) = match mutation {
-                PendingMeshMutation::Block { ip, .. } => (*ip, matches!(&cmd.action, EnforceAction::Block)),
-                PendingMeshMutation::Unblock { ip, .. } => (*ip, matches!(&cmd.action, EnforceAction::Unblock)),
+                PendingMeshMutation::Block { ip, .. } => {
+                    (*ip, matches!(&cmd.action, EnforceAction::Block))
+                }
+                PendingMeshMutation::Unblock { ip, .. } => {
+                    (*ip, matches!(&cmd.action, EnforceAction::Unblock))
+                },
             };
             if cmd.cidr.is_some() || cmd.ip != mutation_ip || !action_matches {
                 return Err(EnforcementError::InvalidCommand(
@@ -632,12 +629,12 @@ impl EnforcementService {
             .unwrap_or(0);
         match cmd.action {
             EnforceAction::Block => {
+                #[cfg(feature = "mesh")]
                 if let Err(error) = self.commit_block_state(&cmd, now_ns) {
-                    #[cfg(feature = "mesh")]
                     if local_block_delta.is_some()
-                        || incoming_mesh_mutation
-                            .as_ref()
-                            .is_some_and(|mutation| matches!(mutation, PendingMeshMutation::Block { .. }))
+                        || incoming_mesh_mutation.as_ref().is_some_and(|mutation| {
+                            matches!(mutation, PendingMeshMutation::Block { .. })
+                        })
                     {
                         // The mesh mutation is already durable and merged. Preserve
                         // its identity across caller retries and let the bounded
@@ -660,6 +657,8 @@ impl EnforcementService {
                     }
                     return Err(error);
                 }
+                #[cfg(not(feature = "mesh"))]
+                self.commit_block_state(&cmd, now_ns)?;
                 #[cfg(feature = "mesh")]
                 if self.mesh_blocklist.is_some() && cmd.cidr.is_none() {
                     self.mesh_applied_ips.insert(cmd.ip);
