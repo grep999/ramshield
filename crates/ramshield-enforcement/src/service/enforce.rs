@@ -44,9 +44,23 @@ impl PendingMeshMutation {
     /// Reject malformed provenance before it can enter the WAL or CRDT.
     pub(crate) fn is_valid(&self) -> bool {
         match self {
-            Self::Block { ip, node_id, incarnation, counter, .. }
-            | Self::Unblock { ip, node_id, incarnation, counter } => {
-                !ip.is_unspecified() && *node_id != 0 && !incarnation.is_nil() && *counter != 0
+            Self::Block {
+                ip,
+                node_id,
+                incarnation,
+                counter,
+                ..
+            }
+            | Self::Unblock {
+                ip,
+                node_id,
+                incarnation,
+                counter,
+            } => {
+                !ip.is_unspecified()
+                    && *node_id != 0
+                    && !incarnation.is_nil()
+                    && *counter != 0
             }
         }
     }
