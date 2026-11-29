@@ -1798,3 +1798,64 @@ async fn enforcement_actor_stops_on_uncertain_mesh_wal_outcome() {
     drop(wal);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn incoming_mesh_mutation_must_match_command_ip_and_action() {
+    use ramshield_mesh::aworset::AworsetBlocklist;
+    use crate::service::enforce::PendingMeshMutation;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_mesh_mutation_contract_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::GroupCommit,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let mut service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(mesh.clone());
+    let target = ip([203, 0, 113, 83]);
+    let incarnation = Uuid::new_v4();
+    let mutation = PendingMeshMutation::Block {
+        ip: target,
+        node_id: 88,
+        incarnation,
+        counter: 1,
+        created_at_ms: 1,
+        expires_at_ms: None,
+        tier: 2,
+    };
+
+    let wrong_ip = service
+        .enforce_mesh_mutation(block_cmd(ip([203, 0, 113, 84]), 0), mutation.clone())
+        .await;
+    assert!(matches!(wrong_ip, Err(EnforcementError::InvalidCommand(_))));
+
+    let wrong_action = service
+        .enforce_mesh_mutation(unblock_cmd(target), mutation)
+        .await;
+    assert!(matches!(
+        wrong_action,
+        Err(EnforcementError::InvalidCommand(_))
+    ));
+
+    assert!(wal.replay().expect("replay WAL").is_empty());
+    assert!(mesh.is_empty());
+    assert!(!service.blocked_ips.contains(&target));
+
+    drop(service);
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
