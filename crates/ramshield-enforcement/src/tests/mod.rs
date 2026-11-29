@@ -1733,3 +1733,68 @@ async fn failed_local_mesh_wal_append_does_not_publish_crdt_or_store_state() {
     drop(wal);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn enforcement_actor_stops_on_uncertain_mesh_wal_outcome() {
+    use ramshield_mesh::aworset::AworsetBlocklist;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_mesh_wal_shutdown_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::None,
+            64,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    wal.append(&WalEntry::Delete {
+        key: "seed".into(),
+        ts_ns: 1,
+    })
+    .expect("seed WAL segment");
+    wal.sync().expect("sync seed record");
+    let poison = next_segment_path(&dir);
+    std::fs::create_dir_all(&poison).expect("poison next WAL segment");
+
+    let store = Arc::new(Store::new(16));
+    store.traffic.ram_limit_mb.store(512, Ordering::Relaxed);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let service = EnforcementService::new(
+        store,
+        Arc::new(Metrics::new()),
+        Box::new(RecordingApplier::new()),
+        Arc::clone(&shutdown),
+    )
+    .with_wal(Arc::clone(&wal))
+    .with_mesh_blocklist(mesh.clone());
+    let (tx, rx) = mpsc::channel(4);
+    let actor = tokio::spawn(service.run(rx));
+
+    tx.send(block_cmd(ip([203, 0, 113, 82]), 0))
+        .await
+        .expect("send command");
+    let result = tokio::time::timeout(Duration::from_secs(2), actor)
+        .await
+        .expect("enforcement actor must fail-stop promptly")
+        .expect("join enforcement actor");
+    assert!(result.is_err(), "uncertain WAL outcome must terminate actor");
+    assert!(
+        shutdown.load(Ordering::Acquire),
+        "fatal WAL state must set the shared enforcement shutdown flag"
+    );
+    assert!(mesh.is_empty(), "failed WAL write must not publish mesh state");
+
+    drop(tx);
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
