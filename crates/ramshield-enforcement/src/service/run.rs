@@ -216,8 +216,7 @@ impl EnforcementService {
                 handle.shutdown();
             }
             return Err(EnforcementError::Wal(
-                "mesh WAL commit outcome is uncertain; shutting down for restart recovery"
-                    .into(),
+                "mesh WAL commit outcome is uncertain; shutting down for restart recovery".into(),
             )
             .into());
         }
