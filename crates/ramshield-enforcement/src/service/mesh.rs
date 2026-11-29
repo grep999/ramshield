@@ -87,24 +87,13 @@ impl EnforcementService {
         let _checkpoint_guard = checkpoint_arc
             .as_ref()
             .map(|shared| shared.barrier.lock().unwrap_or_else(|e| e.into_inner()));
-        if let Some(wal) = self.wal.as_ref() {
-            let ts_ns = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_nanos() as u64)
-                .unwrap_or(0);
-            let mutation = PendingMeshMutation::Unblock {
-                ip: delta.ip,
-                node_id: delta.dot.node_id,
-                incarnation: delta.dot.incarnation,
-                counter: delta.dot.counter,
-            };
-            let lsn = wal
-                .append(&mutation.to_wal_entry(ts_ns))
-                .map_err(|error| EnforcementError::Wal(error.to_string()))?;
-            wal.sync()
-                .map_err(|error| EnforcementError::Wal(error.to_string()))?;
-            self.last_wal_lsn = Some(lsn);
-        }
+        let mutation = PendingMeshMutation::Unblock {
+            ip: delta.ip,
+            node_id: delta.dot.node_id,
+            incarnation: delta.dot.incarnation,
+            counter: delta.dot.counter,
+        };
+        let _lsn = self.append_mesh_wal(&mutation)?;
         if let Some(mesh) = &self.mesh_blocklist {
             mesh.merge_unblock_delta(delta);
         }
