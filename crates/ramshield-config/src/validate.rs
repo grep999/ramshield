@@ -168,7 +168,9 @@ impl Config {
     fn validate_mesh(&self) -> anyhow::Result<()> {
         if self.mesh.enabled {
             if !self.wal.enabled {
-                anyhow::bail!("mesh.enabled=true requires wal.enabled=true for durable replication");
+                anyhow::bail!(
+                    "mesh.enabled=true requires wal.enabled=true for durable replication"
+                );
             }
             if self.mesh.node_id == 0 {
                 anyhow::bail!("mesh.node_id must be non-zero when mesh is enabled");
