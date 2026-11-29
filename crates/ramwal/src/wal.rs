@@ -87,6 +87,8 @@ struct Inner {
     /// fsynced leaves a new segment that may not survive a crash, so the
     /// instance is poisoned exactly as for a data fsync failure.
     fail_next_dir_fsync: bool,
+    /// Test seam: makes the next durability barrier fail before fsync.
+    fail_next_sync: bool,
 }
 
 impl Inner {
@@ -94,6 +96,10 @@ impl Inner {
     /// Advancing `durable_lsn` is the caller's job — it must know the
     /// in-flight LSN range covered by this barrier.
     fn sync_inner(&mut self) -> std::io::Result<()> {
+        if self.fail_next_sync {
+            self.fail_next_sync = false;
+            return Err(std::io::Error::other("injected sync failure"));
+        }
         self.writer.flush()?;
         self.file.sync_data()?;
         Ok(())
@@ -192,6 +198,7 @@ impl Wal {
                 fail_next_write: false,
                 fail_next_diskfull: false,
                 fail_next_dir_fsync: false,
+                fail_next_sync: false,
             })),
             compression: config.compression,
             durability: config.durability,
@@ -420,6 +427,15 @@ impl Wal {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .fail_next_diskfull = true;
+    }
+
+    /// Test seam: make the next flush/fsync durability barrier fail.
+    #[doc(hidden)]
+    pub fn fail_next_sync(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fail_next_sync = true;
     }
 
     /// True once a write-side storage failure has poisoned this instance.
