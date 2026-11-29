@@ -236,6 +236,15 @@ impl Wal {
         }
     }
 
+    /// Test seam: make the next underlying RAMWAL durability barrier fail.
+    #[doc(hidden)]
+    pub fn fail_next_sync(&self) {
+        let guard = self.guard.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(inner) = guard.as_ref() {
+            inner.fail_next_sync();
+        }
+    }
+
     /// Whether an `append` is already durable when it returns.
     ///
     /// `SyncEach` fsyncs inside `append`, so a caller that needs the record
