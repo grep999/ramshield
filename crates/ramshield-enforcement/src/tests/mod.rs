@@ -2174,7 +2174,7 @@ async fn multi_origin_unblock_sync_failure_keeps_all_origin_dots_active() {
         Wal::open(
             dir.to_str().expect("WAL path"),
             false,
-            ramshield_types::Durability::GroupCommit,
+            ramshield_types::Durability::Flush,
             64 * 1024 * 1024,
             0,
         )
@@ -2264,7 +2264,7 @@ async fn multi_origin_unblock_partial_wal_append_does_not_publish_tombstones() {
         Wal::open(
             dir.to_str().expect("WAL path"),
             false,
-            ramshield_types::Durability::GroupCommit,
+            ramshield_types::Durability::Flush,
             64 * 1024 * 1024,
             0,
         )
