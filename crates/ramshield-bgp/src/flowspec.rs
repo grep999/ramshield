@@ -411,7 +411,7 @@ impl FlowSpecNLRI {
         let len = components.len();
         if len < 240 {
             let mut buf = Vec::with_capacity(len + 1);
-            buf.push(len as u8);
+            buf.push(crate::len_u8(len, "FlowSpec NLRI")?);
             buf.extend_from_slice(&components);
             return Ok(buf);
         }

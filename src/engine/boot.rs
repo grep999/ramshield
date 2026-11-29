@@ -396,7 +396,7 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
                         }
                         _ => {
                             tracing::warn!(
-                                "MANIFEST snap_lsn={} but snapshot missing — full WAL replay",
+                                "MANIFEST snap_lsn={} but snapshot missing or unreadable — full WAL replay",
                                 snap_lsn
                             );
                             false

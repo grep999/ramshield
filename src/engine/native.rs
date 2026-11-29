@@ -354,6 +354,8 @@ fn preflight_linux(interface: &str) -> std::io::Result<()> {
     if ifindex == 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: socket(2) takes integer arguments only (no pointers); the result is
+    // checked for failure before the descriptor is used.
     let fd = unsafe {
         libc::socket(
             libc::AF_PACKET,
@@ -374,10 +376,14 @@ fn preflight_linux(interface: &str) -> std::io::Result<()> {
             PACKET_IGNORE_OUTGOING,
             &ignore_outgoing,
         )?;
+        // SAFETY: sockaddr_ll is a plain C struct of integers and byte arrays; the
+        // all-zero bit pattern is a valid value.
         let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
         addr.sll_family = libc::AF_PACKET as u16;
         addr.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
         addr.sll_ifindex = ifindex as i32;
+        // SAFETY: `addr` is a live, initialised sockaddr_ll and the length passed is its
+        // exact size; `fd` is the AF_PACKET socket opened above.
         let rc = unsafe {
             libc::bind(
                 fd,
@@ -390,6 +396,8 @@ fn preflight_linux(interface: &str) -> std::io::Result<()> {
         }
         Ok(())
     })();
+    // SAFETY: `fd` was opened above and is closed exactly once here; it is not
+    // used afterwards.
     unsafe {
         libc::close(fd);
     }
@@ -432,6 +440,8 @@ fn run_linux(
     // 4. Kernel descriptor validation (will be re-checked per-block).
     // No unsafe mmap yet.
     // Proceed to socket creation, bind, and ring allocation.
+    // SAFETY: socket(2) takes integer arguments only (no pointers); the result is
+    // checked for failure before the descriptor is used.
     let fd = unsafe {
         libc::socket(
             libc::AF_PACKET,
@@ -456,6 +466,8 @@ fn run_linux(
         &metrics,
         &disconnect_log_emissions,
     );
+    // SAFETY: `fd` was opened above and is closed exactly once; the ingest loop
+    // has returned, so nothing else uses it.
     unsafe {
         libc::close(fd);
     }
@@ -499,10 +511,14 @@ fn run_socket(
     )?;
 
     // B02: Bind to the correct interface.
+    // SAFETY: sockaddr_ll is a plain C struct of integers and byte arrays; the
+    // all-zero bit pattern is a valid value.
     let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
     addr.sll_family = libc::AF_PACKET as u16;
     addr.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
     addr.sll_ifindex = ifindex as i32;
+    // SAFETY: `addr` is a live, initialised sockaddr_ll and the length passed is its
+    // exact size; `fd` is the AF_PACKET socket opened above.
     let rc = unsafe {
         libc::bind(
             fd,
@@ -539,6 +555,9 @@ fn run_socket(
         return Err(std::io::Error::other("TPACKET ring length invalid"));
     }
     // B02: mmap the kernel ring; error immediately on failure.
+    // SAFETY: null address hint, `ring_len` validated above, `fd` is the bound
+    // TPACKET_V3 socket with its ring configured; MAP_FAILED is checked
+    // immediately below.
     let map = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -576,6 +595,8 @@ fn run_socket(
                     worker,
                     block_idx, block_size, ring_len, "rejecting invalid TPACKET_V3 block offset"
                 );
+                // SAFETY: `map` is the live mapping of `ring_len` bytes returned by mmap above;
+                // it is unmapped once and the function returns without touching it.
                 unsafe {
                     libc::munmap(map, ring_len);
                 }
@@ -584,6 +605,8 @@ fn run_socket(
                 ));
             }
         };
+        // SAFETY: `block_offset` was range-checked against `ring_len` (checked_range_end)
+        // above, so the descriptor lies inside the live mapping.
         let block_ptr = unsafe { (map as *mut u8).add(block_offset) as *mut TpacketBlockDesc };
         // B02: Read block status safely and re-validate before proceeding.
         // ponytail: volatile is deliberate — block_status is written by the
@@ -591,8 +614,11 @@ fn run_socket(
         // read/write is the correct TPACKET_V3 protocol idiom (same as
         // libpcap); swapping to atomics would break the kernel contract.
         let status =
+            // SAFETY: `block_ptr` points into the live mmap ring (offset validated against
+            // `ring_len` above); the field is shared with the kernel, hence volatile.
             unsafe { std::ptr::read_volatile(std::ptr::addr_of!((*block_ptr).hdr.block_status)) };
         if status & TP_STATUS_USER == 0 {
+            // SAFETY: `pollfd` is a live local and nfds is 1.
             let rc = unsafe { libc::poll(&mut pollfd, 1, 50) };
             if rc < 0 {
                 let error = std::io::Error::last_os_error();
@@ -623,6 +649,9 @@ fn run_socket(
                 block_idx, blk_len, block_size, "rejecting invalid TPACKET_V3 block length"
             );
             std::sync::atomic::fence(Ordering::Release);
+            // SAFETY: `block_ptr` points into the live mmap ring (offset validated against
+            // `ring_len` above); the field is shared with the kernel, hence volatile.
+            // The Release fence above orders our reads before handing the block back.
             unsafe {
                 std::ptr::write_volatile(
                     std::ptr::addr_of_mut!((*block_ptr).hdr.block_status),
@@ -632,7 +661,9 @@ fn run_socket(
             block_idx = (block_idx + 1) % block_nr;
             continue;
         }
+        // SAFETY: `block_ptr` is inside the live mapping (validated above).
         let num = unsafe { (*block_ptr).hdr.num_pkts };
+        // SAFETY: `block_ptr` is inside the live mapping (validated above).
         let first = unsafe { (*block_ptr).hdr.offset_to_first_pkt as usize };
         // SAFETY: blk_len and block_ptr were validated above; the walker
         // re-validates every descriptor offset against block and ring bounds.
@@ -661,6 +692,9 @@ fn run_socket(
             }
         }
         std::sync::atomic::fence(Ordering::Release);
+        // SAFETY: `block_ptr` points into the live mmap ring (offset validated against
+        // `ring_len` above); the field is shared with the kernel, hence volatile.
+        // The Release fence above orders our reads before handing the block back.
         unsafe {
             std::ptr::write_volatile(
                 std::ptr::addr_of_mut!((*block_ptr).hdr.block_status),
@@ -775,6 +809,7 @@ unsafe fn walk_block_packets(
                 // can be used only as a candidate. Continue only when the
                 // checked chain proves the next descriptor remains in this
                 // block and the mapped ring; otherwise abandon the block.
+                // SAFETY: `hdr` was validated in-bounds above (see the preceding checks).
                 let next = unsafe { (*hdr).tp_next_offset as usize };
                 match checked_next_tpacket_offset(
                     off,
@@ -944,6 +979,9 @@ fn checked_next_tpacket_offset(
 
 #[cfg(target_os = "linux")]
 fn set_sockopt<T>(fd: i32, level: i32, name: i32, value: &T) -> std::io::Result<()> {
+    // SAFETY: `value` is a live reference and the length passed is size_of::<T>(),
+    // so the kernel reads exactly that object; callers pass plain option
+    // values (integers / C structs).
     let rc = unsafe {
         libc::setsockopt(
             fd,
@@ -989,6 +1027,8 @@ fn process_packet(
             tp_packets: 0,
             tp_drops: 0,
         };
+        // SAFETY: `stats` is a live local TpacketStats and the length argument points
+        // to a temporary holding its exact size.
         let rc = unsafe {
             libc::getsockopt(
                 fd,

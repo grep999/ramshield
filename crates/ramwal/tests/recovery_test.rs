@@ -1901,3 +1901,38 @@ fn retention_keeps_a_rotated_segment_whose_true_last_lsn_exceeds_the_safe_lsn() 
     drop(w);
     clean(&d);
 }
+
+/// Regression test for P1: LZ4 can make a valid maximum-size append unrecoverable.
+/// A 65,536-byte incompressible payload produced a 65,798-byte record; append
+/// and sync succeeded, then reopen failed with invalid payload length 65798.
+/// The fix falls back to uncompressed storage when compressed size exceeds
+/// MAX_RECORD_SIZE.
+#[test]
+fn lz4_max_record_unrecoverable_fixed() {
+    let d = test_dir();
+    let cfg = ramwal::config::Config::new(&d);
+    let mut c = cfg;
+    c.compression = ramwal::Compression::Lz4;
+    c.durability = ramwal::config::Durability::SyncEach;
+    let w = ramwal::Wal::open(c).expect("wal created");
+
+    // 65536 bytes of incompressible (random) data — exactly MAX_RECORD_SIZE.
+    // LZ4 expands this beyond 65536; before the fix, append succeeded but
+    // reopen failed because the stored record exceeded MAX_RECORD_SIZE.
+    let mut payload = vec![0u8; 65536];
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(31) ^ 0x5A; // pseudo-random pattern
+    }
+
+    let lsn = w.append(&payload).expect("append succeeds");
+    w.sync().expect("sync succeeds");
+
+    // Reopen and verify the record is recoverable.
+    let recovered = ramwal::recovery::recover_dir(&d).expect("recovery succeeds");
+    assert_eq!(recovered.records.len(), 1);
+    assert_eq!(recovered.records[0].lsn, lsn);
+    assert_eq!(recovered.records[0].payload, payload);
+
+    drop(w);
+    clean(&d);
+}

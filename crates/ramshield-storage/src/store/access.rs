@@ -50,15 +50,13 @@ impl Store {
                     )
                 };
                 if had_ttl {
-                    self.ttl_entries.fetch_sub(1, Ordering::Relaxed);
+                    crate::sub_saturating_u64(&self.ttl_entries, 1);
                 }
-                self.ram_bytes.fetch_sub(freed, Ordering::Relaxed);
-                self.traffic
-                    .used_bytes
-                    .fetch_sub(freed as u64, Ordering::Relaxed);
+                crate::sub_saturating_usize(&self.ram_bytes, freed);
+                crate::sub_saturating_u64(&self.traffic.used_bytes, freed as u64);
                 self.total_evictions.fetch_add(1, Ordering::Relaxed);
                 if was_blocked {
-                    self.blocked_count.fetch_sub(1, Ordering::Relaxed);
+                    crate::sub_saturating_u64(&self.blocked_count, 1);
                     self.blocked_set.remove(key);
                 }
                 let value = o.remove().value;

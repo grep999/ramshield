@@ -1,5 +1,12 @@
 use super::*;
 
+/// Decrement a gauge without wrapping below zero.
+fn dec_saturating(counter: &AtomicU64) {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+        Some(v.saturating_sub(1))
+    });
+}
+
 impl Metrics {
     pub fn inc_requests(&self) {
         self.requests_total.fetch_add(1, Ordering::Relaxed);
@@ -42,6 +49,13 @@ impl Metrics {
 
     pub fn inc_frames_rejected(&self) {
         self.frames_rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Synchronize the storage-owned monotonic count of forecasting samples
+    /// evicted or rejected at the fixed-capacity handoff queue.
+    pub fn set_forecast_samples_dropped(&self, total: u64) {
+        self.forecast_samples_dropped_total
+            .store(total, Ordering::Relaxed);
     }
 
     /// A block command was dropped because the detection→enforcement channel
@@ -107,8 +121,8 @@ impl Metrics {
 
     /// A capture worker slot exited (gauge).
     pub fn dec_native_capture_workers_running(&self) {
-        self.native_capture_workers_running
-            .fetch_sub(1, Ordering::Relaxed);
+        // Saturating: an unmatched decrement must not wrap the gauge to 2^64-1.
+        dec_saturating(&self.native_capture_workers_running);
     }
 
     /// A capture attempt failed (counter, monotonic).

@@ -76,7 +76,7 @@ fi
 
 url="https://github.com/${REPO}/releases/download/v${VERSION}/ramshield-${target}.tar.gz"
 tmpdir=$(mktemp -d)
-trap "rm -rf ${tmpdir}" EXIT
+trap 'rm -rf "${tmpdir}"' EXIT
 
 info "Downloading v${VERSION} (${target})..."
 curl -fsSL "$url" -o "${tmpdir}/ramshield.tar.gz" || die "Download failed"
@@ -115,7 +115,10 @@ fi
 info "Polling ${HEALTHZ_URL} (timeout ${POLL_TIMEOUT}s)..."
 deadline=$((SECONDS + POLL_TIMEOUT))
 while (( SECONDS < deadline )); do
-    if curl -fsS --max-time 2 "${HEALTHZ_URL}" | grep -q '"status":"ok"'; then
+    # Capture first: `curl | grep -q` under pipefail races — grep exits on
+    # match, curl takes SIGPIPE, the pipeline reports failure and a healthy
+    # rollback is reported as still-polling.
+    if HEALTHZ=$(curl -fsS --max-time 2 "${HEALTHZ_URL}" 2>/dev/null) && grep -q '"status":"ok"' <<<"$HEALTHZ"; then
         info "Healthz OK — rollback verified."
         exit 0
     fi

@@ -53,8 +53,7 @@ impl Store {
                     self.ram_bytes
                         .fetch_add(entry_size - old_size, Ordering::Relaxed);
                 } else {
-                    self.ram_bytes
-                        .fetch_sub(old_size - entry_size, Ordering::Relaxed);
+                    crate::sub_saturating_usize(&self.ram_bytes, old_size - entry_size);
                 }
                 // Blocked index updates while still holding the shard lock.
                 // Must be before `drop(o)` to prevent races with concurrent
@@ -63,7 +62,7 @@ impl Store {
                     self.blocked_count.fetch_add(1, Ordering::Relaxed);
                     self.blocked_set.insert(key, ());
                 } else if was_blocked && !new_blocked {
-                    self.blocked_count.fetch_sub(1, Ordering::Relaxed);
+                    crate::sub_saturating_u64(&self.blocked_count, 1);
                     self.blocked_set.remove(&key);
                 }
                 match (old_had_ttl, new_has_ttl) {
@@ -71,7 +70,7 @@ impl Store {
                         self.ttl_entries.fetch_add(1, Ordering::Relaxed);
                     }
                     (true, false) => {
-                        self.ttl_entries.fetch_sub(1, Ordering::Relaxed);
+                        crate::sub_saturating_u64(&self.ttl_entries, 1);
                     }
                     _ => {}
                 }
@@ -89,9 +88,10 @@ impl Store {
                         .used_bytes
                         .fetch_add((entry_size - old_size) as u64, Ordering::Relaxed);
                 } else {
-                    self.traffic
-                        .used_bytes
-                        .fetch_sub((old_size - entry_size) as u64, Ordering::Relaxed);
+                    crate::sub_saturating_u64(
+                        &self.traffic.used_bytes,
+                        (old_size - entry_size) as u64,
+                    );
                 }
                 self.total_inserts.fetch_add(1, Ordering::Relaxed);
                 if tracing::enabled!(tracing::Level::TRACE) {
@@ -113,6 +113,9 @@ impl Store {
                             limit_mb = ram_limit_bytes / (1024 * 1024),
                             "store insert rejected: capacity exceeded"
                         );
+                        self.traffic
+                            .capacity_exceeded_ips
+                            .fetch_add(1, Ordering::Relaxed);
                         return Err(RsError::CapacityExceeded {
                             limit_mb: ram_limit_bytes / (1024 * 1024),
                         });
@@ -212,7 +215,7 @@ impl Store {
                     // authority on the block, not the TTL. This is what
                     // the old insert(ttl = None) did.
                     if e.expires_at.take().is_some() {
-                        self.ttl_entries.fetch_sub(1, Ordering::Relaxed);
+                        crate::sub_saturating_u64(&self.ttl_entries, 1);
                     }
                     self.sync_blocked_index(key, was_blocked, true);
                     return Ok(());
@@ -233,7 +236,7 @@ impl Store {
                 e.value = Value::IpRecord(fallback);
                 e.expires_at = None;
                 if old_had_ttl {
-                    self.ttl_entries.fetch_sub(1, Ordering::Relaxed);
+                    crate::sub_saturating_u64(&self.ttl_entries, 1);
                 }
                 self.sync_blocked_index(key, was_blocked, true);
                 let new_size = std::mem::size_of::<Entry>() + std::mem::size_of::<IpAddr>();
@@ -317,7 +320,7 @@ impl Store {
         // Same TTL semantics as the block path and as the old
         // insert(ttl = None): the record becomes permanent.
         if e.expires_at.take().is_some() {
-            self.ttl_entries.fetch_sub(1, Ordering::Relaxed);
+            crate::sub_saturating_u64(&self.ttl_entries, 1);
         }
         self.sync_blocked_index(*key, was_blocked, false);
         true
@@ -336,7 +339,7 @@ impl Store {
             self.blocked_count.fetch_add(1, Ordering::Relaxed);
             self.blocked_set.insert(key, ());
         } else if was_blocked && !now_blocked {
-            self.blocked_count.fetch_sub(1, Ordering::Relaxed);
+            crate::sub_saturating_u64(&self.blocked_count, 1);
             self.blocked_set.remove(&key);
         }
     }
@@ -395,7 +398,7 @@ impl Store {
                 e.expires_at = None;
                 if old_had_ttl {
                     // Replaced a ttl-bearing entry with a permanent one.
-                    self.ttl_entries.fetch_sub(1, Ordering::Relaxed);
+                    crate::sub_saturating_u64(&self.ttl_entries, 1);
                 }
                 // Blocked index update while still holding shard lock.
                 self.sync_blocked_index(key, was_blocked, new_blocked);
@@ -524,7 +527,7 @@ impl Store {
                 e.value = Value::IpRecord(rec.clone());
                 e.expires_at = None;
                 if old_had_ttl {
-                    self.ttl_entries.fetch_sub(1, Ordering::Relaxed);
+                    crate::sub_saturating_u64(&self.ttl_entries, 1);
                 }
                 self.sync_blocked_index(key, was_blocked, new_blocked);
                 let new_size = std::mem::size_of::<Entry>() + std::mem::size_of::<IpAddr>();

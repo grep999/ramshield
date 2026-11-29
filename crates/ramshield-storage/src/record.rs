@@ -11,12 +11,17 @@ pub struct TrafficCounters {
     /// Lock-free atomic array for concurrent reads/writes from detection and forecasting.
     pub subnet_window: [AtomicU64; 256],
     /// High-threat IPs from latest flush (bounded sample for preemptive block).
-    /// Lock-free unbounded MPMC queue.
-    pub threat_sample: SegQueue<(IpAddr, f32)>,
+    /// Fixed-capacity MPMC queue. The capacity is enforced by the queue itself,
+    /// not by a racy `len()` check performed by concurrent producers.
+    pub threat_sample: ArrayQueue<(IpAddr, f32)>,
+    /// Monotonic count of samples evicted or rejected at queue capacity.
+    pub threat_samples_dropped: AtomicU64,
     /// RAM limit in MB from config.
     pub ram_limit_mb: AtomicUsize,
     /// Byte-precise usage tracking (crate port — complements ram_bytes estimate).
     pub used_bytes: AtomicU64,
+    /// Count of insertions rejected due to RAM limit exceeded.
+    pub capacity_exceeded_ips: AtomicU64,
     /// Process uptime in seconds.
     pub uptime_secs: AtomicU64,
 }
@@ -28,9 +33,11 @@ impl TrafficCounters {
             unique_ips_window: AtomicU64::new(0),
             promoted_ips: AtomicU64::new(0),
             subnet_window: std::array::from_fn(|_| AtomicU64::new(0)),
-            threat_sample: SegQueue::new(),
+            threat_sample: ArrayQueue::new(THREAT_SAMPLE_CAPACITY),
+            threat_samples_dropped: AtomicU64::new(0),
             ram_limit_mb: AtomicUsize::new(0),
             used_bytes: AtomicU64::new(0),
+            capacity_exceeded_ips: AtomicU64::new(0),
             uptime_secs: AtomicU64::new(0),
         }
     }
@@ -56,17 +63,19 @@ impl TrafficCounters {
     /// Push multiple threat samples into the queue.
     pub fn push_threat_samples(&self, samples: Vec<(IpAddr, f32)>) {
         for item in samples {
-            // P1-9: bound the queue. The only drainer is the forecaster (may
-            // be disabled/stalled); without a cap a sustained feed grows
-            // ~180MB/hr. 1024 samples ≈ 8 flushes of slack — the newest
-            // threat signals win, stale ones are dropped.
-            if self.threat_sample.len() >= 1024 {
+            if self.threat_sample.len() >= THREAT_SAMPLE_CAPACITY {
+                self.threat_samples_dropped.fetch_add(1, Ordering::Relaxed);
                 break;
             }
-            self.threat_sample.push(item);
+            match self.threat_sample.push(item) {
+                Ok(()) => {}
+                Err(_) => {
+                    self.threat_samples_dropped.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+            }
         }
     }
-
     /// Atomically drain the threat sample queue.
     pub fn drain_threat_sample(&self) -> Vec<(IpAddr, f32)> {
         let mut sample = Vec::with_capacity(self.threat_sample.len());

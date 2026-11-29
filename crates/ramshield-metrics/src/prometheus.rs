@@ -218,6 +218,12 @@ impl Metrics {
             "counter"
         ));
         out.push_str(&emit!(
+            "ramshield_forecast_samples_dropped_total",
+            self.forecast_samples_dropped_total.load(Ordering::Relaxed),
+            "Threat samples evicted or rejected at the bounded forecasting handoff queue.",
+            "counter"
+        ));
+        out.push_str(&emit!(
             "ramshield_blocks_expired_total",
             self.blocks_expired_total.load(Ordering::Relaxed),
             "Total IP blocks that expired via TTL or manual unblock.",

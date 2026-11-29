@@ -12,7 +12,6 @@
 # Exit: 0 = all PASS, 1 = any FAIL, 2 = skipped (pre-req missing)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 LIVE=0
 ELF=""
@@ -29,7 +28,6 @@ done
 
 # ── Results ──────────────────────────────────────────────────────────────
 PASS=0; FAIL=0; SKIP=0
-RESULTS_JSON="{}"
 pass() { PASS=$((PASS+1)); echo "  ✅ $*"; }
 fail() { FAIL=$((FAIL+1)); echo "  ❌ $*"; }
 skip() { SKIP=$((SKIP+1)); echo "  ⏭️  $*"; }
@@ -52,7 +50,11 @@ fi
 if [[ -n "$ELF" && -s "$ELF" ]]; then
   pass "ELF path provided: $ELF"
 elif [[ -z "$ELF" ]]; then
-  ELF=$(find "$ROOT/target" -name ramshield-xdp -type f 2>/dev/null | head -1 || true)
+  # Newest candidate wins: target/debug/build/ramshield-xdp/*/out holds one
+  # stale ELF per build hash, and `head -1` picked an arbitrary one — the
+  # COUNTERS map check then failed or passed depending on find order.
+  ELF=$(find "$ROOT/target" -name ramshield-xdp -type f -printf '%T@ %p\n' 2>/dev/null \
+    | sort -rn | head -1 | cut -d' ' -f2- || true)
   if [[ -n "$ELF" && -s "$ELF" ]]; then
     pass "ELF auto-discovered: $ELF"
   else
@@ -76,8 +78,13 @@ if [[ -n "$ELF" && -s "$ELF" ]]; then
     # Use both --syms and --symbols for compatibility
     SYMCMD="llvm-readelf --symbols"
     $SYMCMD "$ELF" &>/dev/null || SYMCMD="llvm-readelf --syms"
+    # Read the symbol table once. Piping readelf into `grep -q` under
+    # `set -o pipefail` is a race: grep exits on first match, readelf takes
+    # SIGPIPE (141), pipefail reports the pipeline as failed, and a random
+    # map is reported MISSING. One capture, then grep the text.
+    SYMS=$($SYMCMD "$ELF" 2>/dev/null || true)
     for map in BLOCKLIST BLOCKLIST6 BLOCKCIDR BLOCKCIDR6 COUNTERS EVENTS; do
-      if $SYMCMD "$ELF" 2>/dev/null | grep -qw "$map"; then
+      if grep -qw "$map" <<<"$SYMS"; then
         pass "map $map present"
       else
         fail "map $map MISSING from ELF"

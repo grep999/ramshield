@@ -15,7 +15,7 @@ mod store;
 
 pub use record::{BlockState, Entry, IpRecord, SubnetRecord, TrafficCounters, Value};
 
-use crossbeam_queue::SegQueue;
+use crossbeam_queue::ArrayQueue;
 use dashmap::DashMap;
 use ramshield_types::{BlockReason, IpNetwork, Result, RsError};
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,44 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+/// Count of gauge decrements that would have wrapped below zero. Non-zero means
+/// an accounting bug elsewhere; the gauge is clamped at zero instead of
+/// wrapping to ~2^64 (which would make capacity checks refuse every insert).
+static ACCOUNTING_UNDERFLOWS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of clamped (would-have-wrapped) gauge decrements since process start.
+pub fn accounting_underflows() -> u64 {
+    ACCOUNTING_UNDERFLOWS.load(Ordering::Relaxed)
+}
+
+/// Decrement a `u64` gauge without wrapping below zero.
+pub(crate) fn sub_saturating_u64(counter: &AtomicU64, by: u64) {
+    let prev = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+        Some(v.saturating_sub(by))
+    });
+    if let Ok(p) = prev
+        && p < by
+    {
+        ACCOUNTING_UNDERFLOWS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Decrement a `usize` gauge without wrapping below zero.
+pub(crate) fn sub_saturating_usize(counter: &AtomicUsize, by: usize) {
+    let prev = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+        Some(v.saturating_sub(by))
+    });
+    if let Ok(p) = prev
+        && p < by
+    {
+        ACCOUNTING_UNDERFLOWS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 pub const INLINE_MAX: usize = 64;
+
+/// Maximum number of pending high-threat samples retained for forecasting.
+pub const THREAT_SAMPLE_CAPACITY: usize = 1_024;
 
 /// Patch B: subnet dual-gate accumulation window (ns).
 ///

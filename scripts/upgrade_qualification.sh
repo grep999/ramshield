@@ -54,8 +54,7 @@ promote_min_events=1000
 enabled=false
 CFG
 wait_ready(){
-  local i
-  for i in {1..50}; do
+  for _ in {1..50}; do
     if curl --fail --silent http://127.0.0.1:19999/healthz >/dev/null 2>&1; then return 0; fi
     sleep 0.2
   done

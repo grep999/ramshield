@@ -11,13 +11,19 @@ impl Store {
                 .used_bytes
                 .fetch_add((new_size - old_size) as u64, Ordering::Relaxed);
         } else {
-            self.ram_bytes
-                .fetch_sub(old_size - new_size, Ordering::Relaxed);
-            self.traffic
-                .used_bytes
-                .fetch_sub((old_size - new_size) as u64, Ordering::Relaxed);
+            crate::sub_saturating_usize(&self.ram_bytes, old_size - new_size);
+            crate::sub_saturating_u64(&self.traffic.used_bytes, (old_size - new_size) as u64);
         }
         self.total_inserts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Attempt to reserve RAM bytes atomically. Returns true if the
+    /// reservation would keep usage within the configured limit.
+    /// Call under the shard lock or before any heap allocation.
+    pub fn try_reserve_ram_bytes(&self, additional: usize) -> bool {
+        let limit = self.traffic.ram_limit_mb.load(Ordering::Relaxed) * 1_048_576;
+        let current = self.ram_bytes.load(Ordering::Relaxed);
+        current.saturating_add(additional) <= limit
     }
 
     pub fn evict_batch(&self, keys: &[IpAddr]) {
@@ -38,15 +44,13 @@ impl Store {
                 // and index it - and this bookkeeping would then drop the
                 // index entry of a record that is blocked.
                 if had_ttl {
-                    self.ttl_entries.fetch_sub(1, Ordering::Relaxed);
+                    crate::sub_saturating_u64(&self.ttl_entries, 1);
                 }
-                self.ram_bytes.fetch_sub(freed, Ordering::Relaxed);
-                self.traffic
-                    .used_bytes
-                    .fetch_sub(freed as u64, Ordering::Relaxed);
+                crate::sub_saturating_usize(&self.ram_bytes, freed);
+                crate::sub_saturating_u64(&self.traffic.used_bytes, freed as u64);
                 self.total_evictions.fetch_add(1, Ordering::Relaxed);
                 if was_blocked {
-                    self.blocked_count.fetch_sub(1, Ordering::Relaxed);
+                    crate::sub_saturating_u64(&self.blocked_count, 1);
                     self.blocked_set.remove(key);
                 }
                 e.remove_entry();

@@ -212,6 +212,8 @@ fn write_bgp_fifo(path: &str, bytes: &[u8]) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         let c = std::ffi::CString::new(path).map_err(|_| "bgp_fifo contains NUL".to_string())?;
+        // SAFETY: `c` is a NUL-terminated CString that outlives the call; the flags
+        // are constants.
         let fd = unsafe {
             libc::open(
                 c.as_ptr(),
@@ -224,7 +226,10 @@ fn write_bgp_fifo(path: &str, bytes: &[u8]) -> Result<(), String> {
                 std::io::Error::last_os_error()
             ));
         }
+        // SAFETY: `bytes` is a valid readable slice for `bytes.len()` bytes and `fd`
+        // is the descriptor opened above.
         let rc = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+        // SAFETY: `fd` was opened above and is closed exactly once here.
         let close_rc = unsafe { libc::close(fd) };
         if rc < 0 {
             return Err(format!(

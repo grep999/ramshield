@@ -109,7 +109,7 @@ pub fn announce_rtbh(ip: &str, local_asn: u16, peer_asn: u16) -> Result<Vec<u8>>
     buf.extend_from_slice(&length.to_be_bytes());
     buf.push(2); // UPDATE
     buf.extend_from_slice(&0u16.to_be_bytes()); // withdrawn routes
-    buf.extend_from_slice(&(path_attrs.len() as u16).to_be_bytes());
+    buf.extend_from_slice(&crate::len_u16(path_attrs.len(), "RTBH path attributes")?.to_be_bytes());
     buf.extend_from_slice(&path_attrs);
     Ok(buf)
 }

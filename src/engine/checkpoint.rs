@@ -77,13 +77,32 @@ pub fn write_snapshot(dir: &str, snap: &CheckpointSnapshot, lsn: u64) -> Result<
 /// Corrupt content returns an error — the caller decides whether to fall
 /// back to full WAL replay.
 pub fn load_snapshot(path: &str) -> Result<Option<CheckpointSnapshot>> {
+    load_snapshot_bounded(path, MAX_SNAPSHOT_BYTES)
+}
+
+/// Upper bound on a checkpoint file read into memory at startup. A corrupt or
+/// hostile file larger than this is rejected before it can exhaust RAM; the
+/// caller falls back to full WAL replay, exactly as for any other bad snapshot.
+pub const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
+
+fn load_snapshot_bounded(path: &str, max_bytes: u64) -> Result<Option<CheckpointSnapshot>> {
     let p = PathBuf::from(path);
     if !p.exists() {
         return Ok(None);
     }
-    let mut f = File::open(path)?;
+    let f = File::open(path)?;
     let mut bytes = Vec::new();
-    f.read_to_end(&mut bytes)?;
+    // Read at most max_bytes + 1 so an oversized file is detected without
+    // trusting metadata (the file may grow between stat and read).
+    f.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("checkpoint snapshot exceeds {max_bytes} bytes"),
+        )
+        .into());
+    }
     let snap = serde_json::from_slice::<CheckpointSnapshot>(&bytes)
         .map_err(|e| RsError::Serde(e.to_string()))?;
     Ok(Some(snap))
@@ -337,6 +356,22 @@ mod tests {
         );
         assert_eq!(classify(Some(now), now), ExpiryVerdict::Expired);
         assert_eq!(classify(Some(now - 5), now), ExpiryVerdict::Expired);
+    }
+
+    #[test]
+    fn oversized_snapshot_is_rejected_without_full_read() {
+        let dir = std::env::temp_dir().join(format!("rs-snap-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("snap.json");
+        std::fs::write(&path, vec![b' '; 65]).unwrap();
+        let err = load_snapshot_bounded(path.to_str().unwrap(), 64).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        // Within the limit the content is parsed (and fails as corrupt JSON,
+        // not as oversized).
+        std::fs::write(&path, vec![b' '; 64]).unwrap();
+        let err = load_snapshot_bounded(path.to_str().unwrap(), 64).unwrap_err();
+        assert!(!err.to_string().contains("exceeds"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

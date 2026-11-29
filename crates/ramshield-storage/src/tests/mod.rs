@@ -1389,3 +1389,112 @@ fn a_block_never_makes_the_detection_counters_go_backwards() {
         "a block published a stale snapshot: the detection counters went backwards"
     );
 }
+
+/// Gauge decrements clamp at zero instead of wrapping, and the clamp is counted
+/// so an accounting bug is visible rather than silent.
+#[test]
+fn saturating_gauge_decrement_clamps_and_counts_underflow() {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    let before = crate::accounting_underflows();
+
+    let g = AtomicU64::new(3);
+    crate::sub_saturating_u64(&g, 2);
+    assert_eq!(g.load(Ordering::Relaxed), 1);
+    crate::sub_saturating_u64(&g, 5);
+    assert_eq!(
+        g.load(Ordering::Relaxed),
+        0,
+        "must clamp, not wrap to 2^64-4"
+    );
+
+    let u = AtomicUsize::new(10);
+    crate::sub_saturating_usize(&u, 11);
+    assert_eq!(u.load(Ordering::Relaxed), 0);
+
+    assert!(
+        crate::accounting_underflows() >= before + 2,
+        "each clamped decrement must be counted"
+    );
+}
+
+/// Patch E: the threat sample queue is bounded at THREAT_SAMPLE_CAPACITY.
+/// Over capacity, samples are dropped and `threat_samples_dropped` counts them.
+#[test]
+fn threat_sample_queue_is_bounded_counts_drops() {
+    let counters = TrafficCounters::new();
+    let over: Vec<(std::net::IpAddr, f32)> = (0..THREAT_SAMPLE_CAPACITY + 100)
+        .map(|i| {
+            (
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, i as u8)),
+                0.95,
+            )
+        })
+        .collect();
+    counters.push_threat_samples(over);
+    assert!(
+        counters.threat_sample.len() <= THREAT_SAMPLE_CAPACITY,
+        "queue must never exceed capacity, got {}",
+        counters.threat_sample.len()
+    );
+    assert!(
+        counters.threat_samples_dropped.load(Ordering::Relaxed) > 0,
+        "must count evicted samples"
+    );
+}
+
+/// Patch E: drain removes all pending samples, leaving queue empty.
+#[test]
+fn threat_sample_drain_empties_queue() {
+    let counters = TrafficCounters::new();
+    counters.push_threat_samples(vec![
+        (
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+            0.95,
+        ),
+        (
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+            0.9,
+        ),
+    ]);
+    let drained = counters.drain_threat_sample();
+    assert_eq!(drained.len(), 2);
+    assert_eq!(counters.threat_sample.len(), 0);
+}
+
+/// Patch C: store capacity enforces RAM limit on net-new inserts.
+#[test]
+fn store_insert_enforces_ram_limit() {
+    let store = Store::new(2);
+    store.traffic.ram_limit_mb.store(1, Ordering::Relaxed); // 1 MB
+    // ponytail: 4 KiB limit, not 1 MB — an entry is ~72 B, so 1 MB needs ~14.5k
+    // inserts before the check trips. Bounded loop: an unbounded retry hangs the
+    // suite if the check ever stops tripping (a repeated key is an Occupied
+    // replacement with net_growth 0, so it never trips).
+    const LIMIT: usize = 4_096;
+    let mut inserted = 0u32;
+    while inserted < 4096 {
+        let ip: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::from(inserted));
+        let val = Value::Counter(0);
+        match store.insert(ip, val, Some(3600), LIMIT) {
+            Ok(()) => inserted += 1,
+            Err(ramshield_types::RsError::CapacityExceeded { .. }) => break,
+            Err(e) => panic!("unexpected error: {e:?}"),
+        }
+    }
+    assert!(
+        inserted < 4096,
+        "capacity never tripped: the RAM limit is not enforced"
+    );
+    assert!(inserted > 0, "should fit at least one entry");
+    // Next insert must be rejected
+    let ip: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 1, 0));
+    let val = Value::Counter(0);
+    assert!(
+        matches!(
+            store.insert(ip, val, Some(3600), LIMIT),
+            Err(ramshield_types::RsError::CapacityExceeded { .. })
+        ),
+        "capacity should be enforced on fresh insert"
+    );
+}

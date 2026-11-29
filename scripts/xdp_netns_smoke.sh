@@ -102,7 +102,7 @@ echo "baseline connect: ${base_ms}ms (expect fast refuse)"
 # #90 under-capture probe: serial flood; kernel-side counters tell whether
 # the AF_PACKET taps even received the SYNs.
 FAILS=0
-for round in $(seq 1 10); do
+for _ in $(seq 1 10); do
   F=$(ip netns exec "$NS" bash -c 'f=0; for i in $(seq 1 300); do echo > /dev/tcp/10.200.0.1/9 2>/dev/null || f=$((f+1)); done; echo $f')
   FAILS=$((FAILS + F))
 done
@@ -178,7 +178,7 @@ print(json.dumps({"type": "report_connections",
                   "events": [{"ip": ip, "bytes": 512, "status_code": 404,
                               "proto_fp": 42} for _ in range(200)]}))
 PY
-for i in 1 2 3; do
+for _ in 1 2 3; do
   timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/17899 && cat '"$WORK"'/frame.jsonl >&3 && head -1 <&3' || true
 done
 sleep 2

@@ -157,7 +157,12 @@ pub fn diagnose(config_path: Option<&Path>, subsystem: Option<&str>) -> DoctorRe
             "maps" => check_ebpf_maps(&effective),
             "stats" => check_statistical_brains(&effective),
             "mesh" => check_federation_mesh(&effective),
-            _ => unreachable!("normalize_subsystem returns only supported selectors"),
+            other => vec![CheckResult::fail(
+                "core",
+                "Subsystem selector",
+                format!("internal error: unhandled subsystem selector '{other}'"),
+                "Choose one of: core, config, xdp, maps, stats, mesh.",
+            )],
         };
         return DoctorReport { checks };
     }
@@ -589,6 +594,7 @@ pub fn run(config_path: Option<&Path>, subsystem: Option<&str>) -> i32 {
 fn effective_uid() -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
+        // SAFETY: geteuid(2) takes no arguments and cannot fail.
         Some(unsafe { libc::geteuid() })
     }
     #[cfg(not(target_os = "linux"))]

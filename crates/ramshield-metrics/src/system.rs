@@ -17,13 +17,7 @@ where
     let mut guard = SYS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.is_none() {
-        *guard = Some(System::new_all());
-    }
-    match guard.as_mut() {
-        Some(sys) => f(sys),
-        None => unreachable!("SYS initialized above"),
-    }
+    f(guard.get_or_insert_with(System::new_all))
 }
 
 /// (cpu_usage, total_ram_mb, own_process_rss_mb). Cached 1s — see get_system_usage.

@@ -48,7 +48,8 @@ checkpoint manifests, and SHM files are created owner-only (`0600`).
 IPC has authenticated roles, bounded frames/connections, replay protection,
 and timeouts. The dashboard uses password hashing, session expiry, CSRF
 protection, login throttling/lockout, and trusted-proxy handling. `/healthz`
-is unauthenticated for orchestration; `/metrics` is Prometheus text.
+and `/livez` are unauthenticated for orchestration; `/metrics` is Prometheus
+text and requires dashboard authentication whenever a dashboard password is set.
 Public control-plane exposure requires an explicit authentication and
 TLS/mTLS boundary.
 

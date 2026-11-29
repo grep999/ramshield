@@ -228,7 +228,16 @@ impl Wal {
             )));
         }
         let compress = matches!(self.compression, Compression::Lz4);
-        let (stored, flags) = encode_payload(payload, compress, 64);
+        let (mut stored, mut flags) = encode_payload(payload, compress, 64);
+
+        // LZ4 can expand incompressible data beyond MAX_RECORD_SIZE.
+        // If the compressed record exceeds the on-disk limit, fall back to
+        // uncompressed storage (the payload was already validated ≤ MAX_RECORD_SIZE).
+        if compress && stored.len() > MAX_RECORD_SIZE as usize {
+            let (s, f) = encode_payload(payload, false, 0);
+            stored = s;
+            flags = f;
+        }
 
         // LSN is allocated under the same lock that orders the writes.
         // Allocating it before the lock lets two threads swap order,

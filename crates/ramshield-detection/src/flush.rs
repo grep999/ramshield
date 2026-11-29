@@ -367,14 +367,14 @@ impl DetectionEngine {
 
         self.metrics.record_batch(ramshield_metrics::BatchRecord {
             ts_ms: now / 1_000_000,
-            events: total_events as u32,
-            unique_ips: unique_ips as u32,
+            events: u32::try_from(total_events).unwrap_or(u32::MAX),
+            unique_ips: u32::try_from(unique_ips).unwrap_or(u32::MAX),
             promoted,
             cold_skipped,
             promoted_events,
             cold_skipped_events,
             blocks: sent_blocks,
-            hot_subnets: hot_subnets as u32,
+            hot_subnets: u32::try_from(hot_subnets).unwrap_or(u32::MAX),
         });
 
         debug!(

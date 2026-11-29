@@ -66,7 +66,11 @@ NC=$(grep -rhE "fn .*cidr" "$ROOT"/crates/*/tests/ "$ROOT"/tests/ 2>/dev/null | 
 
 # ── 6. WAL ───────────────────────────────────────────────────────────────
 echo "--- #6 WAL ---"
-if cargo test -p ramwal --locked --test recovery_test 2>&1 | grep -q "ramwal tests.*ok"; then
+# Capture first: `cargo test | grep -q` under pipefail races — grep exits on
+# match, cargo takes SIGPIPE, the pipeline reports failure and a passing WAL
+# suite is reported as failed.
+WAL_OUT=$(cargo test -p ramwal --locked --test recovery_test 2>&1 || true)
+if grep -q "ramwal tests.*ok" <<<"$WAL_OUT"; then
     pass "WAL tests pass"
 elif $QUICK; then
     warn2 "WAL tests skipped (--quick)"

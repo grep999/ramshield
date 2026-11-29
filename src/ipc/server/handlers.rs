@@ -135,6 +135,20 @@ struct RequestContext<'a> {
     actor: String,
 }
 
+/// A handler received a request variant meant for another handler.
+///
+/// `process_request` dispatches exhaustively, so this is a programming error.
+/// It must not panic: the release profile uses `panic = "abort"`, so a
+/// dispatch bug reachable from the IPC socket would otherwise kill the daemon.
+/// Answer 500 and count the rejection instead.
+fn misrouted(ctx: &RequestContext<'_>) -> Response {
+    ctx.engine.metrics.inc_rejected(1);
+    Response::Error {
+        code: 500,
+        message: "internal error: request routed to the wrong handler".to_string(),
+    }
+}
+
 fn handle_check_ip(req: Request, ctx: &RequestContext<'_>) -> Response {
     let RequestContext { store, .. } = ctx;
     match req {
@@ -182,7 +196,7 @@ fn handle_check_ip(req: Request, ctx: &RequestContext<'_>) -> Response {
                 reason,
             }
         }
-        _ => unreachable!("request variant dispatched to the wrong handler"),
+        _ => misrouted(ctx),
     }
 }
 
@@ -255,7 +269,7 @@ fn handle_block_ip(req: Request, ctx: &RequestContext<'_>) -> Response {
                 },
             }
         }
-        _ => unreachable!("request variant dispatched to the wrong handler"),
+        _ => misrouted(ctx),
     }
 }
 
@@ -320,7 +334,7 @@ fn handle_block_cidr(req: Request, ctx: &RequestContext<'_>) -> Response {
                 },
             }
         }
-        _ => unreachable!("request variant dispatched to the wrong handler"),
+        _ => misrouted(ctx),
     }
 }
 
@@ -366,7 +380,7 @@ fn handle_unblock_ip(req: Request, ctx: &RequestContext<'_>) -> Response {
                 },
             }
         }
-        _ => unreachable!("request variant dispatched to the wrong handler"),
+        _ => misrouted(ctx),
     }
 }
 
@@ -411,7 +425,7 @@ fn handle_unblock_cidr(req: Request, ctx: &RequestContext<'_>) -> Response {
                 },
             }
         }
-        _ => unreachable!("request variant dispatched to the wrong handler"),
+        _ => misrouted(ctx),
     }
 }
 
@@ -453,7 +467,7 @@ fn handle_get_ip_stats(req: Request, ctx: &RequestContext<'_>) -> Response {
                 })
             }
         }
-        _ => unreachable!("request variant dispatched to the wrong handler"),
+        _ => misrouted(ctx),
     }
 }
 
@@ -471,18 +485,17 @@ fn handle_get_stats(req: Request, ctx: &RequestContext<'_>) -> Response {
                 evictions: stats.evictions,
             })
         }
-        _ => unreachable!("request variant dispatched to the wrong handler"),
+        _ => misrouted(ctx),
     }
 }
 
 fn handle_get_status(req: Request, ctx: &RequestContext<'_>) -> Response {
-    let _ = ctx;
     match req {
         Request::GetStatus => Response::Ok {
             message: "ok".into(),
             state: None,
         },
-        _ => unreachable!("request variant dispatched to the wrong handler"),
+        _ => misrouted(ctx),
     }
 }
 
@@ -556,7 +569,7 @@ fn handle_report_connection(req: Request, ctx: &RequestContext<'_>) -> Response 
                 }
             }
         }
-        _ => unreachable!("request variant dispatched to the wrong handler"),
+        _ => misrouted(ctx),
     }
 }
 
@@ -664,18 +677,17 @@ fn handle_report_connections(req: Request, ctx: &RequestContext<'_>) -> Response
             }
             Response::BatchOk { accepted, rejected }
         }
-        _ => unreachable!("request variant dispatched to the wrong handler"),
+        _ => misrouted(ctx),
     }
 }
 
 fn handle_flush(req: Request, ctx: &RequestContext<'_>) -> Response {
-    let _ = ctx;
     match req {
         Request::Flush => Response::Ok {
             message: "no-op: flush is automatic (pre_aggs window)".into(),
             state: None,
         },
-        _ => unreachable!("request variant dispatched to the wrong handler"),
+        _ => misrouted(ctx),
     }
 }
 #[cfg(test)]

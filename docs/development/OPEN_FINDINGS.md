@@ -995,26 +995,24 @@ follows: its "read by" list named `ramshield-analytics` as a reader, and
 it no longer is one. The storage crate's own guard caught that the moment
 the dependency was dropped.
 
-## F23 — `forecasting.min_entropy` is a config knob nothing reads
+## F23 — `forecasting.min_entropy` was a config knob nothing read
 
 **Status:** FIXED — the daemon constructs the forecaster and the forecaster reads the knob.
 
 **Severity:** P3 (hygiene)
 
-`crates/ramshield-config/src/sections/forecasting.rs` has
-`min_entropy: f64`, defaulted to 2.0 and validated in
-`crates/ramshield-config/src/validate.rs` ("must be finite and >= 0"). No
-file under `crates/ramshield-forecasting/src/` mentions it: the entropy
-gate in `tick_hw` is a hard-coded event count (`total > 100` before the
-Shannon entropy is computed at all), and the entropy value itself is only
-an input to the Bayesian likelihood.
+**Original defect (historical).** `crates/ramshield-config/src/sections/forecasting.rs`
+has `min_entropy: f64`, defaulted to 2.0 and validated in
+`crates/ramshield-config/src/validate.rs` ("must be finite and >= 0"). At the
+time of the finding, no file under `crates/ramshield-forecasting/src/`
+mentioned it, so an operator who set it got no error and no effect.
 
-An operator who sets `min_entropy` in the configuration gets no error and
-no effect. The forecasting README now says that `min_entropy` is
-validated but never read.
+**Resolution.** `crates/ramshield-forecasting/src/forecaster.rs` now compares
+the computed entropy against `self.config.min_entropy` (the concentrated-traffic
+test) and reports it in the entropy-anomaly log line. The forecasting README
+documents the knob as the entropy floor.
 
-**Closure criterion.** The forecaster honours `min_entropy`, or the
-config crate drops the field and its validation.
+**Closure criterion (met).** The forecaster honours `min_entropy`.
 
 ## F24 — the removal paths drop the blocked index entry after the shard lock is released
 

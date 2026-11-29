@@ -154,8 +154,13 @@ async fn api_livez() -> (StatusCode, Json<serde_json::Value>) {
     )
 }
 
-/// Prometheus exposition format. Public like /healthz — scrape targets are
-/// meant to be pollable; sensitive data stays behind authed routes.
+/// Prometheus exposition format.
+///
+/// Authentication follows the dashboard policy, NOT /healthz: when
+/// `dashboard.admin_password_hash` is set, `auth::require_auth` gates this
+/// route (only `/healthz`, `/livez` and `/login` are exempt, see F-48). It is
+/// open only when the dashboard runs without a password (loopback dev mode).
+/// Scrapers against an authenticated dashboard must present credentials.
 async fn api_metrics(
     State(state): State<AppState>,
 ) -> ([(axum::http::header::HeaderName, &'static str); 1], String) {

@@ -145,7 +145,7 @@ impl BgpSession {
 
         let mut opt_params = Vec::with_capacity(cap.len() + 2);
         opt_params.push(2); // parameter type: capability
-        opt_params.push(cap.len() as u8);
+        opt_params.push(crate::len_u8(cap.len(), "OPEN capability")?);
         opt_params.extend_from_slice(&cap);
 
         let msg_len = 29usize + opt_params.len();
@@ -160,7 +160,7 @@ impl BgpSession {
         buf.extend_from_slice(&self.local_asn.to_be_bytes()); // My ASN
         buf.extend_from_slice(&hold_time.to_be_bytes()); // Hold time
         buf.extend_from_slice(&self.router_id.to_be_bytes()); // BGP identifier
-        buf.push(opt_params.len() as u8); // Opt params length
+        buf.push(crate::len_u8(opt_params.len(), "OPEN optional parameters")?); // Opt params length
         buf.extend_from_slice(&opt_params);
 
         self.send_raw(&buf).await
@@ -235,7 +235,8 @@ impl BgpSession {
         buf.extend_from_slice(&length.to_be_bytes());
         buf.push(2); // UPDATE
         buf.extend_from_slice(&0u16.to_be_bytes()); // withdrawn routes
-        buf.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
+        let attr_len = crate::len_u16(attrs.len(), "UPDATE path attributes")?;
+        buf.extend_from_slice(&attr_len.to_be_bytes());
         buf.extend_from_slice(&attrs);
         self.send_raw(&buf).await
     }

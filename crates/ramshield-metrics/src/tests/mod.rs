@@ -191,3 +191,15 @@ fn a_mutation_failure_keeps_the_projection_stale_until_a_successful_reconcile() 
         "a successful reconcile must clear the stale flag"
     );
 }
+
+/// An unmatched decrement must clamp at zero. A wrapped gauge would export
+/// ~1.8e19 running workers and permanently trip any "workers < expected" alert.
+#[test]
+fn dec_native_capture_workers_running_saturates_at_zero() {
+    let m = Metrics::new();
+    m.dec_native_capture_workers_running();
+    m.dec_native_capture_workers_running();
+    assert_eq!(m.native_capture_workers_running.load(Ordering::Relaxed), 0);
+    m.inc_native_capture_workers_running();
+    assert_eq!(m.native_capture_workers_running.load(Ordering::Relaxed), 1);
+}

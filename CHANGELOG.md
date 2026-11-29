@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased — audit remediation
+
+- IPC: the eleven `unreachable!` arms in the request handlers (reachable from the
+  IPC socket under `panic = "abort"`) now answer HTTP-style 500 and count a
+  rejection instead of aborting the daemon. `doctor` and `ramshield-metrics`
+  lose their remaining production `unreachable!` sites the same way.
+- Storage/metrics: gauge decrements (`ram_bytes`, `blocked_count`,
+  `ttl_entries`, `used_bytes`, capture-workers-running) saturate at zero instead
+  of wrapping; clamps are counted by `ramshield_storage::accounting_underflows()`.
+- Checkpoint load is bounded (`MAX_SNAPSHOT_BYTES`, 512 MiB); an oversized file
+  falls back to WAL replay.
+- BGP: on-wire length fields use checked conversions (`len_u8` / `len_u16`).
+- Detection: batch metrics saturate instead of wrapping `u32` casts.
+- Documented the previously undocumented `unsafe` blocks in the native capture
+  path, FIFO writer and `doctor`.
+- Docs: `/metrics` authentication policy corrected; BACKLOG header and F23 text
+  no longer describe superseded state.
+- New advisory `strict-lints` workflow and `scripts/strict_lints.sh`.
+
 ## 0.6.0 — Security gateway closure and maturity hardening (2026-10-29)
 
 ### Release engineering

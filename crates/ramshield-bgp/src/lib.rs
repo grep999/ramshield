@@ -80,6 +80,34 @@ pub enum BgpError {
     AddrParse(#[from] std::net::AddrParseError),
 }
 
+/// Checked narrowing for on-wire length fields. A silent `as u16` / `as u8`
+/// wraps and desynchronises the peer's parser; every encoder uses these.
+pub(crate) fn len_u16(n: usize, what: &str) -> std::result::Result<u16, BgpError> {
+    u16::try_from(n).map_err(|_| BgpError::Session(format!("{what} length {n} exceeds 65535")))
+}
+
+/// See [`len_u16`].
+pub(crate) fn len_u8(n: usize, what: &str) -> std::result::Result<u8, BgpError> {
+    u8::try_from(n).map_err(|_| BgpError::Session(format!("{what} length {n} exceeds 255")))
+}
+
+#[cfg(test)]
+mod len_helper_tests {
+    use super::*;
+
+    #[test]
+    fn len_u16_rejects_values_that_would_wrap() {
+        assert_eq!(len_u16(65_535, "x").unwrap(), 65_535);
+        assert!(len_u16(65_536, "x").is_err());
+    }
+
+    #[test]
+    fn len_u8_rejects_values_that_would_wrap() {
+        assert_eq!(len_u8(255, "x").unwrap(), 255);
+        assert!(len_u8(256, "x").is_err());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

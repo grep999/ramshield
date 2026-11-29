@@ -131,6 +131,8 @@ pub struct Metrics {
     /// Track how many IPs fail due to capacity exceeded
     pub capacity_exceeded_ips: Arc<AtomicU64>,
     pub forecast_ticks: Arc<AtomicU64>,
+    /// Samples evicted/rejected because the bounded forecasting handoff queue was full.
+    pub forecast_samples_dropped_total: Arc<AtomicU64>,
     pub entropy_ticks: Arc<AtomicU64>,
     pub hw_rps_bits: Arc<AtomicU64>,
     pub hw_z_bits: Arc<AtomicU64>,
@@ -308,6 +310,7 @@ impl Metrics {
             capacity_exceeded_count: Arc::new(AtomicU64::new(0)),
             capacity_exceeded_ips: Arc::new(AtomicU64::new(0)),
             forecast_ticks: Arc::new(AtomicU64::new(0)),
+            forecast_samples_dropped_total: Arc::new(AtomicU64::new(0)),
             entropy_ticks: Arc::new(AtomicU64::new(0)),
             hw_rps_bits: Arc::new(AtomicU64::new(0)),
             hw_z_bits: Arc::new(AtomicU64::new(0)),

@@ -272,9 +272,10 @@ Measured in the workspace `hot_paths` bench (see `docs/BENCHMARKS.md`):
 
 ## Testing
 
-18 tests: JSON-cache invalidation for the block log and the batch history,
+20 tests: JSON-cache invalidation for the block log and the batch history,
 the 1-second Prometheus render cache, the ingest depth and peak gauges,
 the IPC rejection breakdown series, the bloom series and the k=2
 false-positive formula, the XDP staleness and apply-failure counters, the
-native-ingest drop counters, the native capture worker counters, and
-block-log ring eviction at the configured cap.
+native-ingest drop counters, the native capture worker counters (including
+saturating decrement behavior), and block-log ring eviction at the
+configured cap.

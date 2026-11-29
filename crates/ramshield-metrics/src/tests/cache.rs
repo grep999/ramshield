@@ -172,3 +172,14 @@ fn bloom_fp_ppm_is_zero_when_capacity_unset() {
         "no capacity => no denominator => report 0, never NaN"
     );
 }
+
+#[test]
+fn forecasting_sample_drops_are_exported() {
+    let metrics = Metrics::new();
+    metrics.set_forecast_samples_dropped(17);
+    let exposition = metrics.render_prometheus();
+    assert!(
+        exposition.contains("ramshield_forecast_samples_dropped_total 17"),
+        "queue saturation must be visible to a Prometheus scrape: {exposition}"
+    );
+}
