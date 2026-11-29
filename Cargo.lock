@@ -1388,6 +1388,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ramshield-discovery"
+version = "0.1.0"
+
+[[package]]
 name = "ramshield-enforcement"
 version = "0.1.0"
 dependencies = [

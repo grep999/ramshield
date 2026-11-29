@@ -53,6 +53,10 @@ impl Metrics {
 
     /// Synchronize the storage-owned monotonic count of forecasting samples
     /// evicted or rejected at the fixed-capacity handoff queue.
+    pub fn inc_forecast_samples_dropped(&self) {
+        self.forecast_samples_dropped_total.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn set_forecast_samples_dropped(&self, total: u64) {
         self.forecast_samples_dropped_total
             .store(total, Ordering::Relaxed);

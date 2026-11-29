@@ -15,6 +15,11 @@ pub(crate) struct SegmentReport {
     pub last_lsn: Option<Lsn>,
 }
 
+/// Maximum records retained in RecoveryReport to bound memory during WAL recovery.
+/// LSN/offset state continues to be tracked beyond this cap; only the record
+/// payload vector is truncated.
+const MAX_RECOVERY_RECORDS: usize = 10_000;
+
 /// Outcome of a full recovery scan — what happened, not where to write.
 pub struct RecoveryReport {
     pub first_lsn: Option<Lsn>,
@@ -271,6 +276,13 @@ pub fn scan_dir(dir: &str, repair: bool) -> Result<RecoveryReport, Error> {
             segment: segment_id,
             last_lsn: slice.last().map(|r| r.lsn),
         });
+
+        // Cap records to bound memory during WAL recovery. Beyond this limit,
+        // LSN/offset state is still tracked (via prev_lsn and append_offset) but
+        // the record payload vector is truncated.
+        if all_records.len() > MAX_RECOVERY_RECORDS {
+            all_records.truncate(MAX_RECOVERY_RECORDS);
+        }
     }
 
     Ok(RecoveryReport {

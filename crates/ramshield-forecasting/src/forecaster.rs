@@ -11,17 +11,19 @@ impl PeakReservoir {
         }
     }
 
-    pub(crate) fn push(&mut self, dev: f64) {
+    pub(crate) fn push(&mut self, dev: f64) -> bool {
         self.ticks += 1;
         if dev <= 0.0 {
-            return;
+            return false;
         }
         if self.vals.len() == self.cap {
             // evict a random-ish old entry — reservoir sampling lite
             let idx = (self.ticks as usize) % self.cap;
             self.vals[idx] = dev;
+            true
         } else {
             self.vals.push(dev);
+            false
         }
     }
 
@@ -94,7 +96,10 @@ impl Forecaster {
             let z = self.ewma_var.lock().await.update(residual);
             // feed abs residual into PeakReservoir for self-calibrated extremes
             let dev = residual.abs();
-            self.peaks.lock().await.push(dev);
+            let evicted = self.peaks.lock().await.push(dev);
+            if evicted {
+                self.metrics.inc_forecast_samples_dropped();
+            }
             self.metrics.set_forecast_hw(rps, z, f);
             (z, f)
         };

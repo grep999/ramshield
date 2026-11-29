@@ -3,6 +3,7 @@ members = [
     ".",
     "crates/ramshield-config",
     "crates/ramshield-detection",
+    "crates/ramshield-discovery",
     "crates/ramshield-enforcement",
     "crates/ramshield-forecasting",
     "crates/ramshield-metrics",
