@@ -713,3 +713,37 @@ impl EnforcementService {
         }
     }
 }
+
+
+#[cfg(all(test, feature = "mesh"))]
+mod mesh_durability_regression_tests {
+    use super::{PendingMeshMutation, WalEntry};
+    use ramshield_mesh::aworset::AworsetBlocklist;
+    use ramshield_storage::wal::MeshMutationAction;
+    use std::net::IpAddr;
+
+    #[test]
+    fn zero_ttl_local_mesh_block_is_permanent_not_an_unblock() {
+        let mesh = AworsetBlocklist::new(7);
+        let ip: IpAddr = "192.0.2.17".parse().unwrap();
+        let delta = mesh.prepare_ban(ip, 0, 0);
+        assert_eq!(delta.expires_at_ms, u64::MAX);
+
+        let mutation = PendingMeshMutation::Block {
+            ip,
+            node_id: delta.dot.node_id,
+            incarnation: delta.dot.incarnation,
+            counter: delta.dot.counter,
+            created_at_ms: delta.created_at_ms,
+            expires_at_ms: (delta.expires_at_ms != u64::MAX)
+                .then_some(delta.expires_at_ms),
+            tier: delta.tier,
+        };
+        let WalEntry::MeshMutation { action, expires_at_ms, .. } = mutation.to_wal_entry(1)
+        else {
+            panic!("local mesh block must be encoded as MeshMutation");
+        };
+        assert_eq!(action, MeshMutationAction::Block);
+        assert_eq!(expires_at_ms, None, "None is the WAL representation of a permanent block");
+    }
+}
