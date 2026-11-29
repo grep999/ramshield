@@ -83,6 +83,12 @@ impl EnforcementService {
         &mut self,
         delta: &ramshield_mesh::aworset::ClusterUnblockDelta,
     ) -> Result<(), EnforcementError> {
+        if self.wal_uncertain {
+            return Err(EnforcementError::Wal(
+                "mesh WAL commit outcome is uncertain; enforcement is fail-stopped until restart recovery"
+                    .into(),
+            ));
+        }
         let checkpoint_arc = self.checkpoint_shared.clone();
         let _checkpoint_guard = checkpoint_arc
             .as_ref()
