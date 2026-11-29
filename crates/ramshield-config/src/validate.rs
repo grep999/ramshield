@@ -527,7 +527,9 @@ mod mesh_peer_identity_tests {
     fn mesh_rejects_volatile_mode_without_wal() {
         let mut config = configured_mesh();
         config.wal.enabled = false;
-        let error = config.validate().expect_err("mesh must not start without durable WAL");
+        let error = config
+            .validate()
+            .expect_err("mesh must not start without durable WAL");
         assert!(error.to_string().contains("wal.enabled=true"));
     }
 
