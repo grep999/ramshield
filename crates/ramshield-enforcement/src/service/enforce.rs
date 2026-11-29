@@ -42,6 +42,7 @@ pub(crate) enum PendingMeshMutation {
 
 impl PendingMeshMutation {
     /// Reject malformed provenance before it can enter the WAL or CRDT.
+    #[cfg(feature = "mesh")]
     pub(crate) fn is_valid(&self) -> bool {
         match self {
             Self::Block {
@@ -208,6 +209,12 @@ impl EnforcementService {
             self.last_wal_lsn = Some(lsn);
             Some(lsn)
         } else {
+            #[cfg(feature = "mesh")]
+            if self.mesh_blocklist.is_some() && cmd.cidr.is_none() {
+                return Err(EnforcementError::Wal(
+                    "mesh enforcement requires an attached durable WAL".into(),
+                ));
+            }
             None
         };
         Ok(wal_lsn)
