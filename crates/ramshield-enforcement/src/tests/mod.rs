@@ -2226,7 +2226,6 @@ async fn incoming_mesh_mutation_must_match_command_ip_and_action() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 #[cfg(feature = "mesh")]
 #[tokio::test]
 async fn failed_generic_wal_sync_fail_stops_mesh_enabled_enforcement() {
@@ -2273,7 +2272,6 @@ async fn failed_generic_wal_sync_fail_stops_mesh_enabled_enforcement() {
     drop(wal);
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 
 #[cfg(feature = "mesh")]
 #[tokio::test]
@@ -2370,7 +2368,6 @@ async fn multi_origin_unblock_sync_failure_keeps_all_origin_dots_active() {
     drop(wal);
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 
 #[cfg(feature = "mesh")]
 #[tokio::test]
