@@ -1928,10 +1928,15 @@ async fn mesh_mutation_cannot_cross_checkpoint_barrier_before_snapshot_boundary(
     std::thread::sleep(Duration::from_millis(50));
 
     assert!(
-        wal.replay().expect("replay while checkpoint holds barrier").is_empty(),
+        wal.replay()
+            .expect("replay while checkpoint holds barrier")
+            .is_empty(),
         "WAL intent must remain outside the captured checkpoint boundary"
     );
-    assert!(mesh.is_empty(), "CRDT state must wait behind checkpoint barrier");
+    assert!(
+        mesh.is_empty(),
+        "CRDT state must wait behind checkpoint barrier"
+    );
     assert!(
         !matches!(
             store.get(&target),
