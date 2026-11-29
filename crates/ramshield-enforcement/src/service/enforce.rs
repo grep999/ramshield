@@ -190,12 +190,18 @@ impl EnforcementService {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         let entry = mutation.to_wal_entry(ts_ns);
-        let lsn = wal
-            .append(&entry)
-            .map_err(|e| EnforcementError::Wal(e.to_string()))?;
-        if !wal.append_is_durable() {
-            wal.sync()
-                .map_err(|e| EnforcementError::Wal(e.to_string()))?;
+        let lsn = match wal.append(&entry) {
+            Ok(lsn) => lsn,
+            Err(error) => {
+                self.wal_uncertain = true;
+                return Err(EnforcementError::Wal(error.to_string()));
+            }
+        };
+        if !wal.append_is_durable()
+            && let Err(error) = wal.sync()
+        {
+            self.wal_uncertain = true;
+            return Err(EnforcementError::Wal(error.to_string()));
         }
         self.last_wal_lsn = Some(lsn);
         Ok(Some(lsn))
@@ -223,14 +229,20 @@ impl EnforcementService {
         let mut last_lsn = None;
         for mutation in mutations {
             let entry = mutation.to_wal_entry(ts_ns);
-            let lsn = wal
-                .append(&entry)
-                .map_err(|e| EnforcementError::Wal(e.to_string()))?;
+            let lsn = match wal.append(&entry) {
+                Ok(lsn) => lsn,
+                Err(error) => {
+                    self.wal_uncertain = true;
+                    return Err(EnforcementError::Wal(error.to_string()));
+                }
+            };
             last_lsn = Some(lsn);
         }
-        if !wal.append_is_durable() {
-            wal.sync()
-                .map_err(|e| EnforcementError::Wal(e.to_string()))?;
+        if !wal.append_is_durable()
+            && let Err(error) = wal.sync()
+        {
+            self.wal_uncertain = true;
+            return Err(EnforcementError::Wal(error.to_string()));
         }
         if let Some(lsn) = last_lsn {
             self.last_wal_lsn = Some(lsn);
@@ -417,6 +429,13 @@ impl EnforcementService {
                 return Err(EnforcementError::Storage(error.clone()));
             }
             return Ok(cached.clone());
+        }
+        #[cfg(feature = "mesh")]
+        if self.wal_uncertain {
+            return Err(EnforcementError::Wal(
+                "mesh WAL commit outcome is uncertain; enforcement is fail-stopped until restart recovery"
+                    .into(),
+            ));
         }
         if cmd.ip.is_unspecified() {
             trace!(
