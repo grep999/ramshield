@@ -1,4 +1,4 @@
-use super::enforce::PendingMeshMutation;
+use super::PendingMeshMutation;
 use crate::*;
 use ramshield_mesh::transport::{MeshMessage, MeshMutationKind, ReplicatedMeshMutation};
 
