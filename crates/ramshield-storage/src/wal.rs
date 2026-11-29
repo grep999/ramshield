@@ -245,6 +245,16 @@ impl Wal {
         }
     }
 
+    /// Test seam: fail an underlying append after a fixed number of
+    /// successful appends. Used to exercise partial WAL batches.
+    #[doc(hidden)]
+    pub fn fail_write_after(&self, successful_appends: usize) {
+        let guard = self.guard.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(inner) = guard.as_ref() {
+            inner.fail_write_after(successful_appends);
+        }
+    }
+
     /// Test seam: make the next underlying RAMWAL durability barrier fail.
     #[doc(hidden)]
     pub fn fail_next_sync(&self) {
