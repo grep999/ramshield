@@ -613,13 +613,17 @@ impl EnforcementService {
                         // reconciler repair the Store projection without minting
                         // another local CRDT dot.
                         self.mesh_projection_pending.insert(cmd.ip);
+                        let error_message = match &error {
+                            EnforcementError::Storage(message) => message.clone(),
+                            _ => error.to_string(),
+                        };
                         let failed_projection = EnforceResult {
                             decision_id: cmd.decision_id,
                             committed: true,
                             applied: false,
                             wal_lsn,
                             xdp_applied: false,
-                            error: Some(error.to_string()),
+                            error: Some(error_message),
                         };
                         self.remember_result(&failed_projection);
                     }
