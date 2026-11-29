@@ -1477,6 +1477,28 @@ async fn local_mesh_wal_records_match_block_and_unblock_actions() {
 
 #[cfg(feature = "mesh")]
 #[tokio::test]
+async fn mesh_enforcement_fails_closed_without_attached_wal() {
+    use ramshield_mesh::aworset::AworsetBlocklist;
+
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let mut service = svc(Box::new(RecordingApplier::new()))
+        .with_mesh_blocklist(mesh.clone());
+    let target = ip([203, 0, 113, 93]);
+
+    assert!(matches!(
+        service.enforce(block_cmd(target, 0)).await,
+        Err(EnforcementError::Wal(message)) if message.contains("durable WAL")
+    ));
+    assert!(mesh.is_empty(), "missing WAL must not publish a CRDT dot");
+    assert!(!service.blocked_ips.contains(&target));
+    assert!(!matches!(
+        service.store.get(&target),
+        Some(Value::IpRecord(record)) if matches!(record.block_state, BlockState::Blocked { .. })
+    ));
+}
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
 async fn caller_controlled_source_cannot_bypass_local_mesh_provenance() {
     use ramshield_mesh::aworset::AworsetBlocklist;
     use ramshield_storage::wal::MeshMutationAction;
@@ -2216,6 +2238,15 @@ async fn incoming_mesh_mutation_must_match_command_ip_and_action() {
         wrong_action,
         Err(EnforcementError::InvalidCommand(_))
     ));
+
+    for invalid in [
+        PendingMeshMutation::Block { ip: target, node_id: 0, incarnation, counter: 1, created_at_ms: 1, expires_at_ms: None, tier: 2 },
+        PendingMeshMutation::Block { ip: target, node_id: 88, incarnation, counter: 0, created_at_ms: 1, expires_at_ms: None, tier: 2 },
+        PendingMeshMutation::Block { ip: target, node_id: 88, incarnation: Uuid::nil(), counter: 1, created_at_ms: 1, expires_at_ms: None, tier: 2 },
+    ] {
+        let result = service.enforce_mesh_mutation(block_cmd(target, 0), invalid).await;
+        assert!(matches!(result, Err(EnforcementError::InvalidCommand(_))));
+    }
 
     assert!(wal.replay().expect("replay WAL").is_empty());
     assert!(mesh.is_empty());
