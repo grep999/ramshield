@@ -380,15 +380,22 @@ impl EnforcementService {
                     action: EnforceAction::Block,
                     evidence_source: ramshield_types::EvidenceSource::FleetSignals,
                 };
-                if let Err(error) = self.enforce_durable_mesh_projection(cmd).await {
-                    warn!(ip = %ip, error = %error, "mesh-to-Store block reconciliation failed");
-                }
-                if matches!(
-                    self.store.get(&ip),
-                    Some(Value::IpRecord(record)) if matches!(record.block_state, BlockState::Blocked { .. })
-                ) {
-                    self.mesh_applied_ips.insert(ip);
-                    self.mesh_projection_pending.remove(&ip);
+                // Only treat the block as applied when XDP actually reached the kernel.
+                // The store reports Blocked even when the projection failed, so
+                // trusting store alone let a failed projection look done and
+                // never retried — a fail-open until the (tick-broken) backstop.
+                match self.enforce_durable_mesh_projection(cmd).await {
+                    Ok(res) if res.xdp_applied => {
+                        self.mesh_applied_ips.insert(ip);
+                        self.mesh_projection_pending.remove(&ip);
+                    }
+                    Ok(_) => {
+                        // Projection did not land in the kernel; keep `pending`
+                        // so the next reconcile tick retries it.
+                    }
+                    Err(error) => {
+                        warn!(ip = %ip, error = %error, "mesh-to-Store block reconciliation failed");
+                    }
                 }
                 continue;
             }

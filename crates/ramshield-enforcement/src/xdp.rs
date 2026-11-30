@@ -106,6 +106,23 @@ fn blocklist_value(now_ns: u64, ttl_seconds: u64) -> u64 {
     now_ns.saturating_add(ttl_seconds.saturating_mul(1_000_000_000))
 }
 
+/// Current CLOCK_MONOTONIC time in ns — the exact clock BPF reads with
+/// `bpf_ktime_get_ns`. Single source for every map-value expiry (apply_block,
+/// apply_cidr_block, reconcile). Fails closed: a clock error must abort the
+/// encode, never write a `0` sentinel that would expire instantly in-kernel.
+fn monotonic_now_ns() -> Result<u64, EnforcementError> {
+    let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: `ts.as_mut_ptr()` points to writable storage for one timespec and
+    // CLOCK_MONOTONIC is a valid clock id.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, ts.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(map_err(std::io::Error::last_os_error()));
+    }
+    // SAFETY: rc == 0 means clock_gettime initialized ts.
+    let ts = unsafe { ts.assume_init() };
+    Ok((ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64)
+}
+
 // Compatibility: old call sites use `BlocklistKey::from_ip(ip)`.
 impl BlocklistKey {
     pub fn from_ip(ip: IpAddr) -> Self {
@@ -532,16 +549,7 @@ impl XdpApplier for AyaXdpApplier {
     ) -> Result<(), EnforcementError> {
         // CLOCK_MONOTONIC — same clock as BPF's bpf_ktime_get_ns, so the
         // absolute expiry is comparable in-kernel.
-        let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
-        // SAFETY: `ts.as_mut_ptr()` points to writable storage for one
-        // `timespec`, and CLOCK_MONOTONIC is a valid clock id.
-        let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, ts.as_mut_ptr()) };
-        if rc != 0 {
-            return Err(map_err(std::io::Error::last_os_error()));
-        }
-        // SAFETY: ts was written by clock_gettime — rc == 0 means initialization succeeded.
-        let ts = unsafe { ts.assume_init() };
-        let now_ns = (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64;
+        let now_ns = monotonic_now_ns()?;
         let key = BlocklistKey::from_ip(ip);
         let value = blocklist_value(now_ns, ttl_seconds);
         self.with_map(xdp_map_for(ip), |m| {
@@ -566,17 +574,8 @@ impl XdpApplier for AyaXdpApplier {
         _decision_id: Uuid,
         ttl_seconds: u64,
     ) -> Result<(), EnforcementError> {
-        // F-10: store absolute expiry ns (CLOCK_MONOTONIC) so the BPF
-        // dataplane can enforce CIDR TTL, matching the IP blocklist map.
-        let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
-        // SAFETY: ts.as_mut_ptr() points at writable timespec storage.
-        let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, ts.as_mut_ptr()) };
-        if rc != 0 {
-            return Err(map_err(std::io::Error::last_os_error()));
-        }
-        // SAFETY: rc == 0 means clock_gettime initialized ts.
-        let ts = unsafe { ts.assume_init() };
-        let now_ns = (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64;
+        // F-10: absolute expiry ns (CLOCK_MONOTONIC), matching the IP map.
+        let now_ns = monotonic_now_ns()?;
         let key = cidr_key(network);
         self.with_cidr_map(cidr_map_for(network), |m| {
             m.insert(&key, blocklist_value(now_ns, ttl_seconds), 0)
@@ -598,12 +597,30 @@ impl XdpApplier for AyaXdpApplier {
         expected_cidrs: &[IpNetwork],
         expected_ttl: &std::collections::HashMap<IpAddr, Option<u64>>,
     ) -> Result<ReconciliationState, EnforcementError> {
+        self.reconcile_with_ttl(
+            expected_blocks,
+            expected_cidrs,
+            expected_ttl,
+            &std::collections::HashMap::new(),
+        )
+    }
+
+    fn reconcile_with_ttl(
+        &mut self,
+        expected_blocks: &[IpAddr],
+        expected_cidrs: &[IpNetwork],
+        expected_ttl: &std::collections::HashMap<IpAddr, Option<u64>>,
+        expected_cidr_ttl: &std::collections::HashMap<IpNetwork, Option<u64>>,
+    ) -> Result<ReconciliationState, EnforcementError> {
         // IPv6 plan Task 3: the two maps are reconciled independently — each
         // drains its stale keys against its family's expected set only. The
         // old single-map sweep would have deleted every live v6 key when the
         // expected set was v4-only, and vice versa.
         let (v4_keys, v6_keys) = split_by_family(expected_blocks);
         let mut evicted_count: u64 = 0;
+        // One CLOCK_MONOTONIC read shared by both map families and the CIDR
+        // pass: same clock as BPF's bpf_ktime_get_ns, read at encode time.
+        let now_ns = monotonic_now_ns()?;
         for (name, expected) in [("BLOCKLIST", v4_keys), ("BLOCKLIST6", v6_keys)] {
             let expected: std::collections::HashSet<BlocklistKey> = expected.into_iter().collect();
             let stale_count = self.with_map(name, |m| {
@@ -660,11 +677,6 @@ impl XdpApplier for AyaXdpApplier {
                 // THE FIX: use the original TTL from the enforcement store
                 // instead of always re-inserting as PERMANENT, which would
                 // make temporary blocks permanent.
-                let now_ns = std::time::Instant::now()
-                    .elapsed()
-                    .as_nanos()
-                    .try_into()
-                    .unwrap_or(0);
                 for k in plan.missing.iter() {
                     // k.0 is [u8; 16]. Convert back to IpAddr for TTL lookup.
                     // This map is per-family (V4 or V6), so we know which.
@@ -692,28 +704,22 @@ impl XdpApplier for AyaXdpApplier {
             }
         }
         // CIDR state has its own LPM-trie maps — reconcile both families.
-        let (v4_cidrs, v6_cidrs): (Vec<_>, Vec<_>) = expected_cidrs
+        let (v4_cidrs, v6_cidrs): (Vec<IpNetwork>, Vec<IpNetwork>) = expected_cidrs
             .iter()
-            .partition(|n| matches!(n.addr, IpAddr::V4(_)));
-        for (name, expected) in [("BLOCKCIDR", v4_cidrs), ("BLOCKCIDR6", v6_cidrs)] {
-            let expected: Vec<LpmKey<[u64; 2]>> = expected
+            .copied()
+            .partition(|n| matches!(canonical_ip(n.addr), IpAddr::V4(_)));
+        // CIDR TTLs: honour each network's remaining TTL on re-insert so a
+        // temporary CIDR block restored by reconcile keeps its expiry instead of
+        // becoming PERMANENT (fail-dangerous over-block). Absent/None = permanent.
+        for (name, nets) in [("BLOCKCIDR", v4_cidrs), ("BLOCKCIDR6", v6_cidrs)] {
+            // Carry each network beside its key so the re-insert can find its TTL.
+            let expected: Vec<(LpmKey<[u64; 2]>, IpNetwork)> = nets
                 .into_iter()
-                .map(|network: &IpNetwork| cidr_key(*network))
+                .map(|network| (cidr_key(network), network))
                 .collect();
-            // Membership test via a hash set, not a linear scan.
-            //
-            // The old code ran `expected.iter().any(...)` once per resident
-            // key, so the CIDR reconcile was O(resident x expected) — quadratic.
-            // At a few thousand configured CIDRs that is millions of
-            // comparisons per reconcile cycle, and the reconcile cycle runs
-            // every 10 seconds. The key comparison is a prefix-length plus
-            // data equality, so it hashes cleanly.
-            // `LpmKey` is `#[repr(C, packed)]` and derives neither `Hash` nor
-            // `Eq`, so the set is keyed by the plain tuple of the two fields
-            // the comparison used: the prefix length and the address data.
             let expected_set: std::collections::HashSet<(u32, [u64; 2])> = expected
                 .iter()
-                .map(|k| (k.prefix_len(), k.data()))
+                .map(|(k, _)| (k.prefix_len(), k.data()))
                 .collect();
             let is_expected =
                 |k: &LpmKey<[u64; 2]>| expected_set.contains(&(k.prefix_len(), k.data()));
@@ -724,20 +730,19 @@ impl XdpApplier for AyaXdpApplier {
                         trie.remove(key)?;
                     }
                 }
-                // Insert ONLY the expected keys that are not already resident,
-                // instead of re-inserting every expected key every cycle.
-                // Re-inserting resident keys wastes a `bpf_map_update_elem`
-                // syscall and takes the same bucket lock the XDP data path
-                // takes on every packet — at a large CIDR set this makes
-                // the periodic reconcile a competitor of the data plane for
-                // no benefit, since the key is already correct.
-                // Build a hash set of current keys for O(1) membership test
-                // (Key<[u64; 2]> doesn't implement PartialEq).
+                // Insert ONLY the expected keys that are not already resident —
+                // re-inserting a resident key costs a syscall and takes the same
+                // bucket lock the data path takes, for no benefit.
                 let current_set: std::collections::HashSet<(u32, [u64; 2])> =
                     current.iter().map(|k| (k.prefix_len(), k.data())).collect();
-                for key in &expected {
+                for (key, network) in &expected {
                     if !current_set.contains(&(key.prefix_len(), key.data())) {
-                        trie.insert(key, PERMANENT, 0)?;
+                        let ttl = expected_cidr_ttl
+                            .get(network)
+                            .copied()
+                            .flatten()
+                            .unwrap_or(0);
+                        trie.insert(key, blocklist_value(now_ns, ttl), 0)?;
                     }
                 }
                 Ok(())
@@ -765,6 +770,23 @@ impl XdpApplier for AyaXdpApplier {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    /// Regression for the reconcile re-insert clock (C1). It must read
+    /// CLOCK_MONOTONIC (ns since boot), NOT `Instant::now().elapsed()` (≈0 for a
+    /// freshly-created Instant, which encoded an expiry already in the past so
+    /// re-inserted temporary blocks passed instantly). On any host up > 1s the
+    /// helper returns ≥ 1e9; the old buggy expression returned ~0.
+    #[test]
+    fn reconcile_clock_is_monotonic_not_a_fresh_instant() {
+        let now = monotonic_now_ns().expect("clock_gettime CLOCK_MONOTONIC");
+        assert!(
+            now >= 1_000_000_000,
+            "monotonic_now_ns must be boot-scale, got {now} (a fresh-Instant ~0 is the bug)"
+        );
+        // Encoded expiry for a 60s temporary block must exceed the bare ttl*1e9
+        // that the ~0 clock produced; it must sit on the boot-scale timeline.
+        assert!(blocklist_value(now, 60) > 60_000_000_000);
+    }
 
     /// P0: ttl=0 must encode PERMANENT — a zero expiry would be instantly
     /// expired in-kernel (now < 0 never) and silently unblock everything.

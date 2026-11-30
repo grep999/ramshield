@@ -7,9 +7,21 @@ impl EnforcementService {
         let expected_cidrs: Vec<IpNetwork> =
             self.store.active_cidrs.iter().map(|e| *e.key()).collect();
         let expected_ttl = self.store.get_blocked_with_ttl();
+        // Remaining CIDR TTLs so reconcile preserves them instead of PERMANENT.
+        let cidr_ttl: std::collections::HashMap<IpNetwork, Option<u64>> = self
+            .cidr_expirations
+            .iter()
+            .map(|(network, deadline)| {
+                let remaining = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_secs()
+                    .max(1);
+                (*network, Some(remaining))
+            })
+            .collect();
         match self
             .xdp
-            .reconcile(&expected, &expected_cidrs, &expected_ttl)
+            .reconcile_with_ttl(&expected, &expected_cidrs, &expected_ttl, &cidr_ttl)
         {
             Ok(_) => {
                 self.blocked_ips = expected.into_iter().collect();
@@ -70,7 +82,18 @@ impl EnforcementService {
                         let expected = self.store.get_all_blocked_ips();
                         let expected_cidrs: Vec<IpNetwork> = self.store.active_cidrs.iter().map(|e| *e.key()).collect();
                         let expected_ttl = self.store.get_blocked_with_ttl();
-                        match self.xdp.reconcile(&expected, &expected_cidrs, &expected_ttl) {
+                        let cidr_ttl: std::collections::HashMap<IpNetwork, Option<u64>> = self
+                            .cidr_expirations
+                            .iter()
+                            .map(|(network, deadline)| {
+                                let remaining = deadline
+                                    .saturating_duration_since(std::time::Instant::now())
+                                    .as_secs()
+                                    .max(1);
+                                (*network, Some(remaining))
+                            })
+                            .collect();
+                        match self.xdp.reconcile_with_ttl(&expected, &expected_cidrs, &expected_ttl, &cidr_ttl) {
                             Ok(state) => {
                                 self.metrics.inc_xdp_evictions_n(state.evicted_count);
                                 self.blocked_ips = expected.into_iter().collect();

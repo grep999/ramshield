@@ -62,6 +62,20 @@ pub trait XdpApplier: Send + Sync {
         expected_cidrs: &[IpNetwork],
         expected_ttl: &std::collections::HashMap<IpAddr, Option<u64>>,
     ) -> Result<ReconciliationState, EnforcementError>;
+    /// Reconcile IPs AND CIDRs, preserving each CIDR's remaining TTL on
+    /// re-insert (instead of always re-inserting as PERMANENT).
+    /// Default ignores `expected_cidr_ttl` and delegates to `reconcile`, so
+    /// fixtures and the stub need not implement it; only the real XDP applier
+    /// overrides this to honour CIDR TTLs.
+    fn reconcile_with_ttl(
+        &mut self,
+        expected_blocks: &[IpAddr],
+        expected_cidrs: &[IpNetwork],
+        expected_ttl: &std::collections::HashMap<IpAddr, Option<u64>>,
+        _expected_cidr_ttl: &std::collections::HashMap<IpNetwork, Option<u64>>,
+    ) -> Result<ReconciliationState, EnforcementError> {
+        self.reconcile(expected_blocks, expected_cidrs, expected_ttl)
+    }
     /// Drain kernel→userspace drop notifications (RingBuf). Default: no channel.
     fn drain_drop_events(&mut self) -> Vec<XdpDropEvent> {
         Vec::new()
