@@ -112,10 +112,7 @@ impl EnforcementService {
     /// failed WAL append aborts before any state change (durable-first).
     fn append_wal(&mut self, cmd: &EnforceCommand) -> Result<Option<u64>, EnforcementError> {
         let wal_lsn = if let Some(ref wal) = self.wal {
-            let now_ns = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0);
+            let now_ns = ramshield_types::unix_now_ns();
             let entry = match cmd.action {
                 EnforceAction::Block => match cmd.cidr {
                     Some(cidr) => WalEntry::BlockCidr {
@@ -185,10 +182,7 @@ impl EnforcementService {
         let Some(ref wal) = self.wal else {
             return Ok(None);
         };
-        let ts_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
+        let ts_ns = ramshield_types::unix_now_ns();
         let entry = mutation.to_wal_entry(ts_ns);
         let lsn = wal
             .append(&entry)
@@ -224,10 +218,7 @@ impl EnforcementService {
                     .unwrap_or_else(|| {
                         Instant::now() + Duration::from_secs(MAX_EXPIRY_FALLBACK_SECS)
                     });
-                let now_unix_ns = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0);
+                let now_unix_ns = ramshield_types::unix_now_ns();
                 self.cidr_expirations.insert(network, at);
                 if let Some(shared) = &self.checkpoint_shared {
                     shared.set_cidr_expiration(network, unix_ns_from_instant(at, now_unix_ns));
@@ -243,10 +234,7 @@ impl EnforcementService {
             // Replaces the old `store.get()` -> mutate -> `store.insert()`
             // read-modify-write that let a concurrent detection flush's stat
             // updates be rolled back by enforcement's stale insert (F9).
-            let now_unix_ns = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0);
+            let now_unix_ns = ramshield_types::unix_now_ns();
             let at = Instant::now()
                 .checked_add(Duration::from_secs(cmd.ttl_seconds))
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(MAX_EXPIRY_FALLBACK_SECS));
@@ -610,10 +598,7 @@ impl EnforcementService {
         }
 
         // Step 2: storage mutation.
-        let now_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
+        let now_ns = ramshield_types::unix_now_ns();
         match cmd.action {
             EnforceAction::Block => {
                 self.commit_block_state(&cmd, now_ns)?;

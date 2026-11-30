@@ -15,7 +15,6 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{error, info, warn};
 
 #[cfg(target_os = "linux")]
@@ -1091,10 +1090,7 @@ fn process_packet(
     if !admitted {
         return;
     }
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64;
+    let ts = ramshield_types::unix_now_ns();
     let mut fp = proto as u32;
     if syn {
         fp |= 0x4000_0000;
