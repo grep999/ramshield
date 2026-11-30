@@ -153,6 +153,7 @@ fn ptr_at<T>(ctx: &XdpContext, offset: usize) -> Result<*const T, ()> {
 /// headers are not walked — classify fails closed (no SYN/UDP tag), which only
 /// UNDER-counts a rare header and never over-drops. Upgrade to a full header
 /// walk if option / ext-header floods are ever observed.
+#[inline(always)]
 fn autonomous_drop(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> bool {
     // SAFETY: shared Array read of slot 0; userspace writes it out-of-band and a
     // concurrent write can only yield a stale limit for one packet.
@@ -195,6 +196,7 @@ fn autonomous_drop(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> bool {
 
 /// L4 classification by fixed header offsets: v4 protocol at +9, v6 next-header
 /// at +6; TCP SYN = flags bit 0x02 at TCP header +13. Fails closed on any OOB.
+#[inline(always)]
 fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
     let (proto_off, l4_off) = if is_v6 {
         (l3_off + 6, l3_off + 40)
