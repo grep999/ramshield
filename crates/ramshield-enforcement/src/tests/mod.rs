@@ -143,6 +143,11 @@ async fn ttl_lease_retries_after_failed_unblock() {
         s.expirations.contains_key(&target),
         "failed TTL unblock must re-arm the lease for retry"
     );
+    #[cfg(feature = "mesh")]
+    assert!(
+        !s.wal_uncertain,
+        "standalone enforcement must remain retryable after WAL recovery"
+    );
     s.check_ring_invariant();
     // Recovery: remove the poison. The poisoned WAL must be reopened —
     // RAMWAL permanently poisons on rotation failure, so reusing the
@@ -1401,4 +1406,1136 @@ async fn local_enforce_makes_its_wal_record_durable_before_merging() {
          durable_lsn={}",
         wal.durable_lsn()
     );
+}
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn local_mesh_wal_records_match_block_and_unblock_actions() {
+    use ramshield_mesh::aworset::AworsetBlocklist;
+    use ramshield_storage::wal::MeshMutationAction;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_mesh_wal_actions_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::GroupCommit,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let mut service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+    let target = ip([203, 0, 113, 77]);
+
+    service
+        .enforce(block_cmd(target, 0))
+        .await
+        .expect("permanent block");
+    assert!(service.mesh_applied_ips.contains(&target));
+    let block_entries = wal.replay().expect("replay block WAL");
+    assert_eq!(
+        block_entries.len(),
+        1,
+        "mesh block must not also append BlockIp"
+    );
+    match &block_entries[0] {
+        WalEntry::MeshMutation {
+            action,
+            expires_at_ms,
+            ..
+        } => {
+            assert_eq!(*action, MeshMutationAction::Block);
+            assert_eq!(*expires_at_ms, Some(u64::MAX));
+        }
+        other => panic!("expected provenance-bearing mesh block, got {other:?}"),
+    }
+
+    service.enforce(unblock_cmd(target)).await.expect("unblock");
+    assert!(!service.mesh_applied_ips.contains(&target));
+    let entries = wal.replay().expect("replay block and unblock WAL");
+    assert_eq!(
+        entries.len(),
+        2,
+        "unblock must not append a duplicate generic record"
+    );
+    match &entries[1] {
+        WalEntry::MeshMutation { action, .. } => {
+            assert_eq!(*action, MeshMutationAction::Unblock);
+        }
+        other => panic!("expected provenance-bearing mesh tombstone, got {other:?}"),
+    }
+
+    assert!(mesh.active_ips(u64::MAX - 1).is_empty());
+    drop(service);
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn mesh_enforcement_fails_closed_without_attached_wal() {
+    use ramshield_mesh::aworset::AworsetBlocklist;
+
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let mut service = svc(Box::new(RecordingApplier::new())).with_mesh_blocklist(mesh.clone());
+    let target = ip([203, 0, 113, 93]);
+
+    assert!(matches!(
+        service.enforce(block_cmd(target, 0)).await,
+        Err(EnforcementError::Wal(message)) if message.contains("durable WAL")
+    ));
+    assert!(mesh.is_empty(), "missing WAL must not publish a CRDT dot");
+    assert!(!service.blocked_ips.contains(&target));
+    assert!(!matches!(
+        service.store.get(&target),
+        Some(Value::IpRecord(record)) if matches!(record.block_state, BlockState::Blocked { .. })
+    ));
+    assert!(matches!(
+        service.enforce(unblock_cmd(target)).await,
+        Err(EnforcementError::Wal(message)) if message.contains("durable WAL")
+    ));
+    assert!(
+        mesh.is_empty(),
+        "WAL-less unblock must not mutate mesh state"
+    );
+}
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn caller_controlled_source_cannot_bypass_local_mesh_provenance() {
+    use ramshield_mesh::aworset::AworsetBlocklist;
+    use ramshield_storage::wal::MeshMutationAction;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_mesh_source_spoof_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::GroupCommit,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let mut service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+    let target = ip([203, 0, 113, 92]);
+
+    // Source is metadata, not proof of a durable remote origin dot.
+    let mut block = block_cmd(target, 0);
+    block.source = "mesh".into();
+    service
+        .enforce(block)
+        .await
+        .expect("source-labelled local block");
+    let entries = wal.replay().expect("replay block WAL");
+    assert_eq!(entries.len(), 1);
+    assert!(matches!(
+        &entries[0],
+        WalEntry::MeshMutation {
+            action: MeshMutationAction::Block,
+            expires_at_ms: Some(u64::MAX),
+            ..
+        }
+    ));
+    assert!(mesh.is_blocked(&target, u64::MAX - 1));
+
+    let mut unblock = unblock_cmd(target);
+    unblock.source = "mesh".into();
+    service
+        .enforce(unblock)
+        .await
+        .expect("source-labelled local unblock");
+    let entries = wal.replay().expect("replay block and unblock WAL");
+    assert_eq!(entries.len(), 2);
+    assert!(matches!(
+        &entries[1],
+        WalEntry::MeshMutation {
+            action: MeshMutationAction::Unblock,
+            ..
+        }
+    ));
+    assert!(mesh.active_ips(u64::MAX - 1).is_empty());
+    assert!(service.mesh_operator_suppressions.contains(&target));
+
+    drop(service);
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn local_mesh_unblock_journals_every_observed_origin_dot() {
+    use ramshield_mesh::aworset::{AworsetBlocklist, ClusterBlockDelta, ClusterDot};
+    use ramshield_storage::wal::MeshMutationAction;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_mesh_multi_unblock_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::GroupCommit,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let target = ip([203, 0, 113, 78]);
+    let remote_incarnation = Uuid::new_v4();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock")
+        .as_millis() as u64;
+
+    let remote_block = ClusterBlockDelta {
+        ip: target,
+        dot: ClusterDot {
+            node_id: 88,
+            incarnation: remote_incarnation,
+            counter: 1,
+        },
+        created_at_ms: now_ms,
+        expires_at_ms: u64::MAX,
+        tier: 2,
+    };
+    wal.append(&WalEntry::MeshMutation {
+        schema_version: 1,
+        origin_node_id: 88,
+        origin_incarnation: remote_incarnation.to_string(),
+        origin_counter: 1,
+        ip: target.to_string(),
+        action: MeshMutationAction::Block,
+        created_at_ms: now_ms,
+        expires_at_ms: Some(u64::MAX),
+        tier: 2,
+        signature: None,
+        ts_ns: now_ms.saturating_mul(1_000_000),
+    })
+    .expect("append remote origin block");
+    wal.sync().expect("sync remote origin block");
+    mesh.merge_delta(&remote_block);
+
+    let mut service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+    service
+        .enforce(block_cmd(target, 0))
+        .await
+        .expect("local block");
+    service
+        .enforce(unblock_cmd(target))
+        .await
+        .expect("unblock both observed origins");
+
+    let entries = wal.replay().expect("replay WAL");
+    let blocks = entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry,
+                WalEntry::MeshMutation {
+                    action: MeshMutationAction::Block,
+                    ..
+                }
+            )
+        })
+        .count();
+    let unblocks = entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry,
+                WalEntry::MeshMutation {
+                    action: MeshMutationAction::Unblock,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(blocks, 2, "both origin blocks must be represented");
+    assert_eq!(unblocks, 2, "every observed origin dot needs a tombstone");
+    assert!(mesh.active_ips(u64::MAX - 1).is_empty());
+    assert_eq!(mesh.export_snapshot().unblocks.len(), 2);
+
+    // Independent boot replay must fold both origin tombstones and leave no
+    // aggregate Store block behind after restart.
+    let recovered_store = Arc::new(Store::new(16));
+    recovered_store
+        .traffic
+        .ram_limit_mb
+        .store(512, Ordering::Relaxed);
+    let restored = replay_wal_into_store_seeded_with_mesh(
+        &recovered_store,
+        &wal,
+        0,
+        std::collections::HashMap::new(),
+        None,
+    )
+    .expect("replay mesh WAL after restart");
+    assert!(
+        restored.is_empty(),
+        "a fully tombstoned multi-origin IP must not be restored"
+    );
+    assert!(
+        !matches!(
+            recovered_store.get(&target),
+            Some(Value::IpRecord(record))
+                if matches!(record.block_state, BlockState::Blocked { .. })
+        ),
+        "replay must not resurrect the IP after all origin dots were removed"
+    );
+
+    drop(service);
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn failed_local_mesh_store_projection_is_repaired_without_minting_a_second_dot() {
+    use ramshield_mesh::aworset::AworsetBlocklist;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_mesh_projection_retry_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::GroupCommit,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let mut service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+    let target = ip([203, 0, 113, 79]);
+    let command = block_cmd(target, 0);
+
+    // Force the first Store insertion to fail after the mesh mutation has
+    // crossed its WAL durability boundary.
+    service
+        .store
+        .traffic
+        .ram_limit_mb
+        .store(0, Ordering::Relaxed);
+    assert!(matches!(
+        service.enforce(command.clone()).await,
+        Err(EnforcementError::Storage(_))
+    ));
+    assert!(mesh.active_ips(u64::MAX - 1).contains(&target));
+    assert!(service.mesh_projection_pending.contains(&target));
+    assert_eq!(mesh.export_snapshot().blocks.len(), 1);
+    assert_eq!(wal.replay().expect("replay WAL").len(), 1);
+
+    // Retrying the same decision ID must return the original failure rather
+    // than generating a fresh CRDT dot and appending another WAL mutation.
+    assert!(matches!(
+        service.enforce(command).await,
+        Err(EnforcementError::Storage(_))
+    ));
+    assert_eq!(mesh.export_snapshot().blocks.len(), 1);
+    assert_eq!(wal.replay().expect("replay WAL").len(), 1);
+
+    // The background repair path reuses the already durable CRDT decision.
+    service
+        .store
+        .traffic
+        .ram_limit_mb
+        .store(512, Ordering::Relaxed);
+    service.reconcile_mesh_projection().await;
+    assert!(!service.mesh_projection_pending.contains(&target));
+    assert!(matches!(
+        service.store.get(&target),
+        Some(Value::IpRecord(record))
+            if matches!(record.block_state, BlockState::Blocked { .. })
+    ));
+    assert!(service.mesh_applied_ips.contains(&target));
+
+    drop(service);
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn failed_local_mesh_wal_append_does_not_publish_crdt_or_store_state() {
+    use ramshield_mesh::aworset::AworsetBlocklist;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_mesh_wal_failure_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::None,
+            64,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    wal.append(&WalEntry::Delete {
+        key: "seed".into(),
+        ts_ns: 1,
+    })
+    .expect("seed WAL segment");
+    wal.sync().expect("sync seed record");
+    let poison = next_segment_path(&dir);
+    std::fs::create_dir_all(&poison).expect("poison next WAL segment");
+
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let mut service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+    let target = ip([203, 0, 113, 80]);
+    assert!(matches!(
+        service.enforce(block_cmd(target, 0)).await,
+        Err(EnforcementError::Wal(_))
+    ));
+    assert!(
+        mesh.is_empty(),
+        "failed WAL append must not publish a CRDT dot"
+    );
+    assert!(service.wal_uncertain);
+    assert!(!service.blocked_ips.contains(&target));
+    assert!(!matches!(
+        service.store.get(&target),
+        Some(Value::IpRecord(record))
+            if matches!(record.block_state, BlockState::Blocked { .. })
+    ));
+
+    // The failed append may have an uncertain disk outcome. Do not allow a
+    // later unblock/block to proceed against an in-memory CRDT that may differ
+    // from restart replay; recovery on restart is the only safe reset.
+    let second_target = ip([203, 0, 113, 81]);
+    assert!(matches!(
+        service.enforce(block_cmd(second_target, 0)).await,
+        Err(EnforcementError::Wal(message)) if message.contains("uncertain")
+    ));
+    assert!(mesh.is_empty());
+    assert!(!service.blocked_ips.contains(&second_target));
+
+    drop(service);
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn failed_local_mesh_wal_sync_does_not_publish_crdt_or_store_state() {
+    use ramshield_mesh::aworset::AworsetBlocklist;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_mesh_wal_sync_failure_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::None,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    wal.append(&WalEntry::Delete {
+        key: "seed".into(),
+        ts_ns: 1,
+    })
+    .expect("append seed record");
+    wal.sync().expect("sync seed record");
+    wal.fail_next_sync();
+
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let mut service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+    let target = ip([203, 0, 113, 85]);
+
+    assert!(matches!(
+        service.enforce(block_cmd(target, 0)).await,
+        Err(EnforcementError::Wal(_))
+    ));
+    assert!(wal.is_poisoned(), "failed sync must poison the WAL writer");
+    assert!(service.wal_uncertain);
+    assert!(mesh.is_empty(), "failed sync must not publish the CRDT dot");
+    assert!(!service.blocked_ips.contains(&target));
+    assert!(!matches!(
+        service.store.get(&target),
+        Some(Value::IpRecord(record))
+            if matches!(record.block_state, BlockState::Blocked { .. })
+    ));
+
+    let retry_target = ip([203, 0, 113, 86]);
+    assert!(matches!(
+        service.enforce(block_cmd(retry_target, 0)).await,
+        Err(EnforcementError::Wal(message)) if message.contains("uncertain")
+    ));
+    assert!(mesh.is_empty());
+
+    drop(service);
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn enforcement_actor_stops_on_uncertain_mesh_wal_outcome() {
+    use ramshield_mesh::aworset::AworsetBlocklist;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_mesh_wal_shutdown_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::None,
+            64,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    wal.append(&WalEntry::Delete {
+        key: "seed".into(),
+        ts_ns: 1,
+    })
+    .expect("seed WAL segment");
+    wal.sync().expect("sync seed record");
+    let poison = next_segment_path(&dir);
+    std::fs::create_dir_all(&poison).expect("poison next WAL segment");
+
+    let store = Arc::new(Store::new(16));
+    store.traffic.ram_limit_mb.store(512, Ordering::Relaxed);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let service = EnforcementService::new(
+        store,
+        Arc::new(Metrics::new()),
+        Box::new(RecordingApplier::new()),
+        Arc::clone(&shutdown),
+    )
+    .with_wal(Arc::clone(&wal))
+    .with_mesh_blocklist(mesh.clone());
+    let (tx, rx) = mpsc::channel(4);
+    let actor = tokio::spawn(service.run(rx));
+
+    tx.send(block_cmd(ip([203, 0, 113, 82]), 0))
+        .await
+        .expect("send command");
+    let result = tokio::time::timeout(Duration::from_secs(2), actor)
+        .await
+        .expect("enforcement actor must fail-stop promptly")
+        .expect("join enforcement actor");
+    assert!(
+        result.is_err(),
+        "uncertain WAL outcome must terminate actor"
+    );
+    assert!(
+        shutdown.load(Ordering::Acquire),
+        "fatal WAL state must set the shared enforcement shutdown flag"
+    );
+    assert!(
+        mesh.is_empty(),
+        "failed WAL write must not publish mesh state"
+    );
+
+    drop(tx);
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "mesh")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mesh_mutation_cannot_cross_checkpoint_barrier_before_snapshot_boundary() {
+    use ramshield_mesh::aworset::AworsetBlocklist;
+    use ramshield_storage::checkpoint_shared::CheckpointShared;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_mesh_checkpoint_barrier_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::None,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    let store = Arc::new(Store::new(16));
+    store.traffic.ram_limit_mb.store(512, Ordering::Relaxed);
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let checkpoint = Arc::new(CheckpointShared::new());
+    let service = EnforcementService::new(
+        store.clone(),
+        Arc::new(Metrics::new()),
+        Box::new(RecordingApplier::new()),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .with_wal(Arc::clone(&wal))
+    .with_mesh_blocklist(Arc::clone(&mesh))
+    .with_checkpoint_shared(Arc::clone(&checkpoint));
+    let target = ip([203, 0, 113, 88]);
+
+    // Hold the same barrier used by checkpoint capture. The enforcement
+    // transaction must not append its WAL intent or publish CRDT/Store state
+    // until the snapshot boundary releases the lock.
+    let guard = checkpoint.barrier.lock().expect("checkpoint barrier");
+    let runtime = tokio::runtime::Handle::current();
+    let worker = std::thread::spawn(move || {
+        let mut service = service;
+        runtime.block_on(service.enforce(block_cmd(target, 60)))
+    });
+    std::thread::sleep(Duration::from_millis(50));
+
+    assert!(
+        wal.replay()
+            .expect("replay while checkpoint holds barrier")
+            .is_empty(),
+        "WAL intent must remain outside the captured checkpoint boundary"
+    );
+    assert!(
+        mesh.is_empty(),
+        "CRDT state must wait behind checkpoint barrier"
+    );
+    assert!(
+        !matches!(
+            store.get(&target),
+            Some(Value::IpRecord(record))
+                if matches!(record.block_state, BlockState::Blocked { .. })
+        ),
+        "Store projection must wait behind checkpoint barrier"
+    );
+    assert!(
+        checkpoint.state().ip_expirations.is_empty(),
+        "expiration mirror must not publish before the transaction"
+    );
+
+    drop(guard);
+    worker
+        .join()
+        .expect("enforcement worker")
+        .expect("enforcement after checkpoint boundary");
+
+    assert_eq!(wal.replay().expect("replay committed WAL").len(), 1);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock")
+        .as_millis() as u64;
+    assert!(mesh.active_ips(now_ms).contains(&target));
+    assert!(matches!(
+        store.get(&target),
+        Some(Value::IpRecord(record))
+            if matches!(record.block_state, BlockState::Blocked { .. })
+    ));
+    assert!(checkpoint.state().ip_expirations.contains_key(&target));
+
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn inbound_mesh_tombstone_wal_failure_preserves_origin_dot() {
+    use crate::service::PendingMeshMutation;
+    use ramshield_mesh::aworset::{AworsetBlocklist, ClusterBlockDelta, ClusterDot};
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_inbound_tombstone_failure_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::None,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    wal.append(&WalEntry::Delete {
+        key: "seed".into(),
+        ts_ns: 1,
+    })
+    .expect("seed WAL segment");
+    wal.sync().expect("sync seed record");
+    wal.fail_next_write();
+
+    let target = ip([203, 0, 113, 87]);
+    let incarnation = Uuid::new_v4();
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    mesh.merge_delta(&ClusterBlockDelta {
+        ip: target,
+        dot: ClusterDot {
+            node_id: 88,
+            incarnation,
+            counter: 1,
+        },
+        created_at_ms: 1,
+        expires_at_ms: u64::MAX,
+        tier: 2,
+    });
+    let mut service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+
+    let result = service
+        .enforce_mesh_mutation(
+            unblock_cmd(target),
+            PendingMeshMutation::Unblock {
+                ip: target,
+                node_id: 88,
+                incarnation,
+                counter: 1,
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(EnforcementError::Wal(_))));
+    assert!(service.wal_uncertain);
+    assert!(
+        mesh.active_ips(u64::MAX - 1).contains(&target),
+        "failed inbound tombstone persistence must not remove the origin dot"
+    );
+    assert!(
+        mesh.export_snapshot().unblocks.is_empty(),
+        "failed inbound tombstone must not be published to the CRDT"
+    );
+    assert_eq!(
+        wal.replay().expect("replay WAL").len(),
+        1,
+        "the failed inbound tombstone must not appear in the WAL"
+    );
+
+    drop(service);
+    drop(wal);
+
+    // A restart reopens a healthy WAL and retries the same inbound tombstone.
+    // The failed attempt wrote nothing, so the retry is the first durable
+    // tombstone and must remove the origin dot exactly once.
+    let retry_wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::None,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("reopen WAL for retry"),
+    );
+    let retry_mesh = Arc::new(AworsetBlocklist::new(77));
+    retry_mesh.merge_delta(&ClusterBlockDelta {
+        ip: target,
+        dot: ClusterDot {
+            node_id: 88,
+            incarnation,
+            counter: 1,
+        },
+        created_at_ms: 1,
+        expires_at_ms: u64::MAX,
+        tier: 2,
+    });
+    let mut retry_service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&retry_wal))
+        .with_mesh_blocklist(Arc::clone(&retry_mesh));
+    retry_service
+        .enforce_mesh_mutation(
+            unblock_cmd(target),
+            PendingMeshMutation::Unblock {
+                ip: target,
+                node_id: 88,
+                incarnation,
+                counter: 1,
+            },
+        )
+        .await
+        .expect("retry inbound tombstone after WAL recovery");
+    assert!(
+        !retry_mesh.active_ips(u64::MAX - 1).contains(&target),
+        "replayed and retried tombstone must remove the origin dot"
+    );
+    assert_eq!(retry_wal.replay().expect("replay retried WAL").len(), 2);
+
+    drop(retry_service);
+    drop(retry_wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn incoming_mesh_mutation_must_match_command_ip_and_action() {
+    use crate::service::PendingMeshMutation;
+    use ramshield_mesh::aworset::AworsetBlocklist;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_mesh_mutation_contract_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::GroupCommit,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let mut service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(mesh.clone());
+    let target = ip([203, 0, 113, 83]);
+    let incarnation = Uuid::new_v4();
+    let mutation = PendingMeshMutation::Block {
+        ip: target,
+        node_id: 88,
+        incarnation,
+        counter: 1,
+        created_at_ms: 1,
+        expires_at_ms: None,
+        tier: 2,
+    };
+
+    let wrong_ip = service
+        .enforce_mesh_mutation(block_cmd(ip([203, 0, 113, 84]), 0), mutation.clone())
+        .await;
+    assert!(matches!(wrong_ip, Err(EnforcementError::InvalidCommand(_))));
+
+    let wrong_action = service
+        .enforce_mesh_mutation(unblock_cmd(target), mutation)
+        .await;
+    assert!(matches!(
+        wrong_action,
+        Err(EnforcementError::InvalidCommand(_))
+    ));
+
+    for invalid in [
+        PendingMeshMutation::Block {
+            ip: target,
+            node_id: 0,
+            incarnation,
+            counter: 1,
+            created_at_ms: 1,
+            expires_at_ms: None,
+            tier: 2,
+        },
+        PendingMeshMutation::Block {
+            ip: target,
+            node_id: 88,
+            incarnation,
+            counter: 0,
+            created_at_ms: 1,
+            expires_at_ms: None,
+            tier: 2,
+        },
+        PendingMeshMutation::Block {
+            ip: target,
+            node_id: 88,
+            incarnation: Uuid::nil(),
+            counter: 1,
+            created_at_ms: 1,
+            expires_at_ms: None,
+            tier: 2,
+        },
+    ] {
+        let result = service
+            .enforce_mesh_mutation(block_cmd(target, 0), invalid)
+            .await;
+        assert!(matches!(result, Err(EnforcementError::InvalidCommand(_))));
+    }
+
+    assert!(wal.replay().expect("replay WAL").is_empty());
+    assert!(mesh.is_empty());
+    assert!(!service.blocked_ips.contains(&target));
+
+    drop(service);
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn failed_generic_wal_sync_fail_stops_mesh_enabled_enforcement() {
+    use ramshield_mesh::aworset::AworsetBlocklist;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_generic_wal_sync_failure_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::None,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    wal.fail_next_sync();
+
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let mut service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(mesh);
+    let network = IpNetwork::new("192.0.2.0".parse().unwrap(), 24).unwrap();
+
+    assert!(matches!(
+        service.enforce(block_cidr_command(network, 0)).await,
+        Err(EnforcementError::Wal(_))
+    ));
+    assert!(wal.is_poisoned());
+    assert!(service.wal_uncertain);
+    assert!(!service.store.active_cidrs.contains_key(&network));
+
+    assert!(matches!(
+        service.enforce(block_cmd(ip([203, 0, 113, 89]), 0)).await,
+        Err(EnforcementError::Wal(message)) if message.contains("uncertain")
+    ));
+
+    drop(service);
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn multi_origin_unblock_sync_failure_keeps_all_origin_dots_active() {
+    use ramshield_mesh::aworset::{AworsetBlocklist, ClusterBlockDelta, ClusterDot};
+    use ramshield_storage::wal::MeshMutationAction;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_mesh_multi_unblock_sync_failure_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::Flush,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let target = ip([203, 0, 113, 90]);
+    let remote_incarnation = Uuid::new_v4();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock")
+        .as_millis() as u64;
+    let remote_block = ClusterBlockDelta {
+        ip: target,
+        dot: ClusterDot {
+            node_id: 88,
+            incarnation: remote_incarnation,
+            counter: 1,
+        },
+        created_at_ms: now_ms,
+        expires_at_ms: u64::MAX,
+        tier: 2,
+    };
+    wal.append(&WalEntry::MeshMutation {
+        schema_version: 1,
+        origin_node_id: 88,
+        origin_incarnation: remote_incarnation.to_string(),
+        origin_counter: 1,
+        ip: target.to_string(),
+        action: MeshMutationAction::Block,
+        created_at_ms: now_ms,
+        expires_at_ms: Some(u64::MAX),
+        tier: 2,
+        signature: None,
+        ts_ns: now_ms.saturating_mul(1_000_000),
+    })
+    .expect("append remote origin block");
+    wal.sync().expect("sync remote origin block");
+    mesh.merge_delta(&remote_block);
+
+    let mut service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+    service
+        .enforce(block_cmd(target, 0))
+        .await
+        .expect("persist local origin block");
+    assert_eq!(mesh.export_snapshot().blocks.len(), 2);
+    let durable_lsn_before_unblock = wal.durable_lsn();
+    assert_eq!(service.last_wal_lsn, Some(durable_lsn_before_unblock));
+
+    // Both tombstones are appended as one batch. If its durability barrier
+    // fails, neither tombstone may become visible in the live CRDT.
+    wal.fail_next_sync();
+    assert!(matches!(
+        service.enforce(unblock_cmd(target)).await,
+        Err(EnforcementError::Wal(_))
+    ));
+    assert!(wal.is_poisoned());
+    assert!(service.wal_uncertain);
+    assert_eq!(
+        service.last_wal_lsn,
+        Some(durable_lsn_before_unblock),
+        "a failed tombstone batch must not advance the replication ceiling"
+    );
+    assert!(
+        mesh.active_ips(u64::MAX - 1).contains(&target),
+        "a failed batch sync must not remove either observed origin dot"
+    );
+    assert!(
+        mesh.export_snapshot().unblocks.is_empty(),
+        "no tombstone may be published before the batch durability barrier"
+    );
+
+    drop(service);
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn multi_origin_unblock_partial_wal_append_does_not_publish_tombstones() {
+    use ramshield_mesh::aworset::{AworsetBlocklist, ClusterBlockDelta, ClusterDot};
+    use ramshield_storage::wal::MeshMutationAction;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_mesh_multi_unblock_partial_append_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create WAL directory");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("WAL path"),
+            false,
+            ramshield_types::Durability::Flush,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("open WAL"),
+    );
+    let mesh = Arc::new(AworsetBlocklist::new(77));
+    let target = ip([203, 0, 113, 91]);
+    let remote_incarnation = Uuid::new_v4();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock")
+        .as_millis() as u64;
+    let remote_block = ClusterBlockDelta {
+        ip: target,
+        dot: ClusterDot {
+            node_id: 88,
+            incarnation: remote_incarnation,
+            counter: 1,
+        },
+        created_at_ms: now_ms,
+        expires_at_ms: u64::MAX,
+        tier: 2,
+    };
+    wal.append(&WalEntry::MeshMutation {
+        schema_version: 1,
+        origin_node_id: 88,
+        origin_incarnation: remote_incarnation.to_string(),
+        origin_counter: 1,
+        ip: target.to_string(),
+        action: MeshMutationAction::Block,
+        created_at_ms: now_ms,
+        expires_at_ms: Some(u64::MAX),
+        tier: 2,
+        signature: None,
+        ts_ns: now_ms.saturating_mul(1_000_000),
+    })
+    .expect("append remote origin block");
+    wal.sync().expect("sync remote origin block");
+    mesh.merge_delta(&remote_block);
+
+    let mut service = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+    service
+        .enforce(block_cmd(target, 0))
+        .await
+        .expect("persist local origin block");
+    assert_eq!(mesh.export_snapshot().blocks.len(), 2);
+    let durable_lsn_before_unblock = wal.durable_lsn();
+    assert_eq!(service.last_wal_lsn, Some(durable_lsn_before_unblock));
+
+    // Permit the first origin tombstone append, then fail the second. The
+    // WAL becomes uncertain, so the live CRDT must retain both active dots.
+    wal.fail_write_after(1);
+    assert!(matches!(
+        service.enforce(unblock_cmd(target)).await,
+        Err(EnforcementError::Wal(_))
+    ));
+    assert!(wal.is_poisoned());
+    assert!(service.wal_uncertain);
+    assert_eq!(
+        service.last_wal_lsn,
+        Some(durable_lsn_before_unblock),
+        "a failed tombstone batch must not advance the replication ceiling"
+    );
+    assert!(
+        mesh.active_ips(u64::MAX - 1).contains(&target),
+        "a partially appended tombstone batch must not unblock the IP"
+    );
+    assert!(
+        mesh.export_snapshot().unblocks.is_empty(),
+        "no tombstone may be published until every origin event is durable"
+    );
+
+    drop(service);
+    drop(wal);
+    let _ = std::fs::remove_dir_all(&dir);
 }

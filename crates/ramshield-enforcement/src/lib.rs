@@ -119,6 +119,12 @@ pub struct EnforcementService {
     /// IPs whose durable mesh state still needs Store projection repair.
     #[cfg(feature = "mesh")]
     mesh_projection_pending: HashSet<IpAddr>,
+    /// A mesh WAL append/sync failed after its commit outcome became uncertain.
+    /// Reject further mesh enforcement until restart recovery re-establishes the
+    /// authoritative state from the WAL; continuing could checkpoint a CRDT
+    /// projection that disagrees with a possibly-persisted record.
+    #[cfg(feature = "mesh")]
+    wal_uncertain: bool,
     /// Checkpoint coordination: barrier + absolute-deadline mirror. None =
     /// engine never attached one (standalone use, tests).
     checkpoint_shared: Option<Arc<CheckpointShared>>,
@@ -160,6 +166,8 @@ impl EnforcementService {
             mesh_wal_inflight: Arc::new(StdMutex::new(HashSet::new())),
             #[cfg(feature = "mesh")]
             mesh_projection_pending: HashSet::new(),
+            #[cfg(feature = "mesh")]
+            wal_uncertain: false,
             checkpoint_shared: None,
         }
     }
@@ -212,6 +220,9 @@ impl EnforcementService {
 
     /// Attach WAL for durable enforcement (append-before-mutate ordering).
     pub fn with_wal(mut self, wal: Arc<Wal>) -> Self {
+        // On startup, the WAL has already been replayed by the boot path;
+        // its durable tail is therefore the safe replication ceiling.
+        self.last_wal_lsn = Some(wal.durable_lsn());
         self.wal = Some(wal);
         self
     }

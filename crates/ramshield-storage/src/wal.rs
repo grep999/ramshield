@@ -191,11 +191,11 @@ impl Wal {
 
     /// True if the underlying handle is poisoned (rotation failure etc.).
     pub fn is_poisoned(&self) -> bool {
-        self.guard
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_none()
+        let guard = self.guard.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(inner) => inner.is_poisoned(),
+            None => true,
+        }
     }
 
     /// Append a record. Returns its LSN (1-based).
@@ -233,6 +233,34 @@ impl Wal {
         match guard.as_ref() {
             Some(inner) => inner.sync().map_err(map_error),
             None => Err(RsError::Io(std::io::Error::other("WAL poisoned"))),
+        }
+    }
+
+    /// Test seam: make the next underlying RAMWAL append fail before writing.
+    #[doc(hidden)]
+    pub fn fail_next_write(&self) {
+        let guard = self.guard.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(inner) = guard.as_ref() {
+            inner.fail_next_write();
+        }
+    }
+
+    /// Test seam: fail an underlying append after a fixed number of
+    /// successful appends. Used to exercise partial WAL batches.
+    #[doc(hidden)]
+    pub fn fail_write_after(&self, successful_appends: usize) {
+        let guard = self.guard.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(inner) = guard.as_ref() {
+            inner.fail_write_after(successful_appends);
+        }
+    }
+
+    /// Test seam: make the next underlying RAMWAL durability barrier fail.
+    #[doc(hidden)]
+    pub fn fail_next_sync(&self) {
+        let guard = self.guard.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(inner) = guard.as_ref() {
+            inner.fail_next_sync();
         }
     }
 

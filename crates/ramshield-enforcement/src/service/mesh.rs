@@ -1,4 +1,4 @@
-use super::enforce::PendingMeshMutation;
+use super::PendingMeshMutation;
 use crate::*;
 use ramshield_mesh::transport::{MeshMessage, MeshMutationKind, ReplicatedMeshMutation};
 
@@ -83,31 +83,36 @@ impl EnforcementService {
         &mut self,
         delta: &ramshield_mesh::aworset::ClusterUnblockDelta,
     ) -> Result<(), EnforcementError> {
+        let mutation = PendingMeshMutation::Unblock {
+            ip: delta.ip,
+            node_id: delta.dot.node_id,
+            incarnation: delta.dot.incarnation,
+            counter: delta.dot.counter,
+        };
+        if !mutation.is_valid() {
+            return Err(EnforcementError::InvalidCommand(
+                "mesh tombstone has an invalid origin dot".into(),
+            ));
+        }
+        if self.wal_uncertain {
+            return Err(EnforcementError::Wal(
+                "mesh WAL commit outcome is uncertain; enforcement is fail-stopped until restart recovery"
+                    .into(),
+            ));
+        }
         let checkpoint_arc = self.checkpoint_shared.clone();
         let _checkpoint_guard = checkpoint_arc
             .as_ref()
             .map(|shared| shared.barrier.lock().unwrap_or_else(|e| e.into_inner()));
-        if let Some(wal) = self.wal.as_ref() {
-            let ts_ns = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_nanos() as u64)
-                .unwrap_or(0);
-            let mutation = PendingMeshMutation::Unblock {
-                ip: delta.ip,
-                node_id: delta.dot.node_id,
-                incarnation: delta.dot.incarnation,
-                counter: delta.dot.counter,
-            };
-            let lsn = wal
-                .append(&mutation.to_wal_entry(ts_ns))
-                .map_err(|error| EnforcementError::Wal(error.to_string()))?;
-            wal.sync()
-                .map_err(|error| EnforcementError::Wal(error.to_string()))?;
-            self.last_wal_lsn = Some(lsn);
-        }
+        let _lsn = self.append_mesh_wal(&mutation)?;
         if let Some(mesh) = &self.mesh_blocklist {
             mesh.merge_unblock_delta(delta);
         }
+        // A concurrent expiry/maintenance pass may remove the final remaining
+        // origin dot after the pre-merge prediction above. Reconcile this IP
+        // after every tombstone-only transition so Store cannot remain blocked
+        // after the CRDT's effective state becomes empty.
+        self.mesh_projection_pending.insert(delta.ip);
         Ok(())
     }
 
@@ -115,9 +120,16 @@ impl EnforcementService {
     /// Network waits and WAL directory scans run off the enforcement actor's
     /// 250ms tick; each peer has at most one in-flight page.
     pub(crate) async fn replicate_mesh_wal(&mut self) {
+        if self.wal_uncertain {
+            return;
+        }
         let (Some(wal), Some(handle)) = (self.wal.clone(), self.mesh_handle.clone()) else {
             return;
         };
+        // Replicate only through the last WAL LSN whose append+sync completed.
+        // The raw WAL durable tail may include records from an operation whose
+        // sync failed and whose CRDT mutation was deliberately not published.
+        let replication_ceiling = self.last_wal_lsn.unwrap_or(0);
         let cursors = self.mesh_wal_cursors.clone();
         let inflight = self.mesh_wal_inflight.clone();
         let peer_checkpoint_shared = self.checkpoint_shared.clone();
@@ -158,6 +170,7 @@ impl EnforcementService {
                 .and_then(|values| values.get(&peer).copied())
                 .unwrap_or(0);
             let peer_wal = wal.clone();
+            let peer_replication_ceiling = replication_ceiling;
             let peer_handle = handle.clone();
             let peer_cursors = cursors.clone();
             let peer_inflight = inflight.clone();
@@ -176,7 +189,7 @@ impl EnforcementService {
                     )
                 };
                 let next_cursor = async {
-                    let latest_lsn = peer_wal.durable_lsn();
+                    let latest_lsn = peer_replication_ceiling;
                     if cursor >= latest_lsn {
                         return None;
                     }
@@ -202,7 +215,7 @@ impl EnforcementService {
                         read_wal.replay_with_lsn_page(cursor, 16)
                     })
                     .await;
-                    let (records, _has_more) = match page {
+                    let (page_records, _has_more) = match page {
                         Ok(Ok(page)) => page,
                         Ok(Err(error)) => {
                             warn!(peer = %peer, error = %error, "mesh WAL page read failed");
@@ -213,6 +226,17 @@ impl EnforcementService {
                             return None;
                         }
                     };
+                    let had_records = !page_records.is_empty();
+                    let records: Vec<_> = page_records
+                        .into_iter()
+                        .take_while(|(lsn, _)| *lsn <= latest_lsn)
+                        .collect();
+                    if records.is_empty() && had_records {
+                        // The page contains only LSNs beyond the last
+                        // successfully committed WAL boundary. Never gossip
+                        // an operation whose sync outcome is uncertain.
+                        return None;
+                    }
                     if records.is_empty() {
                         let Some((boundary_lsn, snapshot)) = capture_recovery() else {
                             warn!(peer = %peer, "recovery snapshot capture unavailable; do not advance cursor");
@@ -578,6 +602,18 @@ impl EnforcementService {
         delta: ramshield_mesh::aworset::ClusterBlockDelta,
         now_ms: u64,
     ) -> (bool, Result<MeshApplyOutcome, EnforcementError>) {
+        if delta.ip.is_unspecified()
+            || delta.dot.node_id == 0
+            || delta.dot.counter == 0
+            || delta.dot.incarnation.is_nil()
+        {
+            return (
+                false,
+                Err(EnforcementError::InvalidCommand(
+                    "mesh block has an invalid origin dot".into(),
+                )),
+            );
+        }
         if delta.expires_at_ms <= now_ms {
             return (false, Ok(MeshApplyOutcome::Ignored));
         }
@@ -658,6 +694,18 @@ impl EnforcementService {
         delta: ramshield_mesh::aworset::ClusterUnblockDelta,
         now_ms: u64,
     ) -> (bool, Result<MeshApplyOutcome, EnforcementError>) {
+        if delta.ip.is_unspecified()
+            || delta.dot.node_id == 0
+            || delta.dot.counter == 0
+            || delta.dot.incarnation.is_nil()
+        {
+            return (
+                false,
+                Err(EnforcementError::InvalidCommand(
+                    "mesh tombstone has an invalid origin dot".into(),
+                )),
+            );
+        }
         let Some(mesh) = self.mesh_blocklist.clone() else {
             return (false, Ok(MeshApplyOutcome::Ignored));
         };

@@ -77,6 +77,8 @@ struct Inner {
     /// injected and a real `write_all` error. Swap in a fault-injecting
     /// writer when a test needs to fail *mid-payload* specifically.
     fail_next_write: bool,
+    /// Test seam: fail after this many successful appends.
+    fail_write_after: Option<usize>,
     /// Test seam: makes the next `append` fail with `ENOSPC` (disk full)
     /// instead of a generic write error. Proves the `Error::from_io`
     /// mapping that routes `StorageFull` to `Error::DiskFull` is reachable
@@ -87,6 +89,8 @@ struct Inner {
     /// fsynced leaves a new segment that may not survive a crash, so the
     /// instance is poisoned exactly as for a data fsync failure.
     fail_next_dir_fsync: bool,
+    /// Test seam: makes the next durability barrier fail before fsync.
+    fail_next_sync: bool,
 }
 
 impl Inner {
@@ -94,6 +98,10 @@ impl Inner {
     /// Advancing `durable_lsn` is the caller's job — it must know the
     /// in-flight LSN range covered by this barrier.
     fn sync_inner(&mut self) -> std::io::Result<()> {
+        if self.fail_next_sync {
+            self.fail_next_sync = false;
+            return Err(std::io::Error::other("injected sync failure"));
+        }
         self.writer.flush()?;
         self.file.sync_data()?;
         Ok(())
@@ -190,8 +198,10 @@ impl Wal {
                 closed_segments,
                 state: WalState::Open,
                 fail_next_write: false,
+                fail_write_after: None,
                 fail_next_diskfull: false,
                 fail_next_dir_fsync: false,
+                fail_next_sync: false,
             })),
             compression: config.compression,
             durability: config.durability,
@@ -265,6 +275,15 @@ impl Wal {
         rh.encode(&mut hdr_buf);
 
         let must_rotate = {
+            if let Some(remaining) = g.fail_write_after {
+                if remaining == 0 {
+                    g.fail_write_after = None;
+                    let e = std::io::Error::other("injected delayed write failure");
+                    g.state = WalState::Poisoned;
+                    return Err(Error::from_io(e));
+                }
+                g.fail_write_after = Some(remaining - 1);
+            }
             if g.fail_next_write {
                 g.fail_next_write = false;
                 let e = std::io::Error::other("injected write failure");
@@ -396,6 +415,16 @@ impl Wal {
             .fail_next_write = true;
     }
 
+    /// Test seam: fail an append after `successful_appends` writes have
+    /// succeeded. Used to exercise partially appended multi-record batches.
+    #[doc(hidden)]
+    pub fn fail_write_after(&self, successful_appends: usize) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fail_write_after = Some(successful_appends);
+    }
+
     /// Test seam: make the next rotation's `fsync_dir` fail.
     ///
     /// A directory that cannot be fsynced after rotation means the new
@@ -420,6 +449,15 @@ impl Wal {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .fail_next_diskfull = true;
+    }
+
+    /// Test seam: make the next flush/fsync durability barrier fail.
+    #[doc(hidden)]
+    pub fn fail_next_sync(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fail_next_sync = true;
     }
 
     /// True once a write-side storage failure has poisoned this instance.
