@@ -133,23 +133,22 @@ async fn establish(session: &mut BgpSession, cfg: &BgpConfig) -> Result<(), Stri
         .send_open(4, cfg.hold_time)
         .await
         .map_err(|e| e.to_string())?;
-    loop {
-        match session.read_message().await {
-            Ok(BgpMessage::Open(open)) => {
-                session
-                    .validate_open(&open)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                session.send_keepalive().await.map_err(|e| e.to_string())?;
-                return Ok(());
-            }
-            // A NOTIFICATION before OPEN means the peer rejected us.
-            Ok(BgpMessage::Notification(_)) => {
-                return Err("peer sent NOTIFICATION during OPEN".into());
-            }
-            Ok(_) => continue, // ignore stray messages before OPEN
-            Err(e) => return Err(e.to_string()),
+    match session.read_message().await {
+        Ok(BgpMessage::Open(open)) => {
+            session
+                .validate_open(&open)
+                .await
+                .map_err(|e| e.to_string())?;
+            session.send_keepalive().await.map_err(|e| e.to_string())?;
+            Ok(())
         }
+        // A NOTIFICATION before OPEN means the peer rejected us.
+        Ok(BgpMessage::Notification(_)) => Err("peer sent NOTIFICATION during OPEN".into()),
+        // RFC 4271 §8.2.2: any message other than OPEN in OpenSent is an FSM
+        // error. Ignoring it let a peer hold the session open indefinitely by
+        // resending KEEPALIVE without ever sending OPEN.
+        Ok(_) => Err("unexpected BGP message before OPEN (FSM error)".into()),
+        Err(e) => Err(e.to_string()),
     }
 }
 

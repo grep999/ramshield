@@ -361,6 +361,20 @@ fn decode_open(buf: &[u8]) -> Result<BgpOpen> {
             }
             pos += param_len;
         }
+        if pos != params_end {
+            return Err(BgpError::Session(
+                "BGP OPEN optional parameters have an incomplete TLV header".into(),
+            ));
+        }
+    }
+    // RFC 4271 §4.2: the OPEN body is exactly the 10-byte fixed section plus the
+    // declared optional-parameter bytes. Any trailing byte is malformed and must
+    // be rejected, not silently ignored.
+    if 10 + opt_params_len != buf.len() {
+        return Err(BgpError::Session(format!(
+            "BGP OPEN has {} trailing byte(s) beyond the declared optional parameters",
+            buf.len() - (10 + opt_params_len)
+        )));
     }
     Ok(BgpOpen {
         version,
@@ -445,6 +459,36 @@ mod open_tests {
         body.push(4); // opt params len claims 4 bytes
         body.extend_from_slice(&[2, 8, 1, 4]); // only 4 present, param needs 8
         assert!(decode_open(&body).is_err());
+    }
+
+    fn open_body(opt_params: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.push(4);
+        body.extend_from_slice(&65001u16.to_be_bytes());
+        body.extend_from_slice(&90u16.to_be_bytes());
+        body.extend_from_slice(&0x0A00_0001u32.to_be_bytes());
+        body.push(opt_params.len() as u8);
+        body.extend_from_slice(opt_params);
+        body
+    }
+
+    #[test]
+    fn open_with_trailing_bytes_is_rejected() {
+        let mut body = open_body(&[]);
+        body.push(0xFF); // one byte past the declared (zero-length) params
+        assert!(
+            decode_open(&body).is_err(),
+            "trailing byte after optional parameters must be rejected"
+        );
+    }
+
+    #[test]
+    fn open_with_dangling_partial_tlv_is_rejected() {
+        let body = open_body(&[0x02]); // parameter-type byte with no length byte
+        assert!(
+            decode_open(&body).is_err(),
+            "incomplete optional-parameter TLV header must be rejected"
+        );
     }
 
     #[test]
