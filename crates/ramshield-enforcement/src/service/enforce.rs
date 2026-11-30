@@ -405,9 +405,10 @@ impl EnforcementService {
         // contain no await, so a std guard is safe here; XDP (step 3) stays
         // outside the barrier.
         let _ckpt_arc = self.checkpoint_shared.clone();
-        let mut _ckpt_guard = _ckpt_arc
-            .as_ref()
-            .map(|s| s.barrier.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut _ckpt_guard = match _ckpt_arc.as_ref() {
+            Some(s) => Some(s.barrier.lock().await),
+            None => None,
+        };
 
         // Step 1: commit intent to WAL (durable) — before any state change.
         // A mesh mutation is persisted with its original CRDT dot so recovery
@@ -440,11 +441,15 @@ impl EnforcementService {
                 (u64::MAX, 0u8)
             };
             let pending_ban_delta = {
-                let mesh = self.mesh_blocklist.as_ref().unwrap();
+                let mesh = self.mesh_blocklist.as_ref().unwrap_or_else(|| {
+                    unreachable!("mesh_blocklist is guaranteed is_some() in this branch")
+                });
                 mesh.prepare_ban(cmd.ip, ttl_ms, tier)
             };
             let unban_deltas = {
-                let mesh = self.mesh_blocklist.as_ref().unwrap();
+                let mesh = self.mesh_blocklist.as_ref().unwrap_or_else(|| {
+                    unreachable!("mesh_blocklist is guaranteed is_some() in this branch")
+                });
                 if cmd.ttl_seconds == 0 {
                     Some(mesh.prepare_unban(cmd.ip))
                 } else {
@@ -496,14 +501,18 @@ impl EnforcementService {
             // Belt-and-suspenders sync: the comment in append_mesh_wal already
             // warns that a second fsync is cheap under SyncEach.
             if let Some(lsn) = lsn {
-                let _ = self.wal.as_mut().unwrap().sync();
+                if let Some(w) = self.wal.as_mut() {
+                    let _ = w.sync();
+                }
                 self.last_wal_lsn = Some(lsn);
             }
 
             // Step 2: Merge CRDT delta after WAL durability so recovery can
             // reconstruct the local node's CRDT history from the WAL.
             if matches!(cmd.action, EnforceAction::Block) {
-                let mesh = self.mesh_blocklist.as_ref().unwrap();
+                let mesh = self.mesh_blocklist.as_ref().unwrap_or_else(|| {
+                    unreachable!("mesh_blocklist is guaranteed is_some() in this branch")
+                });
                 mesh.merge_delta(&pending_ban_delta);
                 // Broadcast to peers if a mesh handle is configured.
                 // Spawn as fire-and-forget — drop guard before .await so future
@@ -519,7 +528,9 @@ impl EnforcementService {
                 }
             } else if matches!(cmd.action, EnforceAction::Unblock) {
                 // Unblock path: merge tombstone deltas and broadcast.
-                let mesh = self.mesh_blocklist.as_ref().unwrap();
+                let mesh = self.mesh_blocklist.as_ref().unwrap_or_else(|| {
+                    unreachable!("mesh_blocklist is guaranteed is_some() in this branch")
+                });
                 if let Some(ref deltas) = unban_deltas {
                     for delta in deltas {
                         mesh.merge_unblock_delta(delta);

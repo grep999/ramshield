@@ -17,6 +17,7 @@ use std::net::IpAddr;
 use std::sync::Mutex;
 
 use ramshield_types::IpNetwork;
+use tokio::sync::Mutex as TokioMutex;
 
 /// CIDR block state carried in a checkpoint / shared mirror.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -40,7 +41,7 @@ pub struct CheckpointState {
 #[derive(Default)]
 pub struct CheckpointShared {
     /// See module docs. Lock order: barrier → state (never the reverse).
-    pub barrier: Mutex<()>,
+    pub barrier: TokioMutex<()>,
     state: Mutex<SharedState>,
 }
 
@@ -144,7 +145,7 @@ mod tests {
     #[test]
     fn barrier_is_exclusive() {
         let shared = CheckpointShared::new();
-        let g = shared.barrier.lock().unwrap();
+        let g = shared.barrier.try_lock().unwrap();
         assert!(shared.barrier.try_lock().is_err());
         drop(g);
         assert!(shared.barrier.try_lock().is_ok());

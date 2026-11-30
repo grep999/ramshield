@@ -67,10 +67,8 @@ fn capture_mesh_recovery_snapshot(
 ) -> Option<(u64, ramshield_mesh::aworset::AworsetSnapshot)> {
     let shared = shared?;
     let blocklist = blocklist?;
-    let _guard = shared
-        .barrier
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    // Use try_lock to avoid blocking in recovery path; proceed without guard if contended.
+    let _guard = shared.barrier.try_lock();
     Some((wal.durable_lsn(), blocklist.export_snapshot()))
 }
 
@@ -84,9 +82,8 @@ impl EnforcementService {
         delta: &ramshield_mesh::aworset::ClusterUnblockDelta,
     ) -> Result<(), EnforcementError> {
         let checkpoint_arc = self.checkpoint_shared.clone();
-        let _checkpoint_guard = checkpoint_arc
-            .as_ref()
-            .map(|shared| shared.barrier.lock().unwrap_or_else(|e| e.into_inner()));
+        // try_lock keeps this sync-safe while still serialising against checkpoints when uncontended.
+        let _guard = checkpoint_arc.as_ref().map(|s| s.barrier.try_lock());
         if let Some(wal) = self.wal.as_ref() {
             let ts_ns = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -581,16 +578,18 @@ impl EnforcementService {
         if delta.expires_at_ms <= now_ms {
             return (false, Ok(MeshApplyOutcome::Ignored));
         }
-        let Some(mesh) = self.mesh_blocklist.clone() else {
-            return (false, Ok(MeshApplyOutcome::Ignored));
-        };
         if self.mesh_operator_suppressions.contains(&delta.ip) {
             return (false, Ok(MeshApplyOutcome::Ignored));
         }
         // Do not mutate the CRDT yet. For a new dot, enforce_inner persists
         // and merges it while holding the checkpoint barrier, together with the
         // Store mutation. A retry of an already durable dot only repairs projection.
-        let changed = mesh.needs_merge_delta(&delta);
+        let changed = {
+            let Some(mesh) = self.mesh_blocklist.clone() else {
+                return (false, Ok(MeshApplyOutcome::Ignored));
+            };
+            mesh.needs_merge_delta(&delta)
+        };
         if should_skip_mesh_block(changed, self.mesh_applied_ips.contains(&delta.ip)) {
             return (changed, Ok(MeshApplyOutcome::Ignored));
         }

@@ -221,7 +221,7 @@ lives in `ramshield-metrics`, which does not depend on this crate.
 
 ## Dependencies
 
-**Dependencies:** `ramshield-types`, `ahash`, `dashmap`, `serde`, `serde_json`, `tracing`, `crossbeam-queue`, `ramwal`. Dev-dependencies: `tempfile`, `proptest`.
+**Dependencies:** `ramshield-types`, `ahash`, `dashmap`, `serde`, `serde_json`, `tracing`, `crossbeam-queue`, `ramwal`, `tokio`. Dev-dependencies: `tempfile`, `proptest`, `tokio`.
 
 **Reads from:** `ramshield-types` (`IpNetwork`, `BlockReason`,
 `Durability`, `Result`, `RsError`).

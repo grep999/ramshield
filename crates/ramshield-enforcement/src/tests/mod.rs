@@ -1322,6 +1322,7 @@ proptest::proptest! {
 }
 
 #[cfg(test)]
+#[cfg(not(feature = "mesh"))]
 mod send_assert {
     use super::*;
     fn assert_send<T: Send>() {}

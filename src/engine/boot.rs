@@ -748,10 +748,7 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
                 // outside this guard: it reads the Store, so capturing only the
                 // LSN under the guard is not sufficient.
                 let (boundary, snap) = {
-                    let _guard = checkpoint_shared
-                        .barrier
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let _guard = checkpoint_shared.barrier.lock().await;
 
                     let boundary = wal.begin_checkpoint();
                     let mirror = checkpoint_shared.state();
