@@ -1481,8 +1481,7 @@ async fn mesh_enforcement_fails_closed_without_attached_wal() {
     use ramshield_mesh::aworset::AworsetBlocklist;
 
     let mesh = Arc::new(AworsetBlocklist::new(77));
-    let mut service = svc(Box::new(RecordingApplier::new()))
-        .with_mesh_blocklist(mesh.clone());
+    let mut service = svc(Box::new(RecordingApplier::new())).with_mesh_blocklist(mesh.clone());
     let target = ip([203, 0, 113, 93]);
 
     assert!(matches!(
@@ -1499,7 +1498,10 @@ async fn mesh_enforcement_fails_closed_without_attached_wal() {
         service.enforce(unblock_cmd(target)).await,
         Err(EnforcementError::Wal(message)) if message.contains("durable WAL")
     ));
-    assert!(mesh.is_empty(), "WAL-less unblock must not mutate mesh state");
+    assert!(
+        mesh.is_empty(),
+        "WAL-less unblock must not mutate mesh state"
+    );
 }
 
 #[cfg(feature = "mesh")]
@@ -1533,7 +1535,10 @@ async fn caller_controlled_source_cannot_bypass_local_mesh_provenance() {
     // Source is metadata, not proof of a durable remote origin dot.
     let mut block = block_cmd(target, 0);
     block.source = "mesh".into();
-    service.enforce(block).await.expect("source-labelled local block");
+    service
+        .enforce(block)
+        .await
+        .expect("source-labelled local block");
     let entries = wal.replay().expect("replay block WAL");
     assert_eq!(entries.len(), 1);
     assert!(matches!(
@@ -1548,7 +1553,10 @@ async fn caller_controlled_source_cannot_bypass_local_mesh_provenance() {
 
     let mut unblock = unblock_cmd(target);
     unblock.source = "mesh".into();
-    service.enforce(unblock).await.expect("source-labelled local unblock");
+    service
+        .enforce(unblock)
+        .await
+        .expect("source-labelled local unblock");
     let entries = wal.replay().expect("replay block and unblock WAL");
     assert_eq!(entries.len(), 2);
     assert!(matches!(
@@ -2273,7 +2281,9 @@ async fn incoming_mesh_mutation_must_match_command_ip_and_action() {
             tier: 2,
         },
     ] {
-        let result = service.enforce_mesh_mutation(block_cmd(target, 0), invalid).await;
+        let result = service
+            .enforce_mesh_mutation(block_cmd(target, 0), invalid)
+            .await;
         assert!(matches!(result, Err(EnforcementError::InvalidCommand(_))));
     }
 
