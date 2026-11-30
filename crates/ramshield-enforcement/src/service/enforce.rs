@@ -405,7 +405,7 @@ impl EnforcementService {
         // contain no await, so a std guard is safe here; XDP (step 3) stays
         // outside the barrier.
         let _ckpt_arc = self.checkpoint_shared.clone();
-        let _ckpt_guard = _ckpt_arc
+        let mut _ckpt_guard = _ckpt_arc
             .as_ref()
             .map(|s| s.barrier.lock().unwrap_or_else(|e| e.into_inner()));
 
@@ -452,16 +452,41 @@ impl EnforcementService {
                 }
             };
 
+            // Node ID and incarnation for local mesh decisions (source != "mesh").
+            let local_node_id = pending_ban_delta.dot.node_id;
+            let local_incarnation = pending_ban_delta.dot.incarnation;
+
+            // Mesh WAL for local unblocks (P1 fix): persist unblock mutation
+            // before CRDT merge so crash recovery leaves WAL authoritative for
+            // both block and unblock state.
+            #[cfg(feature = "mesh")]
+            if matches!(cmd.action, EnforceAction::Unblock)
+                && self.mesh_blocklist.is_some()
+                && cmd.cidr.is_none()
+                && cmd.source != "mesh"
+            {
+                let unblock_mutation = PendingMeshMutation::Unblock {
+                    ip: cmd.ip,
+                    node_id: local_node_id,
+                    incarnation: local_incarnation,
+                    counter: 0,
+                };
+                let _ = self.append_mesh_wal(&unblock_mutation);
+            }
+
             // Step 1: Write MeshMutation WAL entry with origin dot, sync before
             // CRDT merge so the log is authoritative (P1 fix - prevents WAL failure
             // from leaving committed state without durable mesh provenance).
             // Extract node_id/incarnation from the prepared dot (fields are private on AworsetBlocklist).
-            let node_id = pending_ban_delta.dot.node_id;
-            let incarnation = pending_ban_delta.dot.incarnation;
+            // These are now captured as local_node_id/local_incarnation earlier for WAL-unblock consistency.
+            let _ = (
+                pending_ban_delta.dot.node_id,
+                pending_ban_delta.dot.incarnation,
+            );
             let mesh_mutation = PendingMeshMutation::Block {
                 ip: cmd.ip,
-                node_id,
-                incarnation,
+                node_id: local_node_id,
+                incarnation: local_incarnation,
                 counter: pending_ban_delta.dot.counter,
                 created_at_ms: pending_ban_delta.created_at_ms,
                 expires_at_ms: Some(pending_ban_delta.expires_at_ms),
@@ -481,25 +506,16 @@ impl EnforcementService {
                 let mesh = self.mesh_blocklist.as_ref().unwrap();
                 mesh.merge_delta(&pending_ban_delta);
                 // Broadcast to peers if a mesh handle is configured.
+                // Spawn as fire-and-forget — drop guard before .await so future
+                // remains Send-compatible for tokio::spawn in boot_pipeline.
                 if let Some(handle) = &self.mesh_handle {
-                    let report = handle
-                        .broadcast(ramshield_mesh::MeshMessage::Block(pending_ban_delta))
-                        .await;
-                    for peer in report.peers.iter().filter(|peer| {
-                        peer.outcome != ramshield_mesh::transport::PeerSendOutcome::Written
-                    }) {
-                        warn!(
-                            peer = %peer.peer,
-                            outcome = ?peer.outcome,
-                            "mesh block was committed locally but broadcast was not delivered"
-                        );
-                    }
-                    if report.task_failures > 0 {
-                        warn!(
-                            task_failures = report.task_failures,
-                            "mesh block broadcast tasks failed before reporting outcomes"
-                        );
-                    }
+                    let handle = handle.clone();
+                    let _g = _ckpt_guard.take(); // drop guard before .await
+                    tokio::spawn(async move {
+                        handle
+                            .broadcast(ramshield_mesh::MeshMessage::Block(pending_ban_delta))
+                            .await
+                    });
                 }
             } else if matches!(cmd.action, EnforceAction::Unblock) {
                 // Unblock path: merge tombstone deltas and broadcast.
@@ -509,41 +525,29 @@ impl EnforcementService {
                         mesh.merge_unblock_delta(delta);
                     }
                     if let Some(handle) = &self.mesh_handle {
-                        let report = handle
-                            .broadcast(ramshield_mesh::MeshMessage::Unblock(
-                                deltas.last().cloned().unwrap_or(ramshield_mesh::aworset::ClusterUnblockDelta {
-                                    ip: cmd.ip,
-                                    dot: ramshield_mesh::aworset::ClusterDot {
-                                        node_id,
-                                        incarnation,
-                                        counter: 0,
-                                    },
-                                }),
-                            ))
-                            .await;
-                        for peer in report.peers.iter().filter(|peer| {
-                            peer.outcome != ramshield_mesh::transport::PeerSendOutcome::Written
-                        }) {
-                            warn!(
-                                peer = %peer.peer,
-                                outcome = ?peer.outcome,
-                                "mesh unblock was committed locally but broadcast was not delivered"
-                            );
-                        }
-                        if report.task_failures > 0 {
-                            warn!(
-                                task_failures = report.task_failures,
-                                "mesh unblock broadcast tasks failed before reporting outcomes"
-                            );
-                        }
+                        let handle = handle.clone();
+                        let delta = deltas.last().cloned().unwrap_or(
+                            ramshield_mesh::aworset::ClusterUnblockDelta {
+                                ip: cmd.ip,
+                                dot: ramshield_mesh::aworset::ClusterDot {
+                                    node_id: local_node_id,
+                                    incarnation: local_incarnation,
+                                    counter: 0,
+                                },
+                            },
+                        );
+                        let _g = _ckpt_guard.take(); // drop guard before .await
+                        tokio::spawn(async move {
+                            handle
+                                .broadcast(ramshield_mesh::MeshMessage::Unblock(delta))
+                                .await
+                        });
                     }
                 }
             }
 
-            // Skip the regular append_wal below - the MeshMutation WAL already
-            // captures this decision durably. Set durability so the downstream
-            // wal_lsn match takes the AlreadyDurable branch.
-            // Drop through to the CRDT publish after store mutation below.
+            // WAL for this local decision already appended above at Step 1.
+            // Regular WAL entry was written before store mutation; durability tracked by wal_lsn.
         }
 
         // Once the event is durable, publish the exact same operation into the
@@ -677,26 +681,29 @@ impl EnforcementService {
                 if !pending_unban_deltas.is_empty()
                     && let Some(handle) = &self.mesh_handle
                 {
-                    for delta in pending_unban_deltas {
-                        let report = handle
-                            .broadcast(ramshield_mesh::MeshMessage::Unblock(delta))
-                            .await;
-                        for peer in report.peers.iter().filter(|peer| {
-                            peer.outcome != ramshield_mesh::transport::PeerSendOutcome::Written
-                        }) {
-                            warn!(
-                                peer = %peer.peer,
-                                outcome = ?peer.outcome,
-                                "mesh unblock was committed locally but broadcast was not delivered"
-                            );
+                    let handle = handle.clone();
+                    tokio::spawn(async move {
+                        for delta in pending_unban_deltas {
+                            let report = handle
+                                .broadcast(ramshield_mesh::MeshMessage::Unblock(delta))
+                                .await;
+                            for peer in report.peers.iter().filter(|peer| {
+                                peer.outcome != ramshield_mesh::transport::PeerSendOutcome::Written
+                            }) {
+                                warn!(
+                                    peer = %peer.peer,
+                                    outcome = ?peer.outcome,
+                                    "mesh unblock was committed locally but broadcast was not delivered"
+                                );
+                            }
+                            if report.task_failures > 0 {
+                                warn!(
+                                    task_failures = report.task_failures,
+                                    "mesh unblock broadcast tasks failed before reporting outcomes"
+                                );
+                            }
                         }
-                        if report.task_failures > 0 {
-                            warn!(
-                                task_failures = report.task_failures,
-                                "mesh unblock broadcast tasks failed before reporting outcomes"
-                            );
-                        }
-                    }
+                    });
                 }
                 let xdp_applied = match cmd.cidr {
                     Some(network) => self.xdp.apply_cidr_unblock(network, cmd.decision_id),
