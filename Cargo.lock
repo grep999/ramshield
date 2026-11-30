@@ -1293,6 +1293,7 @@ dependencies = [
  "libc",
  "memmap2",
  "proptest",
+ "ramshield-bgp",
  "ramshield-cgnat",
  "ramshield-config",
  "ramshield-detection",
