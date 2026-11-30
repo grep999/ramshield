@@ -114,6 +114,41 @@ pub fn announce_rtbh(ip: &str, local_asn: u16, peer_asn: u16) -> Result<Vec<u8>>
     Ok(buf)
 }
 
+/// Withdraw a previously announced RTBH /32 — the inverse of [`announce_rtbh`].
+///
+/// Emits an UPDATE whose Withdrawn Routes field carries the /32 NLRI and an
+/// empty path-attributes field, so the peer removes the blackhole when a block
+/// expires. `local_asn`/`peer_asn` are accepted for signature symmetry with the
+/// announce path; a withdraw carries no AS_PATH.
+pub fn withdraw_rtbh(ip: &str, _local_asn: u16, _peer_asn: u16) -> Result<Vec<u8>> {
+    let ipaddr: std::net::IpAddr = ip.parse()?;
+    let v4 = match ipaddr {
+        std::net::IpAddr::V4(v4) => v4,
+        std::net::IpAddr::V6(_) => return Err(crate::BgpError::InvalidPrefixLen(129)),
+    };
+    let mut nlri = Vec::with_capacity(5);
+    nlri.push(32u8); // /32 prefix length
+    nlri.extend_from_slice(&v4.octets());
+    let wr_len = crate::len_u16(nlri.len(), "withdrawn routes")?;
+    // marker(16)+len(2)+type(1) + withdrawn_len(2)+withdrawn + attr_len(2)+attrs(0)
+    let total = 23usize + nlri.len();
+    let length = u16::try_from(total)
+        .map_err(|_| crate::BgpError::Session(format!("RTBH withdraw too large: {total}")))?;
+    if length > 4096 {
+        return Err(crate::BgpError::Session(format!(
+            "RTBH withdraw too large: {length}"
+        )));
+    }
+    let mut buf = Vec::with_capacity(length as usize);
+    buf.extend_from_slice(&[0xFFu8; 16]);
+    buf.extend_from_slice(&length.to_be_bytes());
+    buf.push(2); // UPDATE
+    buf.extend_from_slice(&wr_len.to_be_bytes());
+    buf.extend_from_slice(&nlri);
+    buf.extend_from_slice(&0u16.to_be_bytes()); // no path attributes
+    Ok(buf)
+}
+
 /// RTBH verification: check if UPDATE has BLACKHOLE + NO_EXPORT communities
 pub fn verify_rtbh_communities(communities: &[Vec<u8>]) -> bool {
     // Must have at least 2 communities (BLACKHOLE + NO_EXPORT)
@@ -132,4 +167,27 @@ pub fn verify_rtbh_communities(communities: &[Vec<u8>]) -> bool {
         .any(|c| c.len() >= 4 && c[0] == 0xFF && c[1] == 0xFF && c[2] == 0xFF && c[3] == 0x01);
 
     has_blackhole && has_no_export
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn withdraw_rtbh_encodes_update_with_withdrawn_32() {
+        let buf = withdraw_rtbh("192.0.2.1", 65001, 65002).unwrap();
+        // marker(16) + length(2) + type(1) + withdrawn_len(2) + /32(5) + attr_len(2)
+        assert_eq!(buf.len(), 28);
+        assert_eq!(buf[16..18], (28u16).to_be_bytes(), "length field");
+        assert_eq!(buf[18], 2, "UPDATE type");
+        assert_eq!(buf[19..21], (5u16).to_be_bytes(), "withdrawn routes len");
+        assert_eq!(&buf[21..26], &[32, 192, 0, 2, 1], "withdrawn /32 NLRI");
+        assert_eq!(buf[26..28], (0u16).to_be_bytes(), "empty path attributes");
+    }
+
+    #[test]
+    fn announce_and_withdraw_reject_ipv6() {
+        assert!(announce_rtbh("2001:db8::1", 1, 2).is_err());
+        assert!(withdraw_rtbh("2001:db8::1", 1, 2).is_err());
+    }
 }

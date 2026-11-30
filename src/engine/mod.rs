@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{mpsc, watch};
 use tracing::info;
 
+#[cfg(feature = "bgp")]
+pub mod bgp;
 pub mod checkpoint;
 pub mod native;
 pub mod rss;

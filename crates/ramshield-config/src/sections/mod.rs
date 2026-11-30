@@ -1,5 +1,6 @@
 //! Per-section configuration structs and their serde defaults.
 
+mod bgp;
 mod dashboard;
 mod detection;
 mod engine;
@@ -9,6 +10,7 @@ mod security;
 mod wal;
 mod xdp;
 
+pub use bgp::BgpSection;
 pub use dashboard::DashboardConfig;
 pub use detection::{DetectionConfig, L7Rule};
 pub use engine::EngineConfig;

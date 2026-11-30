@@ -688,6 +688,25 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
         crate::engine::upstream::run(upstream_cfg, upstream_metrics, upstream_shutdown).await;
     });
 
+    // BGP RTBH egress speaker (feature `bgp`, config `[bgp]`). Detached; it
+    // follows the engine shutdown watch. Off unless bgp.enabled=true.
+    #[cfg(feature = "bgp")]
+    if cfg_snapshot.bgp.enabled {
+        let bgp_store = store.clone();
+        let bgp_metrics = metrics.clone();
+        let bgp_section = cfg_snapshot.bgp.clone();
+        let bgp_shutdown = engine.shutdown_rx();
+        // Dropping the JoinHandle detaches the task (it keeps running); the task
+        // exits via the shutdown watch.
+        drop(crate::engine::bgp::spawn(
+            bgp_store,
+            bgp_metrics,
+            bgp_section,
+            bgp_shutdown,
+        ));
+        tracing::info!(peer = %cfg_snapshot.bgp.peer_ip, "BGP RTBH speaker task started");
+    }
+
     // Capture for checkpoint loop before store is moved into server.
     let store_arc = store.clone();
     let cfg_dir = cfg_snapshot.wal.dir;

@@ -247,6 +247,13 @@ impl BgpSession {
         self.send_raw(&data).await
     }
 
+    /// Send a pre-encoded BGP PDU (e.g. an RTBH announce/withdraw built by
+    /// [`crate::rtbh`]). The caller supplies complete wire bytes; HMAC tagging
+    /// is applied by the session when a key is configured.
+    pub async fn send_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.send_raw(bytes).await
+    }
+
     /// Run the keepalive timer until the stream closes.
     ///
     /// RFC 4271 §4.5: the speaker MUST send a KEEPALIVE every

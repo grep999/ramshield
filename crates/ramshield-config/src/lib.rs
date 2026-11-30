@@ -10,9 +10,9 @@ mod validate;
 
 pub use net::{is_loopback_bind, peer_is_trusted_proxy, xff_client};
 pub use sections::{
-    AutonomousConfig, DashboardConfig, DetectionConfig, EngineConfig, ForecastingConfig, IpcConfig,
-    KeyRole, KeyRoleConfig, L7Rule, MeshConfig, NativeIngestConfig, SynproxyConfig, UpstreamConfig,
-    WalConfig, XdpConfig,
+    AutonomousConfig, BgpSection, DashboardConfig, DetectionConfig, EngineConfig,
+    ForecastingConfig, IpcConfig, KeyRole, KeyRoleConfig, L7Rule, MeshConfig, NativeIngestConfig,
+    SynproxyConfig, UpstreamConfig, WalConfig, XdpConfig,
 };
 
 use net::is_public_bind;
@@ -54,6 +54,8 @@ pub struct Config {
     pub native_ingest: NativeIngestConfig,
     #[serde(default)]
     pub synproxy: SynproxyConfig,
+    #[serde(default)]
+    pub bgp: BgpSection,
 }
 
 /// Sentinel used by the dashboard's GET /api/config for secret fields.

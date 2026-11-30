@@ -245,6 +245,21 @@ packet_pps_per_cpu = 200000
 window_ms = 100
 
 # ─────────────────────────────────────────────────────────────────────────────
+# [bgp] — RTBH egress speaker to an upstream peer (opt-in; needs --features bgp)
+# Announces BLACKHOLE+NO_EXPORT /32 for each blocked IPv4, withdraws on clear.
+# ─────────────────────────────────────────────────────────────────────────────
+[bgp]
+enabled = false
+local_asn = 0
+peer_asn = 0
+peer_ip = ""
+peer_port = 179
+router_id = ""
+hold_time = 90
+keepalive_time = 30
+announce_blocks = true
+
+# ─────────────────────────────────────────────────────────────────────────────
 # [native_ingest] — AF_PACKET host telemetry
 # Direct NIC observation on Linux. Admission cap, not delivery guarantee.
 # ─────────────────────────────────────────────────────────────────────────────
