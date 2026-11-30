@@ -119,16 +119,16 @@ impl Store {
         let now = Instant::now();
         self.blocked_set
             .iter()
-            .map(|e| {
+            .filter_map(|e| {
                 let key = e.key();
-                let entry = self
-                    .inner
-                    .get(key)
-                    .expect("blocked_set entry must exist in inner");
+                // blocked_set is kept in lockstep with inner under the shard
+                // lock; a missing entry is a bookkeeping bug, not a reason to
+                // abort the daemon — skip it (caller treats absence as no TTL hint).
+                let entry = self.inner.get(key)?;
                 let remaining_secs = entry.expires_at.map(|expires_at| {
                     expires_at.saturating_duration_since(now).as_secs().max(1) // At least 1 second if not yet expired
                 });
-                (*key, remaining_secs)
+                Some((*key, remaining_secs))
             })
             .collect()
     }
