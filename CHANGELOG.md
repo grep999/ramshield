@@ -2,6 +2,17 @@
 
 ## Unreleased — audit remediation
 
+- XDP: the first-line autonomous PPS guard is now implemented in the kernel
+  program (per-CPU fixed-window SYN/UDP/packet budgets). The kernel does compares
+  only; userspace precomputes budgets. Also: single `CLOCK_MONOTONIC` source,
+  CIDR re-insert preserves TTL, v4-mapped IPv6 canonicalized to the v4 maps
+  (bypass closed), mesh projection retries until `xdp_applied`.
+- BGP: RTBH egress speaker integrated into the daemon behind the `bgp` feature
+  and `[bgp]` config (off by default): session driver reconciles blocked IPv4 →
+  BLACKHOLE/NO_EXPORT announcements, withdraws on clear; added
+  `BgpSession::send_bytes` and `rtbh::withdraw_rtbh`.
+- CI: mesh fault-injection deflaked; clippy now runs `--all-features` (mesh+bgp).
+
 - IPC: the eleven `unreachable!` arms in the request handlers (reachable from the
   IPC socket under `panic = "abort"`) now answer HTTP-style 500 and count a
   rejection instead of aborting the daemon. `doctor` and `ramshield-metrics`

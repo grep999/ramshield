@@ -132,6 +132,44 @@ Valid modes are the values currently accepted by the XDP implementation, includi
 | `anomaly_zscore` | `3.0` | `2.5` |
 | `min_entropy` | `4.5` | `2.0` |
 
+## `[autonomous]`
+
+First-line cold-start PPS guard, enforced in the XDP program (native/driver XDP).
+Userspace writes per-window packet budgets into the `AUTONOMOUS_CONFIG` map; the
+kernel compares per-CPU counters only (no multiply/divide). Off by default.
+
+| Key | Baseline | Built-in default |
+|---|---:|---:|
+| `enabled` | `false` | `false` |
+| `syn_pps_per_cpu` | `25000` | `25000` |
+| `udp_pps_per_cpu` | `50000` | `50000` |
+| `packet_pps_per_cpu` | `200000` | `200000` |
+| `window_ms` | `100` | `100` |
+
+Budgets are per CPU; a zero budget disables that class. Requires `xdp.enabled`
+and `window_ms` in `1..=1000`.
+
+## `[bgp]`
+
+Opt-in eBGP RTBH egress speaker (binary built with `--features bgp`). Off by
+default. When enabled, a background task maintains one session to `peer_ip` and
+announces a BLACKHOLE (65535:666) + NO_EXPORT /32 for each blocked IPv4,
+withdrawing it when the block clears. IPv4 only.
+
+| Key | Baseline | Built-in default |
+|---|---:|---:|
+| `enabled` | `false` | `false` |
+| `local_asn` | `0` | `0` |
+| `peer_asn` | `0` | `0` |
+| `peer_ip` | `""` | `""` |
+| `peer_port` | `179` | `179` |
+| `router_id` | `""` | `""` |
+| `hold_time` | `90` | `90` |
+| `keepalive_time` | `30` | `30` |
+| `announce_blocks` | `true` | `true` |
+
+Validation requires non-zero ASNs and a unicast IPv4 `router_id` when enabled.
+
 ## Environment overrides
 
 Example:

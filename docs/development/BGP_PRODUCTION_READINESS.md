@@ -4,6 +4,13 @@ This document is the BGP boundary. It mirrors MESH_PRODUCTION_READINESS.md
 and covers the `ramshield-bgp` crate plus the `src/engine/upstream.rs` BGP
 announce/withdraw integration.
 
+> **Update (2026-11-30):** the speaker is now wired into the daemon behind the
+> `bgp` feature and `[bgp]` config (off by default) — `src/engine/bgp.rs`
+> maintains the session and reconciles the blocked IPv4 set into RTBH
+> announce/withdraw. The FSM/controller modules remain library-level helpers not
+> driven by `BgpSession`. Standards-interop defects cited below still gate live
+> upstream enablement.
+
 ## Current status
 
 The crate is implemented and tested but **not production-ready** and not enabled by default. It is a substantial BGP speaker library. At `a85a4d0d` it had wire defects preventing interoperability with a standards-compliant peer: OPEN length, FlowSpec NLRI length, FlowSpec next-hop length, ORIGIN/AS_PATH, MP_REACH flags, zero-ID NOTIFICATION, KEEPALIVE length, and discard T-bit. Those defects are fixed in `4cb692d8`; see `BGP_IMPLEMENTATION_RESEARCH_2026-11-26.md` for exact file:line evidence and reproduction.

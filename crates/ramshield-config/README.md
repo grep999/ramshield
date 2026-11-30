@@ -55,6 +55,7 @@ handle.store(new_config); // atomic swap
 
 ### Sections
 - `src/sections/security.rs`: security-related configurations (Autonomous, Mesh, Native Ingest, Synproxy, Upstream)
+- `src/sections/bgp.rs`: `[bgp]` RTBH egress speaker (opt-in; `enabled=false` by default)
 - `src/sections/detection.rs`: detection configuration, including the L7/HTTP2 settings and `L7Rule`
 - `src/sections/engine.rs`: engine configuration
 - `src/sections/forecasting.rs`: forecasting configuration

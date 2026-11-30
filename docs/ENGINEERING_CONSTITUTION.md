@@ -184,19 +184,19 @@ so a legitimate 50k req/s signer cannot grow the map to ~96 MB.
 `Lsn::next()` still panics on exhaustion (`crates/ramwal/src/lsn.rs:40`).
 `checked_next()` exists. Callers of `next()` are the panic surface.
 
-### P0-D — XDP unimplemented (confirmed)
+### P0-D — XDP maps (autonomous implemented; trusted overlay still fail-closed)
 
-`crates/ramshield-enforcement/src/xdp.rs:388-394`:
+`configure_autonomous` is implemented: `AyaXdpApplier::configure_autonomous`
+writes the `AUTONOMOUS_CONFIG` `Array<[u64;4]>` map as
+`[syn_budget, udp_budget, packet_budget, window_ns]`, precomputed in userspace;
+the BPF guard does compares only (a u64 multiply emits the unrelocatable
+`__multi3` libcall). The `[autonomous]` guard therefore enforces per-CPU PPS
+budgets when enabled — no longer `unimplemented!()`.
 
-    configure_trusted_overlay → unimplemented!()
-    configure_autonomous      → unimplemented!()
-
-Trait in `applier.rs` already demands both. Production baseline
-(`config.baseline.toml`) can enable autonomous and abort at boot.
-
-Do **not** write map code until BPF object map names and key/value
-layouts are inspected. Fail `MapNotFound` / `MapWrite`. Never `Ok(())`
-after skipping IPv6.
+`configure_trusted_overlay` still returns `Err` (the trusted-overlay map is not
+compiled into the shipped BPF), so setting `xdp.trusted_overlay_cidrs` with hard
+XDP aborts at boot. Fail `MapNotFound` / `MapWrite`. Never `Ok(())` after
+skipping IPv6.
 
 ### P0-E — systemd vs SYNPROXY (runbook; not yet measured in unit files)
 

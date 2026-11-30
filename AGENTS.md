@@ -3,7 +3,7 @@
 ## Project Structure & Module Organization
 The RamShield project is a Rust workspace containing multiple crates:
 - `src/` — main binary and library code
-- `crates/` — individual library crates (config, detection, enforcement, mesh, storage, types, xdp, ramwal)
+- `crates/` — individual library crates (config, detection, enforcement, mesh, storage, types, xdp, protocol, forecasting, cgnat, bgp, bgp-intel, ramwal)
 - `tests/` — integration tests
 - `docs/` — documentation
 
@@ -48,6 +48,9 @@ cargo run --release --features full -- --config config.toml
 
 # Run mesh services
 cargo run --release --features mesh
+
+# Run with the opt-in BGP RTBH egress speaker (needs a [bgp] config block)
+cargo run --release --features bgp
 ```
 
 ## Coding Style & Naming Conventions

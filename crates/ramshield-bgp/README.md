@@ -4,13 +4,16 @@ Standalone eBGP speaker library for DDoS mitigation signaling. It sends RTBH
 (RFC 7999) and FlowSpec (RFC 8955/8956) UPDATEs over a TCP/179 session.
 It does not import routes, compute a routing table, or modify the kernel FIB.
 
-Status: library crate, off by default. The root daemon does not depend on this
-crate; `src/engine/upstream.rs` writes announce/withdraw commands to a
-BIRD/FRR FIFO when `upstream.bgp_mode != "none"`.
+Status: library crate, off by default. Two consumers:
+- `src/engine/bgp.rs` — when the daemon is built with `--features bgp` and
+  `[bgp].enabled=true`, it maintains a session and reconciles blocked IPv4 →
+  RTBH announce/withdraw (native path).
+- `src/engine/upstream.rs` — writes announce/withdraw commands to a BIRD/FRR FIFO
+  when `upstream.bgp_mode != "none"` (delegated path).
 
 ## Known gaps (2026-11-26)
 
-Fixes landed in `4cb692d8` cover P0 wire defects and applied P1/PhD findings: OPEN length, FlowSpec NLRI length and zero next-hop, FlowSpec first-pair AND bit/operand widths on encode and AND-bit normalization on decode, ORIGIN/AS_PATH, MP_REACH flags, zero-ID NOTIFICATION, KEEPALIVE length, discard T-bit, ASN-aware RTBH and RFC 7999 discard next-hop, peer SAFI 133 capability gating, RFC 4271 hold-time negotiation and zero-hold config validation, zero-hold keepalive disablement, FSM Active/hold-expiry transitions, receive-side UPDATE framing/bounds validation, well-known path-attribute flag enforcement, CIDR FlowSpec prefix encoding, and capability decode without silent truncation. Remaining gaps: no full RFC 7606 treat-as-withdraw/RIB, no session driver wired to FSM, non-standard HMAC framing, no RPKI/OTC/GTSM, no live BGP metrics, no real-peer interop evidence. Research: `../../docs/development/BGP_ENTERPRISE_RESEARCH_2026-11-26.md`; earlier probe evidence: `../../docs/development/BGP_IMPLEMENTATION_RESEARCH_2026-11-26.md`.
+Fixes landed in `4cb692d8` cover P0 wire defects and applied P1/PhD findings: OPEN length, FlowSpec NLRI length and zero next-hop, FlowSpec first-pair AND bit/operand widths on encode and AND-bit normalization on decode, ORIGIN/AS_PATH, MP_REACH flags, zero-ID NOTIFICATION, KEEPALIVE length, discard T-bit, ASN-aware RTBH and RFC 7999 discard next-hop, peer SAFI 133 capability gating, RFC 4271 hold-time negotiation and zero-hold config validation, zero-hold keepalive disablement, FSM Active/hold-expiry transitions, receive-side UPDATE framing/bounds validation, well-known path-attribute flag enforcement, CIDR FlowSpec prefix encoding, and capability decode without silent truncation. Remaining gaps: no full RFC 7606 treat-as-withdraw/RIB, no session driver wired to the FSM (the daemon driver calls `BgpSession` directly), non-standard HMAC framing, no RPKI/OTC/GTSM, no real-peer interop evidence (the daemon now populates `bgp_session_established` / `bgp_announce_total` / `bgp_withdraw_total` / `bgp_last_error`). Research: `../../docs/development/BGP_ENTERPRISE_RESEARCH_2026-11-26.md`; earlier probe evidence: `../../docs/development/BGP_IMPLEMENTATION_RESEARCH_2026-11-26.md`.
 
 ## Layout
 
