@@ -62,6 +62,10 @@ jobs:
         run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - name: Clippy full
         run: cargo clippy --workspace --locked --features full --all-targets -- -D warnings
+      # all-features adds mesh + bgp, which `full` does not include; without this
+      # their code was compiled (by check/build/test --all-features) but never linted.
+      - name: Clippy all features
+        run: cargo clippy --workspace --locked --all-features --all-targets -- -D warnings
 
   check:
     name: Check

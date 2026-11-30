@@ -67,6 +67,7 @@ fn now_ms() -> u64 {
 }
 
 static NEXT_TEST_PORT: AtomicU64 = AtomicU64::new(0);
+static NEXT_SNAPSHOT: AtomicU64 = AtomicU64::new(0);
 
 async fn free_addr() -> SocketAddr {
     // ponytail: unique test ports, per-test listener retry if a host process owns one.
@@ -80,11 +81,15 @@ async fn free_addr() -> SocketAddr {
 }
 
 fn temp_snapshot_path() -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    env::temp_dir().join(format!("ramshield-mesh-fault-{stamp}.json"))
+    // Unique per test even when the fault tests run in parallel: a nanosecond
+    // stamp alone can collide across threads, and a shared snapshot path makes
+    // the child's atomic rename fail (ENOENT) after the other test already
+    // published the temp file. pid + counter guarantees uniqueness.
+    let n = NEXT_SNAPSHOT.fetch_add(1, Ordering::Relaxed);
+    env::temp_dir().join(format!(
+        "ramshield-mesh-fault-{}-{n}.json",
+        std::process::id()
+    ))
 }
 
 fn spawn_child(config: &ChildConfig) -> Child {
@@ -100,7 +105,10 @@ fn spawn_child(config: &ChildConfig) -> Child {
 }
 
 async fn wait_for_listener(address: SocketAddr) {
-    timeout(Duration::from_secs(15), async {
+    // 60s: a spawned child test-binary can take well over 15s to bind under a
+    // loaded CI runner; the old 15s ceiling flaked. A genuinely broken listener
+    // still fails, just later.
+    timeout(Duration::from_secs(60), async {
         loop {
             if TcpStream::connect(address).await.is_ok() {
                 return;
@@ -200,7 +208,7 @@ fn snapshot_block_count(path: &Path, ip: IpAddr) -> usize {
 }
 
 async fn wait_for_snapshot(path: &Path, ip: IpAddr, expected: bool) {
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while snapshot_has_ip(path, ip) != expected {
             sleep(Duration::from_millis(10)).await;
         }
