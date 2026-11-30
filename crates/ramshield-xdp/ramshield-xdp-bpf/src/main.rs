@@ -10,7 +10,7 @@ use aya_ebpf::bindings::xdp_md;
 use aya_ebpf::{
     bindings::xdp_action,
     macros::{map, xdp},
-    maps::{lpm_trie::Key, LpmTrie, LruHashMap, PerCpuArray, RingBuf},
+    maps::{lpm_trie::Key, Array, LpmTrie, LruHashMap, PerCpuArray, RingBuf},
     programs::XdpContext,
 };
 use core::mem;
@@ -50,6 +50,20 @@ static EVENTS: RingBuf = RingBuf::with_byte_size(65536, 0);
 #[map]
 static COUNTERS: PerCpuArray<u64> = PerCpuArray::with_max_entries(4, 0);
 
+// Autonomous rate-limit config written by userspace `configure_autonomous`:
+// [syn_budget_per_window, udp_budget_per_window, packet_budget_per_window, window_ns].
+// Userspace precomputes the per-window packet budgets and the window in ns, so
+// the kernel does NO multiply or divide: a u64 overflowing/saturating multiply
+// lowers to the 128-bit `__multi3` libcall, which bpf-linker leaves as an
+// undefined symbol and aya refuses to load ("error relocating function").
+// window_ns == 0 means disabled (also the zero-initialised post-load state).
+#[map]
+static AUTONOMOUS_CONFIG: Array<[u64; 4]> = Array::with_max_entries(1, 0);
+
+// Per-CPU window state: [window_start_ns, packet_count, syn_count, udp_count].
+#[map]
+static AUTO_STATE: PerCpuArray<[u64; 4]> = PerCpuArray::with_max_entries(1, 0);
+
 // COUNTERS slot indices. Protocol-aware split so the "did XDP actually drop?"
 // question is answerable without any userspace map scanning.
 mod counter {
@@ -67,7 +81,90 @@ fn inc_counter(slot: u32) {
     if let Some(p) = ptr {
         // SAFETY: `get_ptr_mut` returned a valid pointer to this CPU's slot,
         // and XDP runs non-preemptibly per CPU, so no other writer aliases it.
-        unsafe { *p += 1 };
+        unsafe { *p += 1 }
+    }
+}
+
+/// Autonomous per-CPU PPS rate limiting. `AUTONOMOUS_CONFIG` holds
+/// [syn_budget, udp_budget, packet_budget, window_ns] already scaled to a
+/// per-window packet count by userspace, so this does compares only - no
+/// multiply/divide here keeps the ELF free of the `__multi3` libcall that aya
+/// cannot relocate. `window_ns == 0` disables; a zero budget disables that class.
+#[inline(always)]
+fn autonomous_drop(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> bool {
+    // SAFETY: shared Array read of slot 0; userspace writes it out-of-band, so a
+    // concurrent write can only yield a stale budget for one packet.
+    let cfg = match unsafe { AUTONOMOUS_CONFIG.get(0) } {
+        Some(v) => *v,
+        None => return false,
+    };
+    let win_ns = cfg[3];
+    if win_ns == 0 || (cfg[0] == 0 && cfg[1] == 0 && cfg[2] == 0) {
+        return false;
+    }
+    // SAFETY: bpf_ktime_get_ns takes no arguments and has no preconditions.
+    let now = unsafe { aya_ebpf::helpers::bpf_ktime_get_ns() };
+    let stp = match unsafe { AUTO_STATE.get_ptr_mut(0) } {
+        Some(p) => p,
+        None => return false,
+    };
+    // SAFETY: get_ptr_mut returned this CPU's own slot; XDP runs non-preemptibly
+    // per CPU, so no other writer aliases it.
+    let st = unsafe { &mut *stp };
+    if st[0] == 0 || now.saturating_sub(st[0]) >= win_ns {
+        st[0] = now;
+        st[1] = 0;
+        st[2] = 0;
+        st[3] = 0;
+    }
+    st[1] = st[1].saturating_add(1); // every packet
+    let (is_syn, is_udp) = classify_l4(ctx, l3_off, is_v6);
+    if is_syn {
+        st[2] = st[2].saturating_add(1);
+    }
+    if is_udp {
+        st[3] = st[3].saturating_add(1);
+    }
+    // Compare only. Budget 0 = that class is off.
+    let hit = |lim: u64, count: u64| lim != 0 && count > lim;
+    hit(cfg[0], st[2]) || hit(cfg[1], st[3]) || hit(cfg[2], st[1])
+}
+
+/// L4 classification by header offsets. IPv4 walks IHL so prepended IP options
+/// cannot shift the TCP header and evade a SYN-only policy. IPv6 uses the fixed
+/// 40-byte header: extension headers under-count as plain packets, and the
+/// packet budget still bounds them. Fails closed on any OOB (never drops on a
+/// parse failure - only on an exceeded budget).
+#[inline(always)]
+fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
+    let (proto_off, l4_off) = if is_v6 {
+        (l3_off + 6, l3_off + 40)
+    } else {
+        // IPv4 first byte: version(4) | IHL(4) words; 20..=60 byte header.
+        let b = match ptr_at::<u8>(ctx, l3_off) {
+            // SAFETY: ptr_at verified one byte at l3_off is in bounds.
+            Ok(p) => unsafe { *p },
+            Err(_) => return (false, false),
+        };
+        let ihl = ((b & 0x0F) as usize) << 2;
+        if !(20..=60).contains(&ihl) {
+            return (false, false);
+        }
+        (l3_off + 9, l3_off + ihl)
+    };
+    let l4proto = match ptr_at::<u8>(ctx, proto_off) {
+        // SAFETY: ptr_at verified one byte at proto_off is in bounds.
+        Ok(p) => unsafe { *p },
+        Err(_) => return (false, false),
+    };
+    match l4proto {
+        6 => match ptr_at::<u8>(ctx, l4_off + 13) {
+            // SAFETY: ptr_at verified the TCP flags byte is in bounds.
+            Ok(p) => ((unsafe { *p } & 0x02) != 0, false),
+            Err(_) => (false, false),
+        },
+        17 => (false, true),
+        _ => (false, false),
     }
 }
 
@@ -164,6 +261,19 @@ fn try_ramshield_xdp(ctx: XdpContext) -> Result<u32, ()> {
         // bytes 2..4 (the inner ethertype) are read unaligned.
         proto = unsafe { core::ptr::read_unaligned((vlan as *const u8).add(2) as *const u16) };
         l3_off += 4;
+    }
+
+    // Autonomous per-CPU rate limiting: drop floods before the blocklist lookup.
+    // Budgets are precomputed by userspace; the kernel only compares counters.
+    let is_v6 = proto == EtherType::Ipv6 as u16;
+    if (is_v6 || proto == EtherType::Ipv4 as u16) && autonomous_drop(&ctx, l3_off, is_v6) {
+        let slot = if is_v6 {
+            counter::V6_DROP
+        } else {
+            counter::V4_DROP
+        };
+        inc_counter(slot);
+        return Ok(xdp_action::XDP_DROP);
     }
 
     if proto == EtherType::Ipv6 as u16 {

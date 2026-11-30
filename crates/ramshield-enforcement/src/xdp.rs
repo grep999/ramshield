@@ -340,6 +340,43 @@ pub struct AyaXdpApplier {
     flags: XdpMode,
 }
 
+/// Precompute the BPF `AUTONOMOUS_CONFIG` slot. The kernel program does no
+/// multiply or divide (a u64 overflowing/saturating multiply emits an
+/// unrelocatable `__multi3` libcall that aya refuses to load), so the
+/// pps→per-window budget and ms→ns conversions happen here in userspace,
+/// where u128 is free.
+///
+/// Layout: `[syn_budget, udp_budget, packet_budget, window_ns]`; all-zero =
+/// disabled. A zero budget disables that class; a positive pps yields at
+/// least one packet of budget so a configured limit is always enforced.
+fn autonomous_map_values(
+    enabled: bool,
+    syn_pps_per_cpu: u64,
+    udp_pps_per_cpu: u64,
+    packet_pps_per_cpu: u64,
+    window_ms: u64,
+) -> [u64; 4] {
+    if !enabled || window_ms == 0 {
+        return [0; 4];
+    }
+    let budget = |pps: u64| -> u64 {
+        if pps == 0 {
+            0
+        } else {
+            // pps * window_ms / 1000, widening so the product cannot wrap,
+            // floored at 1 so a positive pps always enforces.
+            ((u128::from(pps) * u128::from(window_ms) / 1000).min(u128::from(u64::MAX)) as u64)
+                .max(1)
+        }
+    };
+    [
+        budget(syn_pps_per_cpu),
+        budget(udp_pps_per_cpu),
+        budget(packet_pps_per_cpu),
+        window_ms.saturating_mul(1_000_000),
+    ]
+}
+
 impl AyaXdpApplier {
     /// Build the applier without loading. `load_and_attach` does the syscall work.
     pub fn new(interface: &str, mode: &str) -> Self {
@@ -424,17 +461,18 @@ impl AyaXdpApplier {
             .map_mut("AUTONOMOUS_CONFIG")
             .ok_or_else(|| EnforcementError::Xdp("AUTONOMOUS_CONFIG map missing".into()))?;
         let mut cfg: AyaArray<_, [u64; 4]> = AyaArray::try_from(map).map_err(map_err)?;
-        let values = if enabled {
-            [
+        cfg.set(
+            0,
+            autonomous_map_values(
+                enabled,
                 syn_pps_per_cpu,
                 udp_pps_per_cpu,
                 packet_pps_per_cpu,
                 window_ms,
-            ]
-        } else {
-            [0, 0, 0, 0]
-        };
-        cfg.set(0, values, 0).map_err(map_err)
+            ),
+            0,
+        )
+        .map_err(map_err)
     }
 
     /// Read XDP per-CPU drop counters. Returns [v4_drop, v6_drop, pass, parse_fail]
@@ -790,6 +828,29 @@ mod tests {
 
     /// P0: ttl=0 must encode PERMANENT — a zero expiry would be instantly
     /// expired in-kernel (now < 0 never) and silently unblock everything.
+    /// The autonomous rate limiter's kernel side does no arithmetic (a u64
+    /// overflowing multiply emits an unrelocatable `__multi3`). This pins the
+    /// userspace precompute: pps + window_ms -> per-window packet budget and ns.
+    #[test]
+    fn autonomous_map_values_budget_and_disable() {
+        // 25000 pps over 100 ms => 2500 packets/window; window 100 ms => 1e8 ns.
+        assert_eq!(
+            autonomous_map_values(true, 25_000, 50_000, 200_000, 100),
+            [2_500, 5_000, 20_000, 100_000_000]
+        );
+        // A positive pps never rounds down to a disabled (0) budget.
+        assert_eq!(
+            autonomous_map_values(true, 1, 0, 0, 10),
+            [1, 0, 0, 10_000_000]
+        );
+        // Disabled, or a zero window, writes an all-zero (disabled) slot.
+        assert_eq!(
+            autonomous_map_values(false, 25_000, 0, 0, 100),
+            [0, 0, 0, 0]
+        );
+        assert_eq!(autonomous_map_values(true, 25_000, 0, 0, 0), [0, 0, 0, 0]);
+    }
+
     #[test]
     fn native_xdp_mode_is_not_silently_downgraded() {
         assert_eq!(AyaXdpApplier::new("eth0", "native").flags, XdpMode::Driver);

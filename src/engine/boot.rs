@@ -191,11 +191,10 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
                             )));
                         }
                     }
-                    // The shipped XDP program does not define AUTONOMOUS_CONFIG
-                    // (the cold-start PPS guard is not yet implemented in the
-                    // kernel-side program). Configure the map only when the
-                    // autonomous guard is actually enabled, so a disabled
-                    // guard cannot fail XDP startup.
+                    // AUTONOMOUS_CONFIG is compiled into the shipped program
+                    // (all-zero = disabled), so this write only runs when the
+                    // guard is enabled. A missing map here is a build/version
+                    // mismatch and should fail as configured.
                     if cfg_snapshot.autonomous.enabled
                         && let Err(e) = applier.configure_autonomous(
                             cfg_snapshot.autonomous.enabled,

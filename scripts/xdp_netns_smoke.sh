@@ -199,5 +199,75 @@ drop_ms=$(ip netns exec "$NS" bash -c '
 echo "post-block connect: ${drop_ms}ms (expect >=1000ms: SYN silently dropped)"
 [ "$drop_ms" -ge 1000 ] || die "connect still failed in ${drop_ms}ms — XDP map is not dropping the blocked IP"
 
+# ── Autonomous rate-limiter proof ──────────────────────────────────────────
+# Restart with NO detection/telemetry (so no blocklist can form) and a tiny
+# per-window packet budget. Any v4 drop then comes only from the autonomous
+# guard, observable as ramshield_xdp_v4_drops > 0. Budget is precomputed in
+# userspace; the kernel does compares only (no multiply => no __multi3 load fail).
+log "restarting with autonomous packet budget = 1/window"
+kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true
+cat > "$WORK/config.toml" <<EOF2
+[engine]
+worker_threads = 2
+ram_limit_mb = 256
+shard_count = 16
+
+[detection]
+rps_threshold = 50
+rate_window_secs = 10
+subnet_batch_threshold = 64
+batch_block_enabled = true
+block_ttl_secs = 60
+bloom_bits = 100000
+emergency_burst_threshold = 50
+
+[xdp]
+enabled = true
+interface = "$HOST_VETH"
+mode = "skb"
+allow_inband_fallback = false
+require_native_for_autonomous = false
+
+[autonomous]
+enabled = true
+syn_pps_per_cpu = 0
+udp_pps_per_cpu = 0
+packet_pps_per_cpu = 1
+window_ms = 1000
+
+# Disabled so no blocklist can form: any v4 drop is then only the rate limiter.
+[native_ingest]
+enabled = false
+
+[wal]
+enabled = true
+dir = "$WALD"
+durability = "None"
+compress = false
+seg_max_bytes = 67108864
+retention_max_bytes = 1073741824
+allow_volatile_fallback = true
+
+[ipc]
+tcp_addr = "127.0.0.1:17899"
+max_connections = 64
+
+[dashboard]
+enabled = true
+http_addr = "127.0.0.1:17999"
+
+EOF2
+"$BIN" --config "$WORK/config.toml" >"$WORK/ramshield2.log" 2>&1 &
+PID=$!
+sleep 3
+kill -0 "$PID" 2>/dev/null || { cat "$WORK/ramshield2.log"; die "ramshield did not stay up with autonomous enabled (map write/load failed)"; }
+# Burst many SYNs in one 1s window; budget 1/window => all but one are dropped.
+ip netns exec "$NS" bash -c 'for i in $(seq 1 200); do echo > /dev/tcp/10.200.0.1/9 2>/dev/null || true; done' || true
+sleep 1
+AUTO_MET=$(curl -fsS http://127.0.0.1:17999/metrics 2>/dev/null)
+VD=$(printf '%s\n' "$AUTO_MET" | awk '/^ramshield_xdp_v4_drops/ {print $2}')
+log "ramshield_xdp_v4_drops=$VD (expect > 0 from the autonomous guard)"
+awk -v d="$VD" 'BEGIN { exit (d+0 > 0) ? 0 : 1 }' || { tail -30 "$WORK/ramshield2.log"; die "autonomous rate limiter did not drop (v4_drops=$VD)"; }
+
 kill "$PID" 2>/dev/null || true
-log "netns XDP smoke: PASS (attach, telemetry block, XDP map reconcile, kernel drop)"
+log "netns XDP smoke: PASS (attach, telemetry block, XDP map reconcile, kernel drop, autonomous drop)"
