@@ -143,6 +143,11 @@ async fn ttl_lease_retries_after_failed_unblock() {
         s.expirations.contains_key(&target),
         "failed TTL unblock must re-arm the lease for retry"
     );
+    #[cfg(feature = "mesh")]
+    assert!(
+        !s.wal_uncertain,
+        "standalone enforcement must remain retryable after WAL recovery"
+    );
     s.check_ring_invariant();
     // Recovery: remove the poison. The poisoned WAL must be reopened —
     // RAMWAL permanently poisons on rotation failure, so reusing the
