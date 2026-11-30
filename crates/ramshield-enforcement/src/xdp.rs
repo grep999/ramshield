@@ -596,6 +596,7 @@ impl XdpApplier for AyaXdpApplier {
         &mut self,
         expected_blocks: &[IpAddr],
         expected_cidrs: &[IpNetwork],
+        expected_ttl: &std::collections::HashMap<IpAddr, Option<u64>>,
     ) -> Result<ReconciliationState, EnforcementError> {
         // IPv6 plan Task 3: the two maps are reconciled independently — each
         // drains its stale keys against its family's expected set only. The
@@ -656,8 +657,28 @@ impl XdpApplier for AyaXdpApplier {
                 // case where the keep-alive is missed: the block now lapses
                 // at its TTL instead of the reconcile extending it
                 // indefinitely, which is what a TTL is for.
+                // THE FIX: use the original TTL from the enforcement store
+                // instead of always re-inserting as PERMANENT, which would
+                // make temporary blocks permanent.
+                let now_ns = std::time::Instant::now()
+                    .elapsed()
+                    .as_nanos()
+                    .try_into()
+                    .unwrap_or(0);
                 for k in plan.missing.iter() {
-                    m.insert(*k, PERMANENT, 0)?;
+                    // k.0 is [u8; 16]. Convert back to IpAddr for TTL lookup.
+                    // This map is per-family (V4 or V6), so we know which.
+                    let ip = match name {
+                        "BLOCKLIST" => {
+                            let v4: [u8; 4] = [k.0[0], k.0[1], k.0[2], k.0[3]];
+                            IpAddr::V4(Ipv4Addr::from(v4))
+                        }
+                        "BLOCKLIST6" => IpAddr::V6(Ipv6Addr::from(k.0)),
+                        _ => continue,
+                    };
+                    let ttl = expected_ttl.get(&ip).copied().flatten().unwrap_or(0); // 0 = permanent if no info
+                    let value = blocklist_value(now_ns, ttl);
+                    m.insert(*k, value, 0)?;
                 }
                 Ok(stale_count)
             })?;
@@ -698,13 +719,26 @@ impl XdpApplier for AyaXdpApplier {
                 |k: &LpmKey<[u64; 2]>| expected_set.contains(&(k.prefix_len(), k.data()));
             self.with_cidr_map(name, |trie| {
                 let current: Vec<LpmKey<[u64; 2]>> = trie.keys().collect::<Result<Vec<_>, _>>()?;
-                for key in current {
-                    if !is_expected(&key) {
-                        trie.remove(&key)?;
+                for key in &current {
+                    if !is_expected(key) {
+                        trie.remove(key)?;
                     }
                 }
+                // Insert ONLY the expected keys that are not already resident,
+                // instead of re-inserting every expected key every cycle.
+                // Re-inserting resident keys wastes a `bpf_map_update_elem`
+                // syscall and takes the same bucket lock the XDP data path
+                // takes on every packet — at a large CIDR set this makes
+                // the periodic reconcile a competitor of the data plane for
+                // no benefit, since the key is already correct.
+                // Build a hash set of current keys for O(1) membership test
+                // (Key<[u64; 2]> doesn't implement PartialEq).
+                let current_set: std::collections::HashSet<(u32, [u64; 2])> =
+                    current.iter().map(|k| (k.prefix_len(), k.data())).collect();
                 for key in &expected {
-                    trie.insert(key, PERMANENT, 0)?;
+                    if !current_set.contains(&(key.prefix_len(), key.data())) {
+                        trie.insert(key, PERMANENT, 0)?;
+                    }
                 }
                 Ok(())
             })?;

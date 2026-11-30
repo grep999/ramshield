@@ -32,6 +32,7 @@ impl XdpApplier for RecordingApplier {
         &mut self,
         _expected: &[IpAddr],
         _expected_cidrs: &[IpNetwork],
+        _expected_ttl: &std::collections::HashMap<IpAddr, Option<u64>>,
     ) -> Result<ReconciliationState, EnforcementError> {
         Ok(ReconciliationState {
             last_wal_lsn: 0,
@@ -257,6 +258,7 @@ impl XdpApplier for DroppingApplier {
         &mut self,
         _: &[IpAddr],
         _: &[IpNetwork],
+        _: &std::collections::HashMap<IpAddr, Option<u64>>,
     ) -> Result<ReconciliationState, EnforcementError> {
         Ok(ReconciliationState {
             last_wal_lsn: 0,
@@ -557,6 +559,7 @@ impl XdpApplier for FailingApplier {
         &mut self,
         _: &[IpAddr],
         _: &[IpNetwork],
+        _: &std::collections::HashMap<IpAddr, Option<u64>>,
     ) -> Result<ReconciliationState, EnforcementError> {
         Ok(ReconciliationState {
             last_wal_lsn: 0,
@@ -1046,6 +1049,7 @@ impl XdpApplier for MapApplier {
         &mut self,
         expected: &[IpAddr],
         expected_cidrs: &[IpNetwork],
+        _expected_ttl: &std::collections::HashMap<IpAddr, Option<u64>>,
     ) -> Result<ReconciliationState, EnforcementError> {
         let want: std::collections::HashSet<_> = expected.iter().copied().collect();
         let stale: Vec<_> = self.blocked.difference(&want).copied().collect();
@@ -1093,7 +1097,8 @@ async fn reconcile_repairs_missing_and_stale_ip() {
     let live = ip([10, 1, 0, 1]);
     let stale_ip = ip([10, 1, 0, 2]);
     a.blocked.insert(stale_ip);
-    a.reconcile(&[live], &[]).unwrap();
+    a.reconcile(&[live], &[], &std::collections::HashMap::new())
+        .unwrap();
     assert!(a.blocked.contains(&live));
     assert!(!a.blocked.contains(&stale_ip));
 }
@@ -1104,7 +1109,8 @@ async fn reconcile_repairs_missing_and_stale_cidr() {
     let live = IpNetwork::new("198.51.100.0".parse().unwrap(), 24).unwrap();
     let stale_c = IpNetwork::new("203.0.113.0".parse().unwrap(), 24).unwrap();
     a.cidrs.insert(stale_c);
-    a.reconcile(&[], &[live]).unwrap();
+    a.reconcile(&[], &[live], &std::collections::HashMap::new())
+        .unwrap();
     assert!(a.cidrs.contains(&live));
     assert!(!a.cidrs.contains(&stale_c));
 }
@@ -1179,6 +1185,7 @@ impl XdpApplier for BoundedMapApplier {
         &mut self,
         expected: &[IpAddr],
         expected_cidrs: &[IpNetwork],
+        _expected_ttl: &std::collections::HashMap<IpAddr, Option<u64>>,
     ) -> Result<ReconciliationState, EnforcementError> {
         // After map loss, treat as empty kernel view and rebuild from expected.
         if self.lost {
@@ -1258,7 +1265,9 @@ fn reconcile_after_map_loss_restores_ipv4_ipv6_and_cidr() {
     a.apply_cidr_block(cidr, Uuid::nil(), 0).unwrap();
     a.simulate_map_loss();
     assert!(a.blocked.is_empty());
-    let st = a.reconcile(&[v4, v6], &[cidr]).unwrap();
+    let st = a
+        .reconcile(&[v4, v6], &[cidr], &std::collections::HashMap::new())
+        .unwrap();
     assert!(a.blocked.contains(&v4));
     assert!(a.blocked.contains(&v6));
     assert!(a.cidrs.contains(&cidr));
@@ -1283,7 +1292,9 @@ fn stub_xdp_is_explicit_no_kernel_side_effects() {
     let mut s = StubXdpApplier;
     let ip = ip([8, 8, 8, 8]);
     s.apply_block(ip, Uuid::nil(), 10).unwrap();
-    let st = s.reconcile(&[ip], &[]).unwrap();
+    let st = s
+        .reconcile(&[ip], &[], &std::collections::HashMap::new())
+        .unwrap();
     assert!(st.pending_blocks.is_empty());
     assert_eq!(st.evicted_count, 0);
 }

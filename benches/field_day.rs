@@ -208,6 +208,7 @@ impl ramshield_enforcement::XdpApplier for NullApplier {
         &mut self,
         _: &[IpAddr],
         _: &[ramshield_types::IpNetwork],
+        _: &std::collections::HashMap<IpAddr, Option<u64>>,
     ) -> Result<ramshield_enforcement::ReconciliationState, ramshield_types::EnforcementError> {
         Ok(ramshield_enforcement::ReconciliationState {
             last_wal_lsn: 0,

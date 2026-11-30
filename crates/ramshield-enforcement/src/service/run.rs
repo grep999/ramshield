@@ -6,7 +6,11 @@ impl EnforcementService {
         let expected = self.store.get_all_blocked_ips();
         let expected_cidrs: Vec<IpNetwork> =
             self.store.active_cidrs.iter().map(|e| *e.key()).collect();
-        match self.xdp.reconcile(&expected, &expected_cidrs) {
+        let expected_ttl = self.store.get_blocked_with_ttl();
+        match self
+            .xdp
+            .reconcile(&expected, &expected_cidrs, &expected_ttl)
+        {
             Ok(_) => {
                 self.blocked_ips = expected.into_iter().collect();
                 let now_unix = SystemTime::now()
@@ -65,7 +69,8 @@ impl EnforcementService {
                     if reconcile_ticks.is_multiple_of(RECONCILE_EVERY_TICKS) {
                         let expected = self.store.get_all_blocked_ips();
                         let expected_cidrs: Vec<IpNetwork> = self.store.active_cidrs.iter().map(|e| *e.key()).collect();
-                        match self.xdp.reconcile(&expected, &expected_cidrs) {
+                        let expected_ttl = self.store.get_blocked_with_ttl();
+                        match self.xdp.reconcile(&expected, &expected_cidrs, &expected_ttl) {
                             Ok(state) => {
                                 self.metrics.inc_xdp_evictions_n(state.evicted_count);
                                 self.blocked_ips = expected.into_iter().collect();

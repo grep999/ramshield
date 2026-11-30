@@ -111,4 +111,25 @@ impl Store {
     pub fn get_all_blocked_ips(&self) -> Vec<IpAddr> {
         self.blocked_set.iter().map(|e| *e.key()).collect()
     }
+
+    /// Get all currently blocked IPs with their remaining TTL in seconds.
+    /// Returns a map of IP -> remaining TTL seconds (None = permanent).
+    /// Used by XDP reconcile to preserve original TTLs on re-insert.
+    pub fn get_blocked_with_ttl(&self) -> std::collections::HashMap<IpAddr, Option<u64>> {
+        let now = Instant::now();
+        self.blocked_set
+            .iter()
+            .map(|e| {
+                let key = e.key();
+                let entry = self
+                    .inner
+                    .get(key)
+                    .expect("blocked_set entry must exist in inner");
+                let remaining_secs = entry.expires_at.map(|expires_at| {
+                    expires_at.saturating_duration_since(now).as_secs().max(1) // At least 1 second if not yet expired
+                });
+                (*key, remaining_secs)
+            })
+            .collect()
+    }
 }

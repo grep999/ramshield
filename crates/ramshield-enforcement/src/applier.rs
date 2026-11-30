@@ -53,10 +53,14 @@ pub trait XdpApplier: Send + Sync {
     /// Reconcile both per-IP hash maps and CIDR LPM-trie maps against the
     /// userspace source of truth. CIDRs are included explicitly because they
     /// are not represented by `Store::get_all_blocked_ips()`.
+    /// `expected_ttl` maps each expected blocked IP to its remaining TTL in seconds
+    /// (None = permanent). Used to preserve original TTLs on re-insert instead of
+    /// always re-inserting as PERMANENT.
     fn reconcile(
         &mut self,
         expected_blocks: &[IpAddr],
         expected_cidrs: &[IpNetwork],
+        expected_ttl: &std::collections::HashMap<IpAddr, Option<u64>>,
     ) -> Result<ReconciliationState, EnforcementError>;
     /// Drain kernel→userspace drop notifications (RingBuf). Default: no channel.
     fn drain_drop_events(&mut self) -> Vec<XdpDropEvent> {
@@ -111,6 +115,7 @@ impl XdpApplier for StubXdpApplier {
         &mut self,
         _expected_blocks: &[IpAddr],
         _expected_cidrs: &[IpNetwork],
+        _expected_ttl: &std::collections::HashMap<IpAddr, Option<u64>>,
     ) -> Result<ReconciliationState, EnforcementError> {
         Ok(ReconciliationState {
             last_wal_lsn: 0,
