@@ -28,8 +28,10 @@ ip netns add "$NS"
 ip link add "$HOST_VETH" type veth peer name "$NS_VETH"
 ip link set "$NS_VETH" netns "$NS"
 ip addr add 10.200.0.1/30 dev "$HOST_VETH"
+ip addr add fd00:200::1/126 dev "$HOST_VETH"
 ip link set "$HOST_VETH" up
 ip netns exec "$NS" ip addr add "${NS_IP}/30" dev "$NS_VETH"
+ip netns exec "$NS" ip addr add fd00:200::2/126 dev "$NS_VETH"
 ip netns exec "$NS" ip link set "$NS_VETH" up
 ip netns exec "$NS" ip link set lo up
 
@@ -269,5 +271,23 @@ VD=$(printf '%s\n' "$AUTO_MET" | awk '/^ramshield_xdp_v4_drops/ {print $2}')
 log "ramshield_xdp_v4_drops=$VD (expect > 0 from the autonomous guard)"
 awk -v d="$VD" 'BEGIN { exit (d+0 > 0) ? 0 : 1 }' || { tail -30 "$WORK/ramshield2.log"; die "autonomous rate limiter did not drop (v4_drops=$VD)"; }
 
+# Same guard for IPv6: a v6 SYN burst must also be rate-limited.
+ip netns exec "$NS" python3 - <<'PY' || true
+import socket
+for _ in range(200):
+    s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    s.settimeout(0.2)
+    try:
+        s.connect(("fd00:200::1", 9))
+    except OSError:
+        pass
+    finally:
+        s.close()
+PY
+sleep 1
+VD6=$(curl -fsS http://127.0.0.1:17999/metrics 2>/dev/null | awk '/^ramshield_xdp_v6_drops/ {print $2}')
+log "ramshield_xdp_v6_drops=$VD6 (expect > 0 from the autonomous guard)"
+awk -v d="$VD6" 'BEGIN { exit (d+0 > 0) ? 0 : 1 }' || { tail -30 "$WORK/ramshield2.log"; die "autonomous rate limiter did not drop IPv6 (v6_drops=$VD6)"; }
+
 kill "$PID" 2>/dev/null || true
-log "netns XDP smoke: PASS (attach, telemetry block, XDP map reconcile, kernel drop, autonomous drop)"
+log "netns XDP smoke: PASS (attach, telemetry block, XDP map reconcile, kernel drop, autonomous v4+v6 drop)"
