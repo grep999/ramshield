@@ -57,12 +57,7 @@ impl PendingMeshMutation {
                 node_id,
                 incarnation,
                 counter,
-            } => {
-                !ip.is_unspecified()
-                    && *node_id != 0
-                    && !incarnation.is_nil()
-                    && *counter != 0
-            }
+            } => !ip.is_unspecified() && *node_id != 0 && !incarnation.is_nil() && *counter != 0,
         }
     }
 
@@ -171,11 +166,11 @@ impl EnforcementService {
                 Ok(lsn) => lsn,
                 Err(error) => {
                     #[cfg(feature = "mesh")]
-                    {
-                        // A failed append can leave an uncertain tail even for
-                        // non-mesh commands (for example CIDR enforcement).
-                        // Do not let the mesh-enabled actor continue from a WAL
-                        // whose recovery boundary is no longer established.
+                    if self.mesh_blocklist.is_some() {
+                        // An uncertain generic WAL write is fatal to the mesh
+                        // actor because its state may no longer match the log.
+                        // Standalone enforcement has no CRDT projection to
+                        // protect and may retry after the WAL is reopened.
                         self.wal_uncertain = true;
                     }
                     return Err(EnforcementError::Wal(error.to_string()));
@@ -201,7 +196,7 @@ impl EnforcementService {
                 && let Err(error) = wal.sync()
             {
                 #[cfg(feature = "mesh")]
-                {
+                if self.mesh_blocklist.is_some() {
                     self.wal_uncertain = true;
                 }
                 return Err(EnforcementError::Wal(error.to_string()));
