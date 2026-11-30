@@ -65,6 +65,12 @@ fn try_aya_build(dest: &Path) -> bool {
         return false;
     }
     let mut cmd = Command::new("cargo");
+    // `cargo clippy` exports RUSTC_WORKSPACE_WRAPPER=clippy-driver. If it leaks
+    // into this nested build, the no_std BPF target is compiled by clippy-driver
+    // and fails, breaking `cargo clippy --features full` for any BPF change.
+    // Strip both wrappers so the child uses the real rustc.
+    cmd.env_remove("RUSTC_WORKSPACE_WRAPPER");
+    cmd.env_remove("RUSTC_WRAPPER");
     if let Some(home) = env::var_os("HOME") {
         let extra = PathBuf::from(home).join(".local/bin");
         let path = env::var("PATH").unwrap_or_default();
