@@ -164,16 +164,23 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
                 // reserved, not a length. A non-first fragment carries no TCP
                 // header, so its bytes at the flags position are payload.
                 44 => {
-                    let frag = match ptr_at::<u16>(ctx, off + 2) {
-                        // SAFETY: ptr_at verified two bytes at off+2 are in bounds.
+                    // Byte-wise read: an unaligned u16 load makes the verifier
+                    // merge the OOB path into the pointer (`off=-1`).
+                    let frag_hi = match ptr_at::<u8>(ctx, off + 2) {
+                        // SAFETY: ptr_at verified one byte at off+2 is in bounds.
                         Ok(p) => unsafe { *p },
                         Err(_) => return (false, false),
                     };
-                    let offset = u16::from_be(frag) >> 3;
-                    off = off.saturating_add(8);
+                    let frag_lo = match ptr_at::<u8>(ctx, off + 3) {
+                        // SAFETY: ptr_at verified one byte at off+3 is in bounds.
+                        Ok(p) => unsafe { *p },
+                        Err(_) => return (false, false),
+                    };
+                    let offset = (u16::from_be_bytes([frag_hi, frag_lo]) >> 3) as usize;
                     if offset != 0 {
                         return (false, false);
                     }
+                    off = off.saturating_add(8);
                     nh = match ptr_at::<u8>(ctx, off) {
                         // SAFETY: ptr_at verified the next-header byte is in bounds.
                         Ok(p) => unsafe { *p },
