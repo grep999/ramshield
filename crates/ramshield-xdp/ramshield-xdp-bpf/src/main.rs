@@ -137,28 +137,93 @@ fn autonomous_drop(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> bool {
 /// parse failure - only on an exceeded budget).
 #[inline(always)]
 fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
-    let (proto_off, l4_off) = if is_v6 {
-        (l3_off + 6, l3_off + 40)
-    } else {
-        // IPv4 first byte: version(4) | IHL(4) words; 20..=60 byte header.
-        let b = match ptr_at::<u8>(ctx, l3_off) {
-            // SAFETY: ptr_at verified one byte at l3_off is in bounds.
+    if is_v6 {
+        // Walk the extension-header chain (RFC 8200 §4). Bounded to 8 headers;
+        // exhaustion or an unknown next-header fails closed (no SYN/UDP budget
+        // accounting) rather than under-counting behind an extension header.
+        let mut nh = match ptr_at::<u8>(ctx, l3_off + 6) {
+            // SAFETY: ptr_at verified one byte at l3_off+6 is in bounds.
             Ok(p) => unsafe { *p },
             Err(_) => return (false, false),
         };
-        let ihl = ((b & 0x0F) as usize) << 2;
-        if !(20..=60).contains(&ihl) {
-            return (false, false);
+        let mut off = l3_off + 40;
+        for _ in 0..8 {
+            match nh {
+                6 => {
+                    return match ptr_at::<u8>(ctx, off + 13) {
+                        // SAFETY: ptr_at verified the TCP flags byte is in bounds.
+                        Ok(p) => ((unsafe { *p } & 0x02) != 0, false),
+                        Err(_) => (false, false),
+                    }
+                }
+                17 => return (false, true),
+                59 => return (false, false),
+                0 | 43 | 44 | 60 | 135 => {
+                    let len = match ptr_at::<u8>(ctx, off + 1) {
+                        // SAFETY: ptr_at verified the header-length byte is in bounds.
+                        Ok(p) => (unsafe { *p }) as usize,
+                        Err(_) => return (false, false),
+                    };
+                    off = off.saturating_add((len + 1) * 8);
+                    nh = match ptr_at::<u8>(ctx, off) {
+                        // SAFETY: ptr_at verified the next-header byte is in bounds.
+                        Ok(p) => unsafe { *p },
+                        Err(_) => return (false, false),
+                    };
+                }
+                51 => {
+                    // AH: the length field is in 32-bit units minus 2 (RFC 4302),
+                    // so the header is (len + 2) * 4 bytes, not (len + 1) * 8.
+                    let len = match ptr_at::<u8>(ctx, off + 1) {
+                        // SAFETY: ptr_at verified the header-length byte is in bounds.
+                        Ok(p) => (unsafe { *p }) as usize,
+                        Err(_) => return (false, false),
+                    };
+                    off = off.saturating_add((len + 2) * 4);
+                    nh = match ptr_at::<u8>(ctx, off) {
+                        // SAFETY: ptr_at verified the next-header byte is in bounds.
+                        Ok(p) => unsafe { *p },
+                        Err(_) => return (false, false),
+                    };
+                }
+                _ => return (false, false),
+            }
         }
-        (l3_off + 9, l3_off + ihl)
+        return (false, false);
+    }
+
+    // IPv4: only the first fragment carries the L4 header. A non-zero fragment
+    // offset means the flags byte is payload, not TCP flags.
+    let frag_hi = match ptr_at::<u8>(ctx, l3_off + 6) {
+        // SAFETY: ptr_at verified one byte at l3_off+6 is in bounds.
+        Ok(p) => unsafe { *p },
+        Err(_) => return (false, false),
     };
-    let l4proto = match ptr_at::<u8>(ctx, proto_off) {
-        // SAFETY: ptr_at verified one byte at proto_off is in bounds.
+    let frag_lo = match ptr_at::<u8>(ctx, l3_off + 7) {
+        // SAFETY: ptr_at verified one byte at l3_off+7 is in bounds.
+        Ok(p) => unsafe { *p },
+        Err(_) => return (false, false),
+    };
+    if (((frag_hi & 0x1F) as usize) << 8 | frag_lo as usize) != 0 {
+        return (false, false);
+    }
+    // IPv4 first byte: version(4) | IHL(4) words; 20..=60 byte header.
+    let b = match ptr_at::<u8>(ctx, l3_off) {
+        // SAFETY: ptr_at verified one byte at l3_off is in bounds.
+        Ok(p) => unsafe { *p },
+        Err(_) => return (false, false),
+    };
+    let ihl = ((b & 0x0F) as usize) << 2;
+    if !(20..=60).contains(&ihl) {
+        return (false, false);
+    }
+    let l4proto = match ptr_at::<u8>(ctx, l3_off + 9) {
+        // SAFETY: ptr_at verified one byte at l3_off+9 is in bounds.
         Ok(p) => unsafe { *p },
         Err(_) => return (false, false),
     };
     match l4proto {
-        6 => match ptr_at::<u8>(ctx, l4_off + 13) {
+        6 => match ptr_at::<u8>(ctx, l3_off + ihl + 13) {
             // SAFETY: ptr_at verified the TCP flags byte is in bounds.
             Ok(p) => ((unsafe { *p } & 0x02) != 0, false),
             Err(_) => (false, false),

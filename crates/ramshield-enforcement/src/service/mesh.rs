@@ -60,15 +60,21 @@ impl MeshApplyReport {
     }
 }
 
-fn capture_mesh_recovery_snapshot(
+/// Capture a recovery boundary and CRDT image that are mutually consistent.
+///
+/// The checkpoint barrier is acquired (awaited, never `try_lock`) BEFORE either
+/// the durable LSN or the snapshot is read. Enforcement holds the same barrier
+/// across [WAL append + CRDT merge], so under the guard
+/// `snapshot == state after every mutation through boundary_lsn`.
+/// The guard is never held across an await after acquisition.
+async fn capture_mesh_recovery_snapshot(
     wal: &ramshield_storage::wal::Wal,
     shared: Option<&Arc<ramshield_storage::checkpoint_shared::CheckpointShared>>,
     blocklist: Option<&Arc<ramshield_mesh::aworset::AworsetBlocklist>>,
 ) -> Option<(u64, ramshield_mesh::aworset::AworsetSnapshot)> {
     let shared = shared?;
     let blocklist = blocklist?;
-    // Use try_lock to avoid blocking in recovery path; proceed without guard if contended.
-    let _guard = shared.barrier.try_lock();
+    let _guard = shared.barrier.lock().await;
     Some((wal.durable_lsn(), blocklist.export_snapshot()))
 }
 
@@ -77,13 +83,18 @@ impl EnforcementService {
     /// another origin dot is still live. WAL append, fsync and CRDT merge are
     /// kept inside the checkpoint barrier; the aggregate Store projection stays
     /// blocked, so a concurrent checkpoint remains consistent.
-    fn persist_and_merge_unblock_only(
+    async fn persist_and_merge_unblock_only(
         &mut self,
         delta: &ramshield_mesh::aworset::ClusterUnblockDelta,
     ) -> Result<(), EnforcementError> {
         let checkpoint_arc = self.checkpoint_shared.clone();
-        // try_lock keeps this sync-safe while still serialising against checkpoints when uncontended.
-        let _guard = checkpoint_arc.as_ref().map(|s| s.barrier.try_lock());
+        // The barrier is mandatory: WAL append + CRDT merge must be atomic
+        // with respect to checkpoint and recovery-snapshot capture. There is
+        // no await below this point, so the guard is never held across one.
+        let _guard = match checkpoint_arc.as_ref() {
+            Some(s) => Some(s.barrier.lock().await),
+            None => None,
+        };
         if let Some(wal) = self.wal.as_ref() {
             let ts_ns = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -165,12 +176,13 @@ impl EnforcementService {
                     peer,
                     peers: peer_inflight,
                 };
-                let capture_recovery = || {
+                let capture_recovery = async || {
                     capture_mesh_recovery_snapshot(
                         &peer_wal,
                         peer_checkpoint_shared.as_ref(),
                         peer_blocklist.as_ref(),
                     )
+                    .await
                 };
                 let next_cursor = async {
                     let latest_lsn = peer_wal.durable_lsn();
@@ -184,7 +196,7 @@ impl EnforcementService {
                         None => cursor < latest_lsn,
                     };
                     if history_gap {
-                        let Some((boundary_lsn, snapshot)) = capture_recovery() else {
+                        let Some((boundary_lsn, snapshot)) = capture_recovery().await else {
                             warn!(peer = %peer, "recovery snapshot capture unavailable; do not advance cursor");
                             return None;
                         };
@@ -211,7 +223,7 @@ impl EnforcementService {
                         }
                     };
                     if records.is_empty() {
-                        let Some((boundary_lsn, snapshot)) = capture_recovery() else {
+                        let Some((boundary_lsn, snapshot)) = capture_recovery().await else {
                             warn!(peer = %peer, "recovery snapshot capture unavailable; do not advance cursor");
                             return None;
                         };
@@ -221,7 +233,7 @@ impl EnforcementService {
                         return None;
                     }
                     if records[0].0 > cursor.saturating_add(1) {
-                        let Some((boundary_lsn, snapshot)) = capture_recovery() else {
+                        let Some((boundary_lsn, snapshot)) = capture_recovery().await else {
                             warn!(peer = %peer, "recovery snapshot capture unavailable; do not advance cursor");
                             return None;
                         };
@@ -673,7 +685,7 @@ impl EnforcementService {
         let still_blocked = mesh.would_be_blocked_after_unblock(&delta, now_ms);
         let locally_applied = self.mesh_applied_ips.contains(&delta.ip);
         if changed && (still_blocked || !locally_applied) {
-            return match self.persist_and_merge_unblock_only(&delta) {
+            return match self.persist_and_merge_unblock_only(&delta).await {
                 Ok(()) => (true, Ok(MeshApplyOutcome::Ignored)),
                 Err(error) => (false, Err(error)),
             };
@@ -908,7 +920,7 @@ mod wal_batch_integration_tests {
         let mut service = EnforcementService::new(
             store.clone(),
             Arc::new(Metrics::new()),
-            Box::new(StubXdpApplier),
+            Box::new(StubXdpApplier::<true>),
             Arc::new(AtomicBool::new(false)),
         )
         .with_wal(wal.clone())
@@ -1099,7 +1111,7 @@ mod wal_batch_integration_tests {
         let mut service = EnforcementService::new(
             Arc::new(Store::new(16)),
             Arc::new(Metrics::new()),
-            Box::new(StubXdpApplier),
+            Box::new(StubXdpApplier::<false>),
             Arc::new(AtomicBool::new(false)),
         )
         .with_wal(wal.clone())

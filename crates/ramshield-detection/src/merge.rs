@@ -60,7 +60,7 @@ impl DetectionEngine {
             |rec| {
                 let was_blocked = matches!(rec.block_state, BlockState::Blocked { .. });
                 rec.request_count = rec.request_count.saturating_add(ip_agg.count as u64);
-                rec.last_seen_ns = ip_agg.last_ts_ns;
+                rec.last_seen_ns = rec.last_seen_ns.max(ip_agg.last_ts_ns);
                 rec.bytes_in = rec.bytes_in.saturating_add(ip_agg.bytes);
                 for i in 0..5 {
                     rec.status_dist[i] = rec.status_dist[i].saturating_add(ip_agg.status_dist[i]);

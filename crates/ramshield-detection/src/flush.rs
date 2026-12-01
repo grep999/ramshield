@@ -201,7 +201,7 @@ impl DetectionEngine {
                 let bloom_hit = self.bloom.load().contains_hashed(a, b);
                 if !bloom_hit {
                     cold_skipped += 1;
-                    cold_skipped_events += agg.count;
+                    cold_skipped_events = cold_skipped_events.saturating_add(agg.count);
                     trace!(
                         ip = %ip,
                         events = agg.count,
@@ -242,7 +242,7 @@ impl DetectionEngine {
                     );
                 }
                 cold_skipped += 1;
-                cold_skipped_events += agg.count;
+                cold_skipped_events = cold_skipped_events.saturating_add(agg.count);
                 continue;
             }
             // Note: we do NOT skip already-blocked IPs here. The pulse-wave
@@ -252,7 +252,7 @@ impl DetectionEngine {
             // by (ip, reason), so duplicate emits just refresh the TTL.
 
             promoted += 1;
-            promoted_events += agg.count;
+            promoted_events = promoted_events.saturating_add(agg.count);
             // Patch A: the bloom is an advisory revisit cache over PROMOTED
             // IPs. Recording here (after merge_record succeeded) means a
             // promote-without-block host — the common case — is still

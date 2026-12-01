@@ -80,7 +80,7 @@ async fn enforcement_wal_replay_roundtrip() {
     let svc = ramshield_enforcement::EnforcementService::new(
         store.clone(),
         metrics,
-        Box::new(ramshield_enforcement::StubXdpApplier),
+        Box::new(ramshield_enforcement::StubXdpApplier::<false>),
         Arc::new(AtomicBool::new(false)),
     )
     .with_wal(wal);

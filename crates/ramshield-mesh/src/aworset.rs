@@ -55,6 +55,13 @@ pub struct AworsetSnapshot {
     /// Missing in legacy checkpoints, where the old behavior is retained.
     #[serde(default)]
     pub tombstone_epochs: Vec<((IpAddr, u32, Uuid), u64)>,
+    /// Per-peer acknowledgment baseline at removal time. The global
+    /// `tombstone_epochs` watermark is the max of these; a peer only needs
+    /// to ack past its OWN baseline (F-005). Missing in legacy checkpoints.
+    // ponytail: nested legacy-serde shape; alias it if a third use appears
+    #[allow(clippy::type_complexity)]
+    #[serde(default)]
+    pub tombstone_peer_epochs: Vec<((IpAddr, u32, Uuid), Vec<(u32, u64)>)>,
 }
 
 impl AworsetSnapshot {
@@ -109,19 +116,17 @@ pub struct Element {
     pub removed: bool,
 }
 
-/// A recorded removal (tombstone) together with the peer-acknowledgment
-/// watermark that was current when the removal was first observed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A recorded removal (tombstone) together with the per-peer acknowledgment
+/// baselines that were current when the removal was first observed.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TombstoneState {
     /// The removed dot's counter: the causal high-water mark of the removal.
     counter: u64,
-    /// The peer acknowledgment epoch observed when the removal was recorded.
-    ///
-    /// A removal may only be collected once every declared peer has
-    /// acknowledged *past* this watermark, i.e. has acknowledged at least once
-    /// since the removal existed. Acknowledgment epochs count acknowledgments,
-    /// so they must never be compared against a dot counter.
-    created_at_epoch: u64,
+    /// Peer acknowledgment epoch per peer at removal time. A removal may only
+    /// be collected once every declared peer has acknowledged *past its own*
+    /// baseline. A global max watermark (F-005) can never be passed by a peer
+    /// that was behind when the removal was recorded.
+    created_at_epochs: std::collections::BTreeMap<u32, u64>,
 }
 
 /// Operation identity is `(node_id, incarnation, counter)`. Each blocklist
@@ -431,7 +436,31 @@ impl AworsetBlocklist {
         let mut tombstone_epochs: Vec<_> = self
             .tombstones
             .iter()
-            .map(|entry| (*entry.key(), entry.value().created_at_epoch))
+            .map(|entry| {
+                let global = entry
+                    .value()
+                    .created_at_epochs
+                    .values()
+                    .copied()
+                    .max()
+                    .unwrap_or(0);
+                (*entry.key(), global)
+            })
+            .collect();
+        let mut tombstone_peer_epochs: Vec<_> = self
+            .tombstones
+            .iter()
+            .map(|entry| {
+                (
+                    *entry.key(),
+                    entry
+                        .value()
+                        .created_at_epochs
+                        .iter()
+                        .map(|(peer, epoch)| (*peer, *epoch))
+                        .collect(),
+                )
+            })
             .collect();
         blocks.sort_by_key(|delta| {
             (
@@ -450,10 +479,12 @@ impl AworsetBlocklist {
             )
         });
         tombstone_epochs.sort_by_key(|(key, _)| *key);
+        tombstone_peer_epochs.sort_by_key(|(key, _)| *key);
         AworsetSnapshot {
             blocks,
             unblocks,
             tombstone_epochs,
+            tombstone_peer_epochs,
         }
     }
 
@@ -465,11 +496,32 @@ impl AworsetBlocklist {
         // Serialize the watermark repair against concurrent merges.
         {
             let _mutation_guard = self.mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+            // Legacy snapshots carry only the global watermark. For keys that
+            // have per-peer baselines, applying the global max to every peer
+            // would re-break F-005 across restart.
+            let peer_baselines: std::collections::BTreeSet<_> = snapshot
+                .tombstone_peer_epochs
+                .iter()
+                .map(|(key, _)| *key)
+                .collect();
             for (key, epoch) in &snapshot.tombstone_epochs {
+                if peer_baselines.contains(key) {
+                    continue;
+                }
                 if let Some(mut tombstone) = self.tombstones.get_mut(key) {
                     // Never lower an existing watermark: restoring an older
                     // checkpoint must not make a newer removal collectable.
-                    tombstone.created_at_epoch = tombstone.created_at_epoch.max(*epoch);
+                    for baseline in tombstone.created_at_epochs.values_mut() {
+                        *baseline = (*baseline).max(*epoch);
+                    }
+                }
+            }
+            for (key, peers) in &snapshot.tombstone_peer_epochs {
+                if let Some(mut tombstone) = self.tombstones.get_mut(key) {
+                    for (peer, epoch) in peers {
+                        let baseline = tombstone.created_at_epochs.entry(*peer).or_insert(0);
+                        *baseline = (*baseline).max(*epoch);
+                    }
                 }
             }
         }
@@ -541,7 +593,7 @@ impl AworsetBlocklist {
             })
             .collect();
 
-        let created_at_epoch = self.current_ack_epoch();
+        let created_at_epochs = self.ack_baseline();
         for (key, counter) in expired {
             self.entries.remove(&key);
             self.tombstones
@@ -549,7 +601,7 @@ impl AworsetBlocklist {
                 .and_modify(|existing| existing.counter = existing.counter.max(counter))
                 .or_insert(TombstoneState {
                     counter,
-                    created_at_epoch,
+                    created_at_epochs: created_at_epochs.clone(),
                 });
         }
     }
@@ -581,7 +633,7 @@ impl AworsetBlocklist {
         self.hlc.tick(0, 0);
         let key = (delta.ip, delta.dot.node_id, delta.dot.incarnation);
         let mut changed = false;
-        let created_at_epoch = self.current_ack_epoch();
+        let created_at_epochs = self.ack_baseline();
         self.tombstones
             .entry(key)
             .and_modify(|existing| {
@@ -594,7 +646,7 @@ impl AworsetBlocklist {
                 changed = true;
                 TombstoneState {
                     counter: delta.dot.counter,
-                    created_at_epoch,
+                    created_at_epochs,
                 }
             });
         // ponytail: avoid let-chains; drop the DashMap guard before remove.
@@ -666,12 +718,13 @@ impl AworsetBlocklist {
     /// A newly recorded removal is stamped with this watermark. A removal may
     /// only be collected once every declared peer has acknowledged past it,
     /// i.e. has acknowledged at least once since the removal existed.
-    fn current_ack_epoch(&self) -> u64 {
+    /// Per-peer acknowledgment baselines at removal time (F-005). A peer only
+    /// has to ack past its own baseline, not the global maximum.
+    fn ack_baseline(&self) -> std::collections::BTreeMap<u32, u64> {
         self.peer_acks
             .iter()
-            .map(|entry| entry.value().epoch)
-            .max()
-            .unwrap_or(0)
+            .map(|entry| (*entry.key(), entry.value().epoch))
+            .collect()
     }
 
     /// Garbage collect tombstones that are safe to remove
@@ -754,7 +807,8 @@ impl AworsetBlocklist {
                     // The peer never acknowledged: keep the tombstone.
                     return true;
                 };
-                if epoch.epoch <= tombstone.created_at_epoch {
+                let baseline = tombstone.created_at_epochs.get(peer).copied().unwrap_or(0);
+                if epoch.epoch <= baseline {
                     // The peer has not acknowledged since the removal.
                     return true;
                 }
@@ -765,7 +819,12 @@ impl AworsetBlocklist {
                 let Some(epoch) = self.peer_acks.get(&owning_peer_id) else {
                     return true;
                 };
-                if epoch.epoch <= tombstone.created_at_epoch {
+                let baseline = tombstone
+                    .created_at_epochs
+                    .get(&owning_peer_id)
+                    .copied()
+                    .unwrap_or(0);
+                if epoch.epoch <= baseline {
                     return true;
                 }
             }
@@ -1157,7 +1216,7 @@ mod tests {
                 (tombstone_ip, 7, tombstone_incarnation),
                 TombstoneState {
                     counter: n as u64 + 1,
-                    created_at_epoch: 0,
+                    created_at_epochs: std::collections::BTreeMap::from([(2, 0)]),
                 },
             );
             expected_tombstones.insert(tombstone_ip);
@@ -1315,6 +1374,73 @@ mod tests {
             node1.tombstones.len(),
             0,
             "the removal may be collected once the owning peer acknowledged after it existed"
+        );
+    }
+
+    #[test]
+    fn tombstone_per_peer_baseline_survives_restart() {
+        // F-005: a global-max restore must not collapse per-peer baselines.
+        use std::net::Ipv4Addr;
+        let node1 = AworsetBlocklist::new(1);
+        let node2 = AworsetBlocklist::new(2);
+        node1.set_expected_peers([2, 3]);
+        for lsn in 1..=100 {
+            node1.peer_acknowledged(2, lsn);
+        }
+        node1.peer_acknowledged(3, 1);
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
+        let ban = node2.record_ban(ip, 60_000, 1);
+        assert!(node1.merge_delta(&ban));
+        assert_eq!(node1.record_unban(ip).len(), 1);
+
+        let snapshot = node1.export_snapshot();
+        let restarted = AworsetBlocklist::new(1);
+        restarted.set_expected_peers([2, 3]);
+        restarted.restore_snapshot(&snapshot);
+
+        // Epochs count acknowledgments and restart from 1 after recovery, so
+        // peer 2 must ack past its recorded baseline (100) again.
+        for lsn in 1..=101 {
+            restarted.peer_acknowledged(2, lsn);
+        }
+        for lsn in 1..=2 {
+            restarted.peer_acknowledged(3, lsn);
+        }
+        restarted.gc_tombstones();
+        assert_eq!(
+            restarted.tombstones.len(),
+            0,
+            "per-peer baseline must survive export/restore, not collapse to the global max"
+        );
+    }
+
+    #[test]
+    fn tombstone_gc_uses_per_peer_baseline_not_global_max() {
+        // F-005: peer 2 is far ahead when the removal is recorded; peer 3 is
+        // behind. Peer 3 acking once after the removal must collect it, even
+        // though its epoch never reaches peer 2's global watermark.
+        use std::net::Ipv4Addr;
+        let node1 = AworsetBlocklist::new(1);
+        let node2 = AworsetBlocklist::new(2);
+        node1.set_expected_peers([2, 3]);
+        for lsn in 1..=100 {
+            node1.peer_acknowledged(2, lsn);
+        }
+        node1.peer_acknowledged(3, 1);
+
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let ban_delta = node2.record_ban(ip, 60_000, 1);
+        assert!(node1.merge_delta(&ban_delta));
+        assert_eq!(node1.record_unban(ip).len(), 1);
+        assert_eq!(node1.tombstones.len(), 1);
+
+        node1.peer_acknowledged(2, 101);
+        node1.peer_acknowledged(3, 2);
+        node1.gc_tombstones();
+        assert_eq!(
+            node1.tombstones.len(),
+            0,
+            "a peer only needs to ack past its own removal-time baseline"
         );
     }
 
@@ -1756,7 +1882,7 @@ mod tests {
         assert_eq!(
             node.tombstones
                 .get(&(ip, ban.dot.node_id, ban.dot.incarnation))
-                .map(|tombstone| tombstone.created_at_epoch),
+                .and_then(|tombstone| tombstone.created_at_epochs.get(&2).copied()),
             Some(7),
         );
 
@@ -1781,7 +1907,7 @@ mod tests {
             restored
                 .tombstones
                 .get(&(ip, ban.dot.node_id, ban.dot.incarnation))
-                .map(|tombstone| tombstone.created_at_epoch),
+                .and_then(|tombstone| tombstone.created_at_epochs.get(&2).copied()),
             Some(7),
             "the removal epoch must survive restart"
         );

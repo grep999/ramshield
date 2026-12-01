@@ -283,7 +283,7 @@ impl EnforcementService {
                 .xdp
                 .apply_block(cmd.ip, cmd.decision_id, cmd.ttl_seconds),
         }
-        .map(|()| true)
+        .map(|()| self.xdp.kernel_projection_available())
         .unwrap_or_else(|e| {
             // Kernel/userspace divergence is real NOW: surface it
             // immediately, not at the next reconcile tick.
@@ -393,7 +393,7 @@ impl EnforcementService {
         // contain no await, so a std guard is safe here; XDP (step 3) stays
         // outside the barrier.
         let _ckpt_arc = self.checkpoint_shared.clone();
-        let mut _ckpt_guard = match _ckpt_arc.as_ref() {
+        let _ckpt_guard = match _ckpt_arc.as_ref() {
             Some(s) => Some(s.barrier.lock().await),
             None => None,
         };
@@ -414,139 +414,79 @@ impl EnforcementService {
         #[cfg(not(feature = "mesh"))]
         let wal_lsn = self.append_wal(&cmd)?;
 
-        // Local mesh provenance: persist CRDT dot to WAL before store mutation,
-        // so WAL failure does not lose the local node's CRDT history.
-        // This mirrors the durable-first pattern used for externally-sourced
-        // mesh mutations, applied in reverse for local operator decisions.
+        // Local mesh provenance: persist the CRDT mutation to the WAL before
+        // the store mutation, so a WAL failure does not lose the local node's
+        // CRDT history. A Block originates exactly one new dot; an Unblock
+        // originates NO new dot and journals the real tombstones of the dots
+        // currently observed for the IP (positive origin counters only).
+        // Every WAL failure is propagated: the barrier is held and no
+        // projection has been touched yet.
+        #[cfg(feature = "mesh")]
+        let mut local_unblock_deltas: Vec<ramshield_mesh::aworset::ClusterUnblockDelta> =
+            Vec::new();
         #[cfg(feature = "mesh")]
         if cmd.source != "mesh" && self.mesh_blocklist.is_some() && cmd.cidr.is_none() {
-            let (ttl_ms, tier) = if cmd.ttl_seconds > 0 {
-                (cmd.ttl_seconds.saturating_mul(1000), 2u8)
-            } else {
-                // TTL 0 means permanent block - not unblock. The permanent
-                // block must not be unblocked on peers, creating inconsistent
-                // enforcement. The dot is journaled with expires_at_ms = u64::MAX.
-                (u64::MAX, 0u8)
-            };
-            let pending_ban_delta = {
-                let mesh = self.mesh_blocklist.as_ref().unwrap_or_else(|| {
-                    unreachable!("mesh_blocklist is guaranteed is_some() in this branch")
-                });
-                mesh.prepare_ban(cmd.ip, ttl_ms, tier)
-            };
-            let unban_deltas = {
-                let mesh = self.mesh_blocklist.as_ref().unwrap_or_else(|| {
-                    unreachable!("mesh_blocklist is guaranteed is_some() in this branch")
-                });
-                if cmd.ttl_seconds == 0 {
-                    Some(mesh.prepare_unban(cmd.ip))
-                } else {
-                    None
-                }
-            };
+            let mesh = self.mesh_blocklist.clone().unwrap_or_else(|| {
+                unreachable!("mesh_blocklist is guaranteed is_some() in this branch")
+            });
+            match cmd.action {
+                EnforceAction::Block => {
+                    let (ttl_ms, tier) = if cmd.ttl_seconds > 0 {
+                        (cmd.ttl_seconds.saturating_mul(1000), 2u8)
+                    } else {
+                        // TTL 0 means permanent block. The dot is journaled
+                        // with expires_at_ms = u64::MAX.
+                        (u64::MAX, 0u8)
+                    };
+                    let pending_ban_delta = mesh.prepare_ban(cmd.ip, ttl_ms, tier);
+                    let mesh_mutation = PendingMeshMutation::Block {
+                        ip: cmd.ip,
+                        node_id: pending_ban_delta.dot.node_id,
+                        incarnation: pending_ban_delta.dot.incarnation,
+                        counter: pending_ban_delta.dot.counter,
+                        created_at_ms: pending_ban_delta.created_at_ms,
+                        expires_at_ms: Some(pending_ban_delta.expires_at_ms),
+                        tier: pending_ban_delta.tier,
+                    };
+                    // append_mesh_wal appends AND syncs before returning.
+                    self.append_mesh_wal(&mesh_mutation)?;
 
-            // Node ID and incarnation for local mesh decisions (source != "mesh").
-            let local_node_id = pending_ban_delta.dot.node_id;
-            let local_incarnation = pending_ban_delta.dot.incarnation;
-
-            // Mesh WAL for local unblocks (P1 fix): persist unblock mutation
-            // before CRDT merge so crash recovery leaves WAL authoritative for
-            // both block and unblock state.
-            #[cfg(feature = "mesh")]
-            if matches!(cmd.action, EnforceAction::Unblock)
-                && self.mesh_blocklist.is_some()
-                && cmd.cidr.is_none()
-                && cmd.source != "mesh"
-            {
-                let unblock_mutation = PendingMeshMutation::Unblock {
-                    ip: cmd.ip,
-                    node_id: local_node_id,
-                    incarnation: local_incarnation,
-                    counter: 0,
-                };
-                let _ = self.append_mesh_wal(&unblock_mutation);
-            }
-
-            // Step 1: Write MeshMutation WAL entry with origin dot, sync before
-            // CRDT merge so the log is authoritative (P1 fix - prevents WAL failure
-            // from leaving committed state without durable mesh provenance).
-            // Extract node_id/incarnation from the prepared dot (fields are private on AworsetBlocklist).
-            // These are now captured as local_node_id/local_incarnation earlier for WAL-unblock consistency.
-            let _ = (
-                pending_ban_delta.dot.node_id,
-                pending_ban_delta.dot.incarnation,
-            );
-            let mesh_mutation = PendingMeshMutation::Block {
-                ip: cmd.ip,
-                node_id: local_node_id,
-                incarnation: local_incarnation,
-                counter: pending_ban_delta.dot.counter,
-                created_at_ms: pending_ban_delta.created_at_ms,
-                expires_at_ms: Some(pending_ban_delta.expires_at_ms),
-                tier: pending_ban_delta.tier,
-            };
-            let lsn = self.append_mesh_wal(&mesh_mutation)?;
-            // Belt-and-suspenders sync: the comment in append_mesh_wal already
-            // warns that a second fsync is cheap under SyncEach.
-            if let Some(lsn) = lsn {
-                if let Some(w) = self.wal.as_mut() {
-                    let _ = w.sync();
-                }
-                self.last_wal_lsn = Some(lsn);
-            }
-
-            // Step 2: Merge CRDT delta after WAL durability so recovery can
-            // reconstruct the local node's CRDT history from the WAL.
-            if matches!(cmd.action, EnforceAction::Block) {
-                let mesh = self.mesh_blocklist.as_ref().unwrap_or_else(|| {
-                    unreachable!("mesh_blocklist is guaranteed is_some() in this branch")
-                });
-                mesh.merge_delta(&pending_ban_delta);
-                // Broadcast to peers if a mesh handle is configured.
-                // Spawn as fire-and-forget — drop guard before .await so future
-                // remains Send-compatible for tokio::spawn in boot_pipeline.
-                if let Some(handle) = &self.mesh_handle {
-                    let handle = handle.clone();
-                    let _g = _ckpt_guard.take(); // drop guard before .await
-                    tokio::spawn(async move {
-                        handle
-                            .broadcast(ramshield_mesh::MeshMessage::Block(pending_ban_delta))
-                            .await
-                    });
-                }
-            } else if matches!(cmd.action, EnforceAction::Unblock) {
-                // Unblock path: merge tombstone deltas and broadcast.
-                let mesh = self.mesh_blocklist.as_ref().unwrap_or_else(|| {
-                    unreachable!("mesh_blocklist is guaranteed is_some() in this branch")
-                });
-                if let Some(ref deltas) = unban_deltas {
-                    for delta in deltas {
-                        mesh.merge_unblock_delta(delta);
-                    }
+                    // Merge only after WAL durability so recovery can
+                    // reconstruct the local node's CRDT history.
+                    mesh.merge_delta(&pending_ban_delta);
+                    // Broadcast is fire-and-forget; the spawned future does not
+                    // capture the barrier guard, which stays held until the
+                    // Store mutation below has completed.
                     if let Some(handle) = &self.mesh_handle {
                         let handle = handle.clone();
-                        let delta = deltas.last().cloned().unwrap_or(
-                            ramshield_mesh::aworset::ClusterUnblockDelta {
-                                ip: cmd.ip,
-                                dot: ramshield_mesh::aworset::ClusterDot {
-                                    node_id: local_node_id,
-                                    incarnation: local_incarnation,
-                                    counter: 0,
-                                },
-                            },
-                        );
-                        let _g = _ckpt_guard.take(); // drop guard before .await
                         tokio::spawn(async move {
                             handle
-                                .broadcast(ramshield_mesh::MeshMessage::Unblock(delta))
+                                .broadcast(ramshield_mesh::MeshMessage::Block(pending_ban_delta))
                                 .await
                         });
                     }
                 }
+                EnforceAction::Unblock => {
+                    // Tombstones come from the dots actually observed. Never
+                    // allocate a new block dot for an unblock.
+                    let deltas = mesh.prepare_unban(cmd.ip);
+                    for delta in &deltas {
+                        let unblock_mutation = PendingMeshMutation::Unblock {
+                            ip: delta.ip,
+                            node_id: delta.dot.node_id,
+                            incarnation: delta.dot.incarnation,
+                            counter: delta.dot.counter,
+                        };
+                        self.append_mesh_wal(&unblock_mutation)?;
+                    }
+                    for delta in &deltas {
+                        mesh.merge_unblock_delta(delta);
+                    }
+                    // Broadcast happens after the Store mutation, in the
+                    // Unblock arm below, for the complete tombstone set.
+                    local_unblock_deltas = deltas;
+                }
             }
-
-            // WAL for this local decision already appended above at Step 1.
-            // Regular WAL entry was written before store mutation; durability tracked by wal_lsn.
         }
 
         // Once the event is durable, publish the exact same operation into the
@@ -650,11 +590,12 @@ impl EnforcementService {
                     // live unblock activity. A CIDR unblock is NOT an IP unban.
                     #[cfg(feature = "mesh")]
                     {
-                        if let Some(mesh) = &self.mesh_blocklist {
+                        if self.mesh_blocklist.is_some() {
                             if cmd.source != "mesh" {
                                 // A local/operator unblock originates its own
                                 // tombstone and publishes it to the peers.
-                                pending_unban_deltas = mesh.record_unban(cmd.ip);
+                                // (already journaled and merged under the barrier).
+                                pending_unban_deltas = std::mem::take(&mut local_unblock_deltas);
                             }
                             // An incoming mesh tombstone was already merged with
                             // its origin dot and must not be re-originated here.
@@ -705,7 +646,7 @@ impl EnforcementService {
                     Some(network) => self.xdp.apply_cidr_unblock(network, cmd.decision_id),
                     None => self.xdp.apply_unblock(cmd.ip, cmd.decision_id),
                 }
-                .map(|()| true)
+                .map(|()| self.xdp.kernel_projection_available())
                 .unwrap_or_else(|e| {
                     self.metrics.mark_xdp_projection_stale();
                     warn!(ip=%cmd.ip, cidr=?cmd.cidr, "XDP unblock failed: {}", e);

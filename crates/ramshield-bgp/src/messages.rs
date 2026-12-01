@@ -267,6 +267,12 @@ fn validate_path_attrs(buf: &[u8]) -> Result<()> {
             pos += 2;
             len
         } else {
+            if buf.len() - pos < 1 {
+                return Err(BgpError::TooShort {
+                    expected: pos + 1,
+                    got: buf.len(),
+                });
+            }
             let len = buf[pos] as usize;
             pos += 1;
             len
@@ -551,6 +557,17 @@ mod update_tests {
         let mut body = update_body(&[24, 10, 0, 0], &[0x40, 1, 1, 0]);
         body.push(0);
         assert!(validate_update_body(&body).is_err());
+    }
+
+    #[test]
+    fn truncated_attribute_length_byte_is_rejected_not_panics() {
+        // F-024: flags+type present, length byte missing. Must be TooShort,
+        // never an index panic (panic=abort kills the daemon).
+        let body = update_body(&[], &[0x40, 0x01]);
+        assert!(matches!(
+            validate_update_body(&body),
+            Err(BgpError::TooShort { .. })
+        ));
     }
 
     #[test]

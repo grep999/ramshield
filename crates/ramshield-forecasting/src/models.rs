@@ -66,11 +66,7 @@ impl EwmAVar {
         self.ewma += self.alpha * diff;
         self.var_ewma = (1.0 - self.alpha) * (self.var_ewma + self.alpha * diff * diff);
         let sigma = self.var_ewma.sqrt();
-        if sigma < 1e-9 {
-            0.0
-        } else {
-            diff.abs() / sigma
-        }
+        if sigma < 1e-9 { 0.0 } else { diff / sigma }
     }
 
     #[cfg(test)]

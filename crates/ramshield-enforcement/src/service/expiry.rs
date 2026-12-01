@@ -86,6 +86,27 @@ impl EnforcementService {
         }
     }
 
+    /// Remaining-TTL hints for XDP reconciliation, keyed by blocked IP.
+    ///
+    /// `Store::block_ip` deliberately clears the Store's passive expiry (the
+    /// enforcement actor is the authority on block lifetime), so
+    /// `Store::get_blocked_with_ttl` reports `None` for finite blocks. Used
+    /// alone, a reconcile would re-insert a missing finite block into the
+    /// kernel map as PERMANENT. The actor's own deadline ring is therefore
+    /// overlaid: an IP with a scheduled expiration keeps its remaining
+    /// lifetime (at least 1s); only an IP with no scheduled expiration is
+    /// treated as permanent.
+    pub(crate) fn expected_block_ttls(&self) -> std::collections::HashMap<IpAddr, Option<u64>> {
+        let mut ttls = self.store.get_blocked_with_ttl();
+        let now_ts = self.epoch.elapsed().as_secs();
+        for (ip, ttl) in ttls.iter_mut() {
+            if let Some(&(bucket, _)) = self.expirations.get(ip) {
+                *ttl = Some(bucket.saturating_sub(now_ts).max(1));
+            }
+        }
+        ttls
+    }
+
     /// Bucket for a deadline: ceil to whole seconds from epoch, so a bucket
     /// only drains when the exact deadline has passed (never early).
     pub(crate) fn bucket_of(&self, at: Instant) -> u64 {

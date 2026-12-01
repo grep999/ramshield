@@ -74,11 +74,14 @@ impl Forecaster {
         }
     }
 
-    pub async fn run(self: Arc<Self>) {
+    pub async fn run(self: Arc<Self>, shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>) {
         let mut t1 = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
             tokio::select! {
-            _ = t1.tick() => { self.tick_hw().await; }
+            _ = t1.tick() => {
+                if shutdown.load(std::sync::atomic::Ordering::Relaxed) { return; }
+                self.tick_hw().await;
+            }
             }
         }
     }
@@ -89,7 +92,7 @@ impl Forecaster {
         let n = traffic.unique_ips_window.load(Ordering::Relaxed);
 
         // ── Signal extraction ────────────────────────────────────────────────
-        let (z, f) = {
+        let (z_signed, f) = {
             let mut hw = self.hw.lock().await;
             let f = hw.update(rps);
             let residual = rps - f;
@@ -100,11 +103,14 @@ impl Forecaster {
             if evicted {
                 self.metrics.inc_forecast_samples_dropped();
             }
-            self.metrics.set_forecast_hw(rps, z, f);
+            self.metrics.set_forecast_hw(rps, z.abs(), f);
             (z, f)
         };
+        // CUSUM is two-sided: it needs the signed residual. Magnitude-based
+        // consumers (metrics, Bayesian likelihoods, spot alarms) use abs.
+        let z = z_signed.abs();
 
-        let cusum_alarm = self.cusum.lock().await.update(z);
+        let cusum_alarm = self.cusum.lock().await.update(z_signed);
 
         // ── Threat: drain sample + aggregate ─────────────────────────────────
         // P0 fix: the drained sample is passed to preemptive_block below.

@@ -117,18 +117,23 @@ impl Store {
     /// Used by XDP reconcile to preserve original TTLs on re-insert.
     pub fn get_blocked_with_ttl(&self) -> std::collections::HashMap<IpAddr, Option<u64>> {
         let now = Instant::now();
-        self.blocked_set
-            .iter()
-            .filter_map(|e| {
-                let key = e.key();
+        // Lock order: every writer takes the `inner` shard lock FIRST and then
+        // mutates `blocked_set`. Holding a `blocked_set` iterator guard while
+        // reading `inner` would invert that order and can deadlock against a
+        // concurrent block/unblock on the same key. Snapshot the keys (all
+        // `blocked_set` guards are released), then consult `inner`.
+        let keys: Vec<IpAddr> = self.blocked_set.iter().map(|e| *e.key()).collect();
+        keys.into_iter()
+            .filter_map(|key| {
                 // blocked_set is kept in lockstep with inner under the shard
-                // lock; a missing entry is a bookkeeping bug, not a reason to
-                // abort the daemon — skip it (caller treats absence as no TTL hint).
-                let entry = self.inner.get(key)?;
+                // lock; a key that left `inner` since the snapshot (or a
+                // bookkeeping gap) is skipped — the caller treats absence as
+                // no TTL hint.
+                let entry = self.inner.get(&key)?;
                 let remaining_secs = entry.expires_at.map(|expires_at| {
                     expires_at.saturating_duration_since(now).as_secs().max(1) // At least 1 second if not yet expired
                 });
-                Some((*key, remaining_secs))
+                Some((key, remaining_secs))
             })
             .collect()
     }

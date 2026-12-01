@@ -35,7 +35,7 @@ impl DetectionEngine {
             // first event, never from flush scheduling.
             if self.pre_aggs.is_empty() {
                 self.pre_aggs_batch_start_ns
-                    .compare_exchange(0, now_ns(), Ordering::Relaxed, Ordering::Relaxed)
+                    .compare_exchange(0, mono_ns(), Ordering::Relaxed, Ordering::Relaxed)
                     .ok();
             }
             // The shared map is full and this is a new key: flush to make
@@ -69,7 +69,7 @@ impl DetectionEngine {
     pub(crate) fn absorb_shared(&self, ev: ConnectionEvent) {
         if self.pre_aggs.is_empty() {
             self.pre_aggs_batch_start_ns
-                .compare_exchange(0, now_ns(), Ordering::Relaxed, Ordering::Relaxed)
+                .compare_exchange(0, mono_ns(), Ordering::Relaxed, Ordering::Relaxed)
                 .ok();
         }
         self.pre_aggs
@@ -84,7 +84,7 @@ impl DetectionEngine {
 
     pub(crate) fn pre_aggs_needs_flush_due_to_timeout(&self, interval_ms: u64) -> bool {
         let last_flush = self.last_pre_aggs_flush_ns.load(Ordering::Relaxed);
-        now_ns().saturating_sub(last_flush) >= interval_ms * 1_000_000
+        mono_ns().saturating_sub(last_flush) >= interval_ms * 1_000_000
     }
 
     pub(crate) fn flush_pre_aggs_to_store(&self) {
@@ -116,7 +116,7 @@ impl DetectionEngine {
     /// walk, so the map cannot be refilled while it is drained and the walk
     /// is a consistent cut of the shared aggregate map.
     fn flush_pre_aggs_locked(&self) {
-        let now = now_ns();
+        let now = mono_ns();
         // Every attempt advances the TIMEOUT SCHEDULER so idle workers don't
         // spin the trigger; the rate window is measured independently below.
         let prev = self.last_pre_aggs_flush_ns.swap(now, Ordering::Relaxed);

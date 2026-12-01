@@ -235,6 +235,22 @@ impl Config {
             if self.autonomous.window_ms == 0 || self.autonomous.window_ms > 1000 {
                 anyhow::bail!("autonomous.window_ms must be between 1 and 1000");
             }
+            // The kernel budget is an integer packet count per window. A
+            // configured pps whose window product is < 1 packet would be
+            // silently rounded up to 1 (a 1000x rate inflation at 1ms).
+            for (name, pps) in [
+                ("syn_pps_per_cpu", self.autonomous.syn_pps_per_cpu),
+                ("udp_pps_per_cpu", self.autonomous.udp_pps_per_cpu),
+                ("packet_pps_per_cpu", self.autonomous.packet_pps_per_cpu),
+            ] {
+                if pps != 0 && u128::from(pps) * u128::from(self.autonomous.window_ms) < 1000 {
+                    anyhow::bail!(
+                        "autonomous.{name}={pps} is not representable with window_ms={} (needs >= {} pps)",
+                        self.autonomous.window_ms,
+                        (1000u64).div_ceil(self.autonomous.window_ms)
+                    );
+                }
+            }
             if self.autonomous.syn_pps_per_cpu == 0
                 && self.autonomous.udp_pps_per_cpu == 0
                 && self.autonomous.packet_pps_per_cpu == 0

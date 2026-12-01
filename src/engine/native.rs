@@ -1179,6 +1179,17 @@ fn parse_ipv4(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, b
     if ihl < 20 || frame.len() < off + ihl {
         return None;
     }
+    // F-020: transport parsing is bounded by the DECLARED L3 length, not the
+    // captured frame. Ethernet padding beyond total_len must never be read as
+    // transport header. A total_len shorter than the header is malformed.
+    let total_len = u16::from_be_bytes([frame[off + 2], frame[off + 3]]) as usize;
+    let declared = total_len >= ihl;
+    let end = if declared {
+        off.saturating_add(total_len).min(frame.len())
+    } else {
+        frame.len()
+    };
+    let frame = &frame[..end];
     let flags_frag = u16::from_be_bytes([frame[off + 6], frame[off + 7]]);
     let fragmented = (flags_frag & 0x1fff) != 0 || (flags_frag & 0x2000) != 0;
     let proto = frame[off + 9];
@@ -1191,6 +1202,10 @@ fn parse_ipv4(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, b
     let l4 = off + ihl;
     if fragmented {
         return Some((std::net::IpAddr::V4(ip), proto, false, true, false));
+    }
+    if !declared {
+        // Malformed L3 length: never read transport from captured padding.
+        return Some((std::net::IpAddr::V4(ip), proto, false, false, false));
     }
 
     // Native telemetry follows the same common overlay subset as XDP: IP-in-IP,
@@ -1276,6 +1291,17 @@ fn parse_ipv6(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, b
     }
     let mut b = [0u8; 16];
     b.copy_from_slice(&frame[off + 8..off + 24]);
+    // F-020: bound transport parsing by the declared payload length. A zero
+    // payload length (jumbo is not negotiated here) yields an empty L4 region.
+    let payload_len = u16::from_be_bytes([frame[off + 4], frame[off + 5]]) as usize;
+    let end = off
+        .saturating_add(40)
+        .saturating_add(payload_len)
+        .min(frame.len());
+    if end < off + 40 {
+        return None;
+    }
+    let frame = &frame[..end];
     let mut next = frame[off + 6];
     let mut cursor = off + 40;
     let mut fragmented = false;
@@ -1739,6 +1765,43 @@ mod tests {
         assert!(syn);
         assert!(!fragmented);
         assert!(!overlay);
+    }
+
+    #[test]
+    fn ipv4_padding_beyond_total_len_is_not_transport() {
+        // F-020: declared total_len=20 (header only); the trailing bytes are
+        // Ethernet padding that must not be parsed as a TCP SYN header.
+        let mut ip = vec![0u8; 40];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&(20u16).to_be_bytes());
+        ip[9] = 6;
+        ip[12..16].copy_from_slice(&[198, 51, 100, 7]);
+        ip[16..20].copy_from_slice(&[192, 0, 2, 10]);
+        ip[20..22].copy_from_slice(&(40000u16).to_be_bytes());
+        ip[22..24].copy_from_slice(&(443u16).to_be_bytes());
+        ip[32] = 0x50;
+        ip[33] = 0x02;
+        let frame = eth(0x0800, &ip);
+        let (_, proto, syn, _, _) = parse_l3(&frame).unwrap();
+        assert_eq!(proto, 6);
+        assert!(!syn, "padding after total_len must not set SYN");
+    }
+
+    #[test]
+    fn ipv6_zero_payload_length_bounds_transport() {
+        // F-020: payload_len=0; trailing bytes are not the IPv6 payload.
+        let mut ip = vec![0u8; 56];
+        ip[0] = 0x60;
+        ip[4..6].copy_from_slice(&(0u16).to_be_bytes());
+        ip[6] = 6;
+        ip[8..24].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        ip[40..42].copy_from_slice(&(40000u16).to_be_bytes());
+        ip[42..44].copy_from_slice(&(443u16).to_be_bytes());
+        ip[52] = 0x02;
+        let frame = eth(0x86dd, &ip);
+        let (_, proto, syn, _, _) = parse_l3(&frame).unwrap();
+        assert_eq!(proto, 6);
+        assert!(!syn, "bytes beyond payload_len must not set SYN");
     }
 
     /// Manual synthetic baseline for the native packet-to-event path. This

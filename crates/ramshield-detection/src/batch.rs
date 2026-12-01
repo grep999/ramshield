@@ -57,6 +57,10 @@ impl IpAgg {
         if self.count == 1 {
             self.first_ts_ns = ev.timestamp_ns;
             self.proto_fp = ev.proto_fingerprint;
+        } else {
+            // Producers/workers do not guarantee timestamp order. Keep the
+            // window monotonic so rate spans cannot collapse to zero.
+            self.first_ts_ns = self.first_ts_ns.min(ev.timestamp_ns);
         }
         if let Some(l7) = ev.l7 {
             self.l7_count = self.l7_count.saturating_add(1);
@@ -106,7 +110,7 @@ impl IpAgg {
                 }
             }
         }
-        self.last_ts_ns = ev.timestamp_ns;
+        self.last_ts_ns = self.last_ts_ns.max(ev.timestamp_ns);
     }
 
     /// Consolidate another aggregate for the SAME IP (worker-local buffer

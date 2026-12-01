@@ -83,6 +83,12 @@ pub trait XdpApplier: Send + Sync {
     fn counters(&mut self) -> Result<[u64; 4], EnforcementError> {
         Ok([0; 4])
     }
+    /// True only when this applier programs a real kernel dataplane. The stub
+    /// and test fixtures keep the default `false` so `xdp_applied` never
+    /// claims kernel enforcement that did not happen.
+    fn kernel_projection_available(&self) -> bool {
+        false
+    }
 }
 
 /// One kernel→userspace drop notification from the XDP EVENTS ringbuf.
@@ -95,10 +101,12 @@ pub struct XdpDropEvent {
     pub slot: u8,
 }
 
-pub struct StubXdpApplier;
+/// Test/no-op applier. `AVAILABLE` distinguishes "XDP disabled" (default,
+/// reports no kernel projection) from a test that models a working kernel.
+pub struct StubXdpApplier<const AVAILABLE: bool = false>;
 
 #[async_trait::async_trait]
-impl XdpApplier for StubXdpApplier {
+impl<const AVAILABLE: bool> XdpApplier for StubXdpApplier<AVAILABLE> {
     fn apply_block(
         &mut self,
         ip: IpAddr,
@@ -137,5 +145,9 @@ impl XdpApplier for StubXdpApplier {
             pending_unblocks: Vec::new(),
             evicted_count: 0,
         })
+    }
+
+    fn kernel_projection_available(&self) -> bool {
+        AVAILABLE
     }
 }

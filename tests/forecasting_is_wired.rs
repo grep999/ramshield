@@ -29,7 +29,7 @@ fn the_daemon_constructs_the_forecaster() {
          never runs"
     );
     assert!(
-        boot.contains("forecaster.run().await"),
+        boot.contains("forecaster.run(shutdown).await"),
         "the forecaster must be run"
     );
     assert!(

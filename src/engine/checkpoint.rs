@@ -58,6 +58,21 @@ pub fn write_snapshot(dir: &str, snap: &CheckpointSnapshot, lsn: u64) -> Result<
     let path = snapshot_path(dir, lsn);
     let tmp = format!("{path}.tmp");
     let json = serde_json::to_vec(snap).map_err(|e| RsError::Serde(e.to_string()))?;
+    // The loader refuses anything larger than MAX_SNAPSHOT_BYTES. A snapshot
+    // that cannot be loaded must never be committed: the caller would advance
+    // the checkpoint and let the WAL history it depends on be pruned, leaving
+    // nothing recoverable. Refuse BEFORE touching the filesystem; the caller
+    // then skips `finish_checkpoint` and the WAL is retained.
+    if json.len() as u64 > MAX_SNAPSHOT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "checkpoint snapshot is {} bytes, exceeding the loadable limit of {MAX_SNAPSHOT_BYTES}; checkpoint not committed",
+                json.len()
+            ),
+        )
+        .into());
+    }
     {
         let mut f = OpenOptions::new()
             .create(true)

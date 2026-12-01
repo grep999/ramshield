@@ -528,6 +528,17 @@ async fn login_submit(
     } else {
         None
     };
+    // F-013: requests admitted before the threshold queued on the semaphore
+    // must not verify passwords after the lockout trips. Recheck under the
+    // permit; the loser returns 429 without burning Argon2 CPU.
+    if auth.is_locked(ip) {
+        warn!(
+            "dashboard login locked out from {ip} ({}+ failures)",
+            auth.max_login_attempts
+        );
+        auth.metrics.inc_auth_lockout();
+        return (StatusCode::TOO_MANY_REQUESTS, "locked").into_response();
+    }
     // Qual metric: time the Argon2 verify to surface overload (auth_verification_wait_ms).
     let verify_start = Instant::now();
     // Capture a consistent (generation, password_hash) snapshot under the

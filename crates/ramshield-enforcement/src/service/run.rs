@@ -6,7 +6,7 @@ impl EnforcementService {
         let expected = self.store.get_all_blocked_ips();
         let expected_cidrs: Vec<IpNetwork> =
             self.store.active_cidrs.iter().map(|e| *e.key()).collect();
-        let expected_ttl = self.store.get_blocked_with_ttl();
+        let expected_ttl = self.expected_block_ttls();
         // Remaining CIDR TTLs so reconcile preserves them instead of PERMANENT.
         let cidr_ttl: std::collections::HashMap<IpNetwork, Option<u64>> = self
             .cidr_expirations
@@ -81,7 +81,7 @@ impl EnforcementService {
                     if reconcile_ticks.is_multiple_of(RECONCILE_EVERY_TICKS) {
                         let expected = self.store.get_all_blocked_ips();
                         let expected_cidrs: Vec<IpNetwork> = self.store.active_cidrs.iter().map(|e| *e.key()).collect();
-                        let expected_ttl = self.store.get_blocked_with_ttl();
+                        let expected_ttl = self.expected_block_ttls();
                         let cidr_ttl: std::collections::HashMap<IpNetwork, Option<u64>> = self
                             .cidr_expirations
                             .iter()

@@ -1289,7 +1289,7 @@ fn partial_install_failure_does_not_commit_failed_ip() {
 #[test]
 fn stub_xdp_is_explicit_no_kernel_side_effects() {
     // --no-xdp / unsupported env: Stub accepts calls but never tracks state.
-    let mut s = StubXdpApplier;
+    let mut s = StubXdpApplier::<false>;
     let ip = ip([8, 8, 8, 8]);
     s.apply_block(ip, Uuid::nil(), 10).unwrap();
     let st = s

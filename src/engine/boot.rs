@@ -1,5 +1,22 @@
 use super::*;
 
+/// A snapshot is usable only when its embedded boundary equals the manifest
+/// boundary. WAL replay starts after the manifest LSN, so a mismatch would
+/// silently skip (or double-apply) the gap.
+fn snapshot_lsn_matches(snap: &super::checkpoint::CheckpointSnapshot, manifest_lsn: u64) -> bool {
+    snap.lsn == manifest_lsn
+}
+
+/// Oldest WAL LSN required for a complete history. With a snapshot the tail
+/// starts after it; without one, replay needs the full history from LSN 1.
+fn required_wal_oldest(snapshot_used: bool, snap_lsn: u64) -> u64 {
+    if snapshot_used {
+        snap_lsn.saturating_add(1)
+    } else {
+        1
+    }
+}
+
 /// Capability preflight for the XDP path.
 ///
 /// BPF map creation fails with EPERM (surfaced by aya as "failed to create
@@ -235,7 +252,7 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
                             "XDP configured and allow_inband_fallback=false — attach failed",
                         ));
                     }
-                    Box::new(StubXdpApplier)
+                    Box::new(StubXdpApplier::<false>)
                 }
             }
         }
@@ -247,10 +264,10 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
                     "XDP configured and allow_inband_fallback=false — binary has no xdp feature",
                 ));
             }
-            Box::new(StubXdpApplier)
+            Box::new(StubXdpApplier::<false>)
         }
     } else {
-        Box::new(StubXdpApplier)
+        Box::new(StubXdpApplier::<false>)
     };
     #[cfg(feature = "mesh")]
     let mesh_blocklist = if cfg_snapshot.mesh.enabled {
@@ -373,6 +390,14 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
                 let snapshot_used = if snap_lsn > 0 {
                     let snap_path = snapshot_path(&cfg_snapshot.wal.dir, snap_lsn);
                     match load_snapshot(&snap_path) {
+                        Ok(Some(snap)) if !snapshot_lsn_matches(&snap, snap_lsn) => {
+                            tracing::warn!(
+                                "snapshot LSN {} does not match manifest snap_lsn={} — full WAL replay",
+                                snap.lsn,
+                                snap_lsn
+                            );
+                            false
+                        }
                         Ok(Some(snap)) => {
                             info!(
                                 "Checkpoint snapshot found (snap_lsn={}) — replaying tail only",
@@ -410,6 +435,31 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
                     false
                 };
 
+                // Fail closed when the checkpoint image is unusable AND the WAL
+                // history it replaced has been pruned. Falling back to a "full"
+                // replay in that state silently drops every block that existed
+                // before the checkpoint (they become unblocked after restart).
+                // History is intact only when the oldest retained LSN is <= 1.
+                if !snapshot_used && snap_lsn > 0 {
+                    let oldest = wal.oldest_lsn();
+                    let history_pruned = match oldest {
+                        Some(lsn) => lsn > 1,
+                        None => true,
+                    };
+                    if history_pruned {
+                        if hard_wal {
+                            return Err(std::io::Error::other(format!(
+                                "checkpoint snapshot (snapshot_lsn={snap_lsn}) is unusable and WAL history is pruned (oldest_lsn={oldest:?}) — refusing to start with incomplete enforcement state"
+                            )));
+                        }
+                        tracing::error!(
+                            snapshot_lsn = snap_lsn,
+                            oldest_lsn = ?oldest,
+                            "checkpoint snapshot unusable and WAL history pruned; blocks that existed before the checkpoint are NOT restored (allow_volatile_fallback=true)"
+                        );
+                    }
+                }
+
                 // Older checkpoints lack mesh provenance. If retention has
                 // removed history and no CRDT seed exists, fail closed rather
                 // than start with an incomplete anti-entropy state.
@@ -445,13 +495,15 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
                 // Hard-WAL invariant (PATCH 9): snapshot present but the WAL
                 // history it relies on has been pruned → recovery would start
                 // from a hole. Fail closed under allow_volatile_fallback=false.
-                if snapshot_used
-                    && hard_wal
+                // Missing snapshot is worse: full replay needs history from 1.
+                let required_oldest = required_wal_oldest(snapshot_used, snap_lsn);
+                if hard_wal
+                    && snap_lsn > 0
                     && let Some(oldest) = wal.oldest_lsn()
-                    && oldest > snap_lsn + 1
+                    && oldest > required_oldest
                 {
                     return Err(std::io::Error::other(format!(
-                        "WAL history pruned past checkpoint boundary (snapshot_lsn={snap_lsn}, oldest_lsn={oldest}) — cannot reconstruct state (allow_volatile_fallback=false)"
+                        "WAL history pruned past recovery boundary (snapshot_lsn={snap_lsn}, snapshot_used={snapshot_used}, oldest_lsn={oldest}, required_oldest={required_oldest}) — cannot reconstruct state (allow_volatile_fallback=false)"
                     )));
                 }
                 // Seed-fold (PATCH 9): the tail fold STARTS from snapshot
@@ -640,8 +692,9 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
             engine.enforcement_tx.clone(),
             metrics.clone(),
         ));
+        let shutdown = engine.shutdown.clone();
         tokio::spawn(async move {
-            forecaster.run().await;
+            forecaster.run(shutdown).await;
         });
     }
     let event_tx = detection.event_sender();
@@ -860,4 +913,33 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
         tracing::warn!(error = %e, "failed to remove RamShield SYNPROXY ruleset during shutdown");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod recovery_boundary_tests {
+    use super::{required_wal_oldest, snapshot_lsn_matches};
+    use crate::engine::checkpoint::CheckpointSnapshot;
+
+    fn snap(lsn: u64) -> CheckpointSnapshot {
+        CheckpointSnapshot {
+            lsn,
+            ts_ns: 0,
+            blocked_ips: Vec::new(),
+            active_cidrs: Vec::new(),
+            #[cfg(feature = "mesh")]
+            mesh_state: None,
+        }
+    }
+
+    #[test]
+    fn snapshot_lsn_must_equal_manifest_boundary() {
+        assert!(snapshot_lsn_matches(&snap(1000), 1000));
+        assert!(!snapshot_lsn_matches(&snap(500), 1000));
+    }
+
+    #[test]
+    fn missing_snapshot_requires_full_history() {
+        assert_eq!(required_wal_oldest(false, 1000), 1);
+        assert_eq!(required_wal_oldest(true, 1000), 1001);
+    }
 }

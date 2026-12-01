@@ -32,7 +32,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, trace, warn};
 use uuid::Uuid;
@@ -59,7 +59,10 @@ fn subnet_counts_of(aggs: &[(IpAddr, IpAgg)]) -> HashMap<SubnetKey, (u32, Vec<Ip
     for (ip, agg) in aggs {
         if let Some(sk) = subnet_key_u128(*ip) {
             let e = subnets.entry(sk).or_insert((0, Vec::new()));
-            e.0 += agg.count;
+            // Per-IP counts already saturate at u32::MAX, so the sum of two
+            // IPs can exceed it. Overflow checks + panic=abort in release make
+            // an unchecked `+=` a remotely triggerable daemon abort.
+            e.0 = e.0.saturating_add(agg.count);
             e.1.push(*ip);
         }
     }
@@ -273,14 +276,18 @@ impl DetectionEngine {
         self.event_rx.len()
     }
 
-    /// F9: returns the channel capacity this DetectionEngine was initialized with
-    /// (from RAMSHIELD_DETECTION__BATCH_CHANNEL_CAPACITY config at engine startup).
+    /// F9: returns the capacity of the channel this DetectionEngine actually
+    /// allocated (`detection.batch_channel_capacity` at engine startup, e.g.
+    /// via RAMSHIELD_DETECTION__BATCH_CHANNEL_CAPACITY).
+    ///
+    /// Read from the live bounded channel so it can never drift from the
+    /// allocation. `Engine::set_detection()` asserts this equals the
+    /// startup-configured capacity; returning the compile-time default here
+    /// aborted startup for any valid non-default configuration.
     pub fn event_channel_capacity(&self) -> usize {
-        // The channel capacity was set in try_new_with_shm_path from config.
-        // Access via config - but we don't have config here. Fall back to CHANNEL_CAPACITY
-        // as a reasonable default; the boot-time invariant in Engine::set_detection()
-        // will verify it matches the Engine's cached capacity.
-        CHANNEL_CAPACITY as usize
+        self.event_tx
+            .capacity()
+            .unwrap_or(CHANNEL_CAPACITY as usize)
     }
 }
 
@@ -289,6 +296,13 @@ fn now_ns() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64
+}
+
+/// Monotonic nanoseconds since process start — elapsed intervals only.
+/// Persisted event timestamps stay on the wall clock (`now_ns`).
+fn mono_ns() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 
 #[cfg(test)]

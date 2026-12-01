@@ -36,6 +36,38 @@ impl Store {
                 // Replacement: swap in place. net_growth may be negative
                 // (smaller value) — the limit only gates net-new growth, so
                 // adjust the counters directly.
+                //
+                // Capacity is RESERVED atomically (CAS) before the live value
+                // is touched. A check-then-`fetch_add` lets two replacements on
+                // different shards both pass the check and jointly exceed the
+                // limit; a rejected replacement must also never be observable,
+                // so nothing is mutated until the reservation succeeds.
+                let old_size = std::mem::size_of::<Entry>()
+                    + o.get().value.heap_bytes()
+                    + std::mem::size_of::<IpAddr>();
+                let net_growth = entry_size.saturating_sub(old_size);
+                if net_growth > 0 {
+                    let mut current = self.ram_bytes.load(Ordering::Relaxed);
+                    loop {
+                        if current.saturating_add(net_growth) > ram_limit_bytes {
+                            self.traffic
+                                .capacity_exceeded_ips
+                                .fetch_add(1, Ordering::Relaxed);
+                            return Err(RsError::CapacityExceeded {
+                                limit_mb: ram_limit_bytes / (1024 * 1024),
+                            });
+                        }
+                        match self.ram_bytes.compare_exchange_weak(
+                            current,
+                            current + net_growth,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => break,
+                            Err(observed) => current = observed,
+                        }
+                    }
+                }
                 let old = std::mem::replace(
                     o.get_mut(),
                     Entry {
@@ -43,32 +75,10 @@ impl Store {
                         expires_at,
                     },
                 );
-                let old_size = std::mem::size_of::<Entry>()
-                    + old.value.heap_bytes()
-                    + std::mem::size_of::<IpAddr>();
                 let was_blocked = old.value.is_blocked();
                 let old_had_ttl = old.expires_at.is_some();
-                let net_growth = entry_size.saturating_sub(old_size);
-                // Replacement path must also enforce RAM capacity.
-                // If net growth would exceed the limit, reject the insert.
-                if net_growth > 0 {
-                    let current = self.ram_bytes.load(Ordering::Relaxed);
-                    if current.saturating_add(net_growth) > ram_limit_bytes {
-                        // Roll back the entry to its original state
-                        // (the replace has already mutated o.get_mut, so re-insert old)
-                        let _ = o.insert(old); // re-insert under lock; may block briefly
-                        self.traffic
-                            .capacity_exceeded_ips
-                            .fetch_add(1, Ordering::Relaxed);
-                        return Err(RsError::CapacityExceeded {
-                            limit_mb: ram_limit_bytes / (1024 * 1024),
-                        });
-                    }
-                }
-                if entry_size >= old_size {
-                    self.ram_bytes
-                        .fetch_add(entry_size - old_size, Ordering::Relaxed);
-                } else {
+                // Growth was reserved above; only shrinkage is applied here.
+                if entry_size < old_size {
                     crate::sub_saturating_usize(&self.ram_bytes, old_size - entry_size);
                 }
                 // Blocked index updates while still holding the shard lock.

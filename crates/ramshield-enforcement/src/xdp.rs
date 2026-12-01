@@ -140,15 +140,39 @@ fn xdp_map_for(ip: IpAddr) -> &'static str {
     }
 }
 
+/// Canonicalize a whole CIDR (address AND prefix length) to the dataplane's
+/// representation. An IPv4-mapped IPv6 network `::ffff:a.b.c.d/p` with
+/// `p >= 96` is the IPv4 network `a.b.c.d/(p - 96)`: the BPF program converts
+/// a mapped source address to IPv4 and looks it up in the v4 trie with prefix
+/// length 32, so a key that keeps the v6 prefix length (e.g. /120) can never
+/// match. A mapped address with `p < 96` spans more than the mapped range and
+/// is NOT an IPv4 network; it stays in the v6 trie unchanged.
+fn canonical_cidr(network: IpNetwork) -> (IpAddr, u8) {
+    if let IpAddr::V6(v6) = network.addr
+        && network.prefix_len >= 96
+        && let Some(v4) = v6.to_ipv4_mapped()
+    {
+        return (IpAddr::V4(v4), network.prefix_len - 96);
+    }
+    (network.addr, network.prefix_len)
+}
+
 fn cidr_map_for(network: IpNetwork) -> &'static str {
-    match canonical_ip(network.addr) {
+    match canonical_cidr(network).0 {
         IpAddr::V4(_) => "BLOCKCIDR",
         IpAddr::V6(_) => "BLOCKCIDR6",
     }
 }
 
 fn cidr_key(network: IpNetwork) -> LpmKey<[u64; 2]> {
-    let bytes = BlocklistKey::from_ip(network.addr).0;
+    let (addr, prefix_len) = canonical_cidr(network);
+    // Do NOT route through `BlocklistKey::from(IpAddr)`: it canonicalizes a
+    // mapped address to IPv4, which is wrong for a mapped /<96 network that
+    // intentionally stays in the v6 trie.
+    let bytes = match addr {
+        IpAddr::V4(v4) => BlocklistKey::from(v4).0,
+        IpAddr::V6(v6) => BlocklistKey::from(v6).0,
+    };
     // SAFETY: BlocklistKey is #[repr(C, align(8))] with a 16-byte payload.
     // 16 bytes fits exactly in two u64s (data.len() == 16), and both pointers
     // are valid for 16 bytes. Nonoverlapping: data is a fresh local and bytes
@@ -157,7 +181,7 @@ fn cidr_key(network: IpNetwork) -> LpmKey<[u64; 2]> {
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.as_mut_ptr() as *mut u8, 16);
     }
-    LpmKey::new(u32::from(network.prefix_len), data)
+    LpmKey::new(u32::from(prefix_len), data)
 }
 
 /// Task 5: split expected blocks per map, keyed. Pure — reconcile() keeps
@@ -542,6 +566,16 @@ pub fn parse_drop_event(rec: &[u8]) -> Option<XdpDropEvent> {
     })
 }
 
+fn blocklist_capacity() -> usize {
+    // Must match the BPF map's `blocklist_cap_env()` compile-time default.
+    // ponytail: read the same env at build time if BLOCKLIST_CAP ever diverges.
+    std::env::var("BLOCKLIST_CAP")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(102_400)
+}
+
 #[async_trait::async_trait]
 impl XdpApplier for AyaXdpApplier {
     fn configure_trusted_overlay(&mut self, cidrs: &[IpNetwork]) -> Result<(), EnforcementError> {
@@ -595,8 +629,9 @@ impl XdpApplier for AyaXdpApplier {
             // F-06: verify the entry was not silently evicted by LRU.
             // If get returns Err, the map is full and evicted our insert;
             // surface this via metric so operators can detect silent failures.
-            if m.get(&key, 0).is_err() {
+            if let Err(err) = m.get(&key, 0) {
                 tracing::warn!(%ip, map = %xdp_map_for(ip), "block insert verified missing — LRU eviction suspected");
+                return Err(err);
             }
             Ok(())
         })
@@ -659,7 +694,14 @@ impl XdpApplier for AyaXdpApplier {
         // One CLOCK_MONOTONIC read shared by both map families and the CIDR
         // pass: same clock as BPF's bpf_ktime_get_ns, read at encode time.
         let now_ns = monotonic_now_ns()?;
+        let capacity = blocklist_capacity();
         for (name, expected) in [("BLOCKLIST", v4_keys), ("BLOCKLIST6", v6_keys)] {
+            if expected.len() > capacity {
+                return Err(EnforcementError::Xdp(format!(
+                    "{name} capacity exceeded: {} blocked IPs > {capacity} map slots — kernel projection incomplete",
+                    expected.len()
+                )));
+            }
             let expected: std::collections::HashSet<BlocklistKey> = expected.into_iter().collect();
             let stale_count = self.with_map(name, |m| {
                 let fd_raw = m.map().fd().as_fd().as_raw_fd();
@@ -745,7 +787,7 @@ impl XdpApplier for AyaXdpApplier {
         let (v4_cidrs, v6_cidrs): (Vec<IpNetwork>, Vec<IpNetwork>) = expected_cidrs
             .iter()
             .copied()
-            .partition(|n| matches!(canonical_ip(n.addr), IpAddr::V4(_)));
+            .partition(|n| cidr_map_for(*n) == "BLOCKCIDR");
         // CIDR TTLs: honour each network's remaining TTL on re-insert so a
         // temporary CIDR block restored by reconcile keeps its expiry instead of
         // becoming PERMANENT (fail-dangerous over-block). Absent/None = permanent.
@@ -801,6 +843,10 @@ impl XdpApplier for AyaXdpApplier {
 
     fn counters(&mut self) -> Result<[u64; 4], EnforcementError> {
         AyaXdpApplier::counters(self)
+    }
+
+    fn kernel_projection_available(&self) -> bool {
+        self.bpf.is_some()
     }
 }
 
@@ -922,6 +968,21 @@ mod tests {
             super::xdp_map_for("2001:db8::1".parse().unwrap()),
             "BLOCKLIST6"
         );
+    }
+
+    #[test]
+    fn mapped_v6_cidr_is_translated_to_v4_prefix() {
+        // ::ffff:192.0.2.0/120 == 192.0.2.0/24 for the v4 dataplane lookup.
+        let mapped = IpNetwork::new("::ffff:192.0.2.0".parse().unwrap(), 120).unwrap();
+        assert_eq!(super::cidr_map_for(mapped), "BLOCKCIDR");
+        let key = super::cidr_key(mapped);
+        assert_eq!(key.prefix_len(), 24);
+        let native = IpNetwork::new("192.0.2.0".parse().unwrap(), 24).unwrap();
+        assert_eq!(key.data(), super::cidr_key(native).data());
+        // A mapped network shorter than /96 is not an IPv4 network.
+        let wide = IpNetwork::new("::ffff:0.0.0.0".parse().unwrap(), 80).unwrap();
+        assert_eq!(super::cidr_map_for(wide), "BLOCKCIDR6");
+        assert_eq!(super::cidr_key(wide).prefix_len(), 80);
     }
 
     #[test]

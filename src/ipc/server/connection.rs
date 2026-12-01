@@ -32,9 +32,12 @@ pub(crate) async fn handle_connection(
     // so parse never fails here. Clients reconnect to pick up rotated keys.
     // P2: resolve key roles once per connection. Keys not listed default to
     // Telemetry (least privilege) — explicit config always wins over naming.
+    // Initial resolve is required for the compiler; every request re-resolves
+    // below, so the initial bindings are deliberately overwritten.
+    #[allow(unused_assignments)]
     let ResolvedIpcAuth {
-        keys: live_keys,
-        roles: role_map,
+        keys: mut live_keys,
+        roles: mut role_map,
     } = match resolve_live_auth(&config) {
         Ok(auth) => auth,
         Err(e) => {
@@ -49,7 +52,7 @@ pub(crate) async fn handle_connection(
             )));
         }
     };
-    let auth_enforced = !live_keys.is_empty();
+    let mut auth_enforced;
 
     loop {
         if last_activity.elapsed() > config.idle_timeout {
@@ -102,6 +105,26 @@ pub(crate) async fn handle_connection(
             // pipelines a batch pays quadratically in the buffered bytes.
             // BytesMut::split_to is O(1) (advances the start pointer).
             let frame = buf.split_to(pos + 1);
+            // F-014: re-resolve keys/roles per request so rotation and
+            // revocation take effect on live connections, not only reconnects.
+            match resolve_live_auth(&config) {
+                Ok(auth) => {
+                    live_keys = auth.keys;
+                    role_map = auth.roles;
+                    auth_enforced = !live_keys.is_empty();
+                }
+                Err(e) => {
+                    error!(error = %e, "IPC auth keys invalid in live config — closing connection");
+                    let resp = Response::Error {
+                        code: 500,
+                        message: "internal configuration error: invalid auth state".into(),
+                    };
+                    let _ = timeout(config.write_timeout, write_resp(&mut socket, &resp)).await;
+                    return Err(std::io::Error::other(format!(
+                        "invalid runtime auth keys: {e}"
+                    )));
+                }
+            }
             // P1/P2: both branches yield (Request, Option<Principal>). Auth path
             // supplies the authenticated key_id and its configured role; open-
             // loopback path has none, so enforcement attribution falls back
