@@ -62,6 +62,12 @@ pub struct AworsetSnapshot {
     #[allow(clippy::type_complexity)]
     #[serde(default)]
     pub tombstone_peer_epochs: Vec<((IpAddr, u32, Uuid), Vec<(u32, u64)>)>,
+    /// Per-peer acknowledgement state: (peer node ID, ack epoch, last
+    /// acknowledged LSN). Both halves must survive a restart — restoring the
+    /// epoch alone lets a replayed stale ack (any LSN > 0) advance the epoch
+    /// and collect a tombstone the peer never observed (F-01).
+    #[serde(default)]
+    pub peer_acks: Vec<(u32, u64, u64)>,
 }
 
 impl AworsetSnapshot {
@@ -447,6 +453,18 @@ impl AworsetBlocklist {
                 (*entry.key(), global)
             })
             .collect();
+        let mut peer_acks: Vec<_> = self
+            .peer_acks
+            .iter()
+            .map(|entry| {
+                (
+                    *entry.key(),
+                    entry.value().epoch,
+                    entry.value().last_acknowledged_lsn,
+                )
+            })
+            .collect();
+        peer_acks.sort_unstable();
         let mut tombstone_peer_epochs: Vec<_> = self
             .tombstones
             .iter()
@@ -485,6 +503,7 @@ impl AworsetBlocklist {
             unblocks,
             tombstone_epochs,
             tombstone_peer_epochs,
+            peer_acks,
         }
     }
 
@@ -523,21 +542,22 @@ impl AworsetBlocklist {
                         *baseline = (*baseline).max(*epoch);
                     }
                 }
-                // Seed the peer ack epoch from the persisted baseline: after a
-                // restart peer_acks starts empty, so a peer whose baseline is
-                // 100 would need 100 further acknowledgements before GC could
-                // collect. One ack past the baseline is the intended contract.
-                for (peer, epoch) in peers {
-                    let mut peer_epoch = self.peer_acks.entry(*peer).or_insert(PeerEpoch {
-                        peer_node_id: *peer,
-                        incarnation: Uuid::new_v4(),
-                        epoch: 0,
-                        last_acknowledged_lsn: 0,
-                        tombstone_expiry_epoch: u64::MAX,
-                    });
-                    peer_epoch.epoch = peer_epoch.epoch.max(*epoch);
-                }
             }
+        }
+        // Restore the full per-peer ack state (epoch + last acknowledged LSN).
+        // Restoring the epoch alone is unsafe: a replayed stale ack (LSN > 0)
+        // would advance the epoch and collect a tombstone the peer never saw
+        // (F-01). A snapshot without this field keeps the legacy stall.
+        for (peer, epoch, last_lsn) in &snapshot.peer_acks {
+            let mut peer_epoch = self.peer_acks.entry(*peer).or_insert(PeerEpoch {
+                peer_node_id: *peer,
+                incarnation: Uuid::new_v4(),
+                epoch: 0,
+                last_acknowledged_lsn: 0,
+                tombstone_expiry_epoch: u64::MAX,
+            });
+            peer_epoch.epoch = peer_epoch.epoch.max(*epoch);
+            peer_epoch.last_acknowledged_lsn = peer_epoch.last_acknowledged_lsn.max(*last_lsn);
         }
         for delta in &snapshot.blocks {
             self.merge_delta(delta);
@@ -1434,28 +1454,61 @@ mod tests {
     }
 
     #[test]
-    fn tombstone_gc_needs_only_one_ack_after_restart() {
-        // F-005 restart: the persisted per-peer baseline must seed the ack
-        // epoch, otherwise a peer at baseline 100 needs 100 fresh
-        // acknowledgements before its tombstone can ever be collected.
-        use std::net::Ipv4Addr;
-        let node1 = AworsetBlocklist::new(1);
-        let node2 = AworsetBlocklist::new(2);
-        node1.set_expected_peers([2]);
-        for lsn in 1..=100 {
-            node1.peer_acknowledged(2, lsn);
-        }
-        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4));
-        let ban = node2.record_ban(ip, 60_000, 1);
-        assert!(node1.merge_delta(&ban));
-        assert_eq!(node1.record_unban(ip).len(), 1);
+    fn restarted_peer_ack_state_survives_and_rejects_stale_acks() {
+        // F-01: the persisted ack state is (epoch, last LSN). Restoring only the
+        // epoch lets a replayed stale ack advance it and collect a tombstone the
+        // peer never observed.
+        let mesh = AworsetBlocklist::new(7);
+        mesh.set_expected_peers([2]);
+        let incarnation = Uuid::new_v4();
+        mesh.merge_delta(&ClusterBlockDelta {
+            ip: "1.2.3.4".parse().unwrap(),
+            dot: ClusterDot {
+                node_id: 2,
+                incarnation,
+                counter: 1,
+            },
+            created_at_ms: 0,
+            expires_at_ms: u64::MAX,
+            tier: 0,
+        });
+        mesh.peer_acknowledged(2, 100);
+        mesh.merge_unblock_delta(&ClusterUnblockDelta {
+            ip: "1.2.3.4".parse().unwrap(),
+            dot: ClusterDot {
+                node_id: 2,
+                incarnation,
+                counter: 2,
+            },
+        });
 
-        let restarted = AworsetBlocklist::new(1);
+        let restarted = AworsetBlocklist::new(7);
         restarted.set_expected_peers([2]);
-        restarted.restore_snapshot(&node1.export_snapshot());
+        restarted.restore_snapshot(&mesh.export_snapshot());
+        let ack = restarted.peer_ack_epochs();
+        assert_eq!(ack.get(&2).map(|e| e.last_acknowledged_lsn), Some(100));
+
+        // A replayed ack from before the removal must not advance the epoch.
         restarted.peer_acknowledged(2, 1);
+        assert_eq!(
+            restarted.peer_ack_epochs().get(&2).map(|e| e.epoch),
+            Some(1)
+        );
         restarted.gc_tombstones();
-        assert_eq!(restarted.tombstones.len(), 0);
+        assert_eq!(
+            restarted.export_snapshot().unblocks.len(),
+            1,
+            "stale ack collected the tombstone"
+        );
+
+        // A genuinely newer ack does collect it.
+        restarted.peer_acknowledged(2, 101);
+        assert_eq!(
+            restarted.peer_ack_epochs().get(&2).map(|e| e.epoch),
+            Some(2)
+        );
+        restarted.gc_tombstones();
+        assert!(restarted.export_snapshot().unblocks.is_empty());
     }
 
     #[test]
