@@ -137,6 +137,9 @@ fn autonomous_drop(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> bool {
 /// class, so a SYN-only policy cannot be bypassed behind a long chain. Fails
 /// closed on any OOB (never drops on a parse failure - only on an exceeded
 /// budget).
+/// Hard cap on extension-header walk depth (bytes past the IPv6 header).
+const MAX_EXT_CHAIN: usize = 512;
+
 #[inline(always)]
 fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
     if is_v6 {
@@ -148,6 +151,8 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
             Ok(p) => unsafe { *p },
             Err(_) => return (false, false),
         };
+        // Bounded chain: the verifier must see a finite offset range, or it
+        // merges the OOB path into the pointer (`off=-1`).
         let mut off = l3_off + 40;
         for _ in 0..8 {
             match nh {
@@ -180,7 +185,10 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
                     if offset != 0 {
                         return (false, false);
                     }
-                    off = off.saturating_add(8);
+                    off = match off.checked_add(8) {
+                        Some(v) if v <= MAX_EXT_CHAIN => v,
+                        _ => return (false, false),
+                    };
                     nh = match ptr_at::<u8>(ctx, off) {
                         // SAFETY: ptr_at verified the next-header byte is in bounds.
                         Ok(p) => unsafe { *p },
@@ -193,7 +201,10 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
                         Ok(p) => (unsafe { *p }) as usize,
                         Err(_) => return (false, false),
                     };
-                    off = off.saturating_add((len + 1) * 8);
+                    off = match off.checked_add((len + 1) * 8) {
+                        Some(v) if v <= MAX_EXT_CHAIN => v,
+                        _ => return (false, false),
+                    };
                     nh = match ptr_at::<u8>(ctx, off) {
                         // SAFETY: ptr_at verified the next-header byte is in bounds.
                         Ok(p) => unsafe { *p },
@@ -208,7 +219,10 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
                         Ok(p) => (unsafe { *p }) as usize,
                         Err(_) => return (false, false),
                     };
-                    off = off.saturating_add((len + 2) * 4);
+                    off = match off.checked_add((len + 2) * 4) {
+                        Some(v) if v <= MAX_EXT_CHAIN => v,
+                        _ => return (false, false),
+                    };
                     nh = match ptr_at::<u8>(ctx, off) {
                         // SAFETY: ptr_at verified the next-header byte is in bounds.
                         Ok(p) => unsafe { *p },
