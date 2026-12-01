@@ -1453,6 +1453,38 @@ async fn multi_dot_unblock_is_a_single_wal_record() {
     );
 }
 
+/// F-03: an unblock with no observed dot still mutates the store, so it
+/// still needs a durable record. The mesh branch used to journal nothing.
+#[tokio::test]
+async fn empty_dot_unblock_still_writes_a_wal_record() {
+    let dir = std::env::temp_dir().join(format!("rs_enf_empty_{}_{}", std::process::id(), "dots"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("dir"),
+            false,
+            ramshield_types::Durability::None,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("wal"),
+    );
+    let mesh = Arc::new(ramshield_mesh::aworset::AworsetBlocklist::new(7));
+    let mut s = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+
+    let target: IpAddr = "203.0.113.30".parse().expect("ip");
+    s.enforce(unblock_cmd(target)).await.expect("unblock");
+
+    assert!(
+        wal.durable_lsn() >= 1,
+        "an unblock that mutated the store left no durable record"
+    );
+    assert_eq!(mesh.export_snapshot().unblocks.len(), 0);
+}
+
 #[tokio::test]
 async fn local_enforce_makes_its_wal_record_durable_before_merging() {
     // A unique directory per test, in the system temp dir. The enforcement

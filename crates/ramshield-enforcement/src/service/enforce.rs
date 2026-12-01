@@ -545,7 +545,14 @@ impl EnforcementService {
                             counter: delta.dot.counter,
                         })
                         .collect();
-                    wal_lsn = self.append_mesh_wal_batch(&mutations)?;
+                    if mutations.is_empty() {
+                        // No observed dot means no CRDT tombstone to journal.
+                        // The command still has to be durable: without this the
+                        // store was mutated with zero WAL records (F-03).
+                        wal_lsn = self.append_wal(&cmd)?;
+                    } else {
+                        wal_lsn = self.append_mesh_wal_batch(&mutations)?;
+                    }
                     for delta in &deltas {
                         mesh.merge_unblock_delta(delta);
                     }
