@@ -193,6 +193,60 @@ impl EnforcementService {
         Ok(Some(lsn))
     }
 
+    /// Append a multi-dot unblock as ONE record, then sync: the whole
+    /// unblock is one durability unit. Per-dot records made it N independent
+    /// commits, so a mid-loop failure left a durable partial unblock the
+    /// caller was told failed (F-02).
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
+    fn append_mesh_wal_batch(
+        &mut self,
+        mutations: &[PendingMeshMutation],
+    ) -> Result<Option<u64>, EnforcementError> {
+        let Some(ref wal) = self.wal else {
+            return Ok(None);
+        };
+        let Some(first) = mutations.first() else {
+            return Ok(None);
+        };
+        let PendingMeshMutation::Unblock { ip, .. } = first else {
+            // Only the unblock path batches; anything else is a caller bug.
+            return Err(EnforcementError::Wal(
+                "batched mesh WAL requires unblock mutations".into(),
+            ));
+        };
+        let dots: Vec<ramshield_storage::wal::MeshDot> = mutations
+            .iter()
+            .map(|mutation| match mutation {
+                PendingMeshMutation::Unblock {
+                    node_id,
+                    incarnation,
+                    counter,
+                    ..
+                } => ramshield_storage::wal::MeshDot {
+                    node_id: *node_id,
+                    incarnation: incarnation.to_string(),
+                    counter: *counter,
+                },
+                PendingMeshMutation::Block { .. } => {
+                    unreachable!("first mutation is Unblock and the batch is homogeneous")
+                }
+            })
+            .collect();
+        let entry = ramshield_storage::wal::WalEntry::MeshUnblockBatch {
+            schema_version: 1,
+            ip: ip.to_string(),
+            dots,
+            ts_ns: ramshield_types::unix_now_ns(),
+        };
+        let lsn = wal
+            .append(&entry)
+            .map_err(|e| EnforcementError::Wal(e.to_string()))?;
+        wal.sync()
+            .map_err(|e| EnforcementError::Wal(e.to_string()))?;
+        self.last_wal_lsn = Some(lsn);
+        Ok(Some(lsn))
+    }
+
     fn commit_block_state(
         &mut self,
         cmd: &EnforceCommand,
@@ -481,15 +535,17 @@ impl EnforcementService {
                     // Tombstones come from the dots actually observed. Never
                     // allocate a new block dot for an unblock.
                     let deltas = mesh.prepare_unban(cmd.ip);
-                    for delta in &deltas {
-                        let unblock_mutation = PendingMeshMutation::Unblock {
+                    // One durability unit: append every dot, sync once (F-02).
+                    let mutations: Vec<_> = deltas
+                        .iter()
+                        .map(|delta| PendingMeshMutation::Unblock {
                             ip: delta.ip,
                             node_id: delta.dot.node_id,
                             incarnation: delta.dot.incarnation,
                             counter: delta.dot.counter,
-                        };
-                        wal_lsn = self.append_mesh_wal(&unblock_mutation)?;
-                    }
+                        })
+                        .collect();
+                    wal_lsn = self.append_mesh_wal_batch(&mutations)?;
                     for delta in &deltas {
                         mesh.merge_unblock_delta(delta);
                     }

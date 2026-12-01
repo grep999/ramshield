@@ -1375,6 +1375,84 @@ mod send_assert {
 /// `GroupCommit` is the mode under test because it is the one that batches:
 /// the append itself does not fsync, so only an explicit sync can make the
 /// record durable.
+/// F-02: a multi-dot unblock is ONE durability unit — one record carrying
+/// every dot. Per-dot records made it N independent commits, so a mid-loop
+/// failure left a durable partial unblock the caller was told failed.
+#[tokio::test]
+async fn multi_dot_unblock_is_a_single_wal_record() {
+    let dir =
+        std::env::temp_dir().join(format!("rs_enf_batch_{}_{}", std::process::id(), "partial"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("dir"),
+            false,
+            ramshield_types::Durability::None,
+            64,
+            0,
+        )
+        .expect("wal"),
+    );
+    let mesh = Arc::new(ramshield_mesh::aworset::AworsetBlocklist::new(7));
+    let mut s = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+
+    // One successful append so a segment exists to rotate into.
+    let first: IpAddr = "203.0.113.20".parse().expect("ip");
+    s.enforce(block_cmd(first, 60)).await.expect("first block");
+    let durable_before = wal.durable_lsn();
+
+    // Three observed dots for the unblock target.
+    let target: IpAddr = "203.0.113.21".parse().expect("ip");
+    for (node, counter) in [(11u32, 1u64), (12, 1), (13, 1)] {
+        mesh.merge_delta(&ramshield_mesh::aworset::ClusterBlockDelta {
+            ip: target,
+            dot: ramshield_mesh::aworset::ClusterDot {
+                node_id: node,
+                incarnation: Uuid::new_v4(),
+                counter,
+            },
+            created_at_ms: 0,
+            expires_at_ms: u64::MAX,
+            tier: 0,
+        });
+    }
+
+    s.enforce(unblock_cmd(target)).await.expect("unblock");
+
+    // The invariant is atomicity, not the LSN: the batch record must carry
+    // either none or all three dots.
+    let batch_records: Vec<usize> = wal
+        .replay()
+        .expect("replay")
+        .into_iter()
+        .filter_map(|entry| match entry {
+            WalEntry::MeshUnblockBatch { ip, dots, .. } if ip == target.to_string() => {
+                Some(dots.len())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        batch_records,
+        vec![3],
+        "a multi-dot unblock must be ONE record carrying all dots          (durable {} -> {})",
+        durable_before,
+        wal.durable_lsn()
+    );
+    // All three dots are tombstoned, and replay rebuilds the same state.
+    assert_eq!(
+        mesh.export_snapshot()
+            .unblocks
+            .iter()
+            .filter(|d| d.ip == target)
+            .count(),
+        3
+    );
+}
+
 #[tokio::test]
 async fn local_enforce_makes_its_wal_record_durable_before_merging() {
     // A unique directory per test, in the system temp dir. The enforcement

@@ -23,6 +23,28 @@ pub enum MeshMutationAction {
     Unblock,
 }
 
+/// One decoded mesh event, whatever record shape carried it.
+#[derive(Debug, Clone)]
+pub struct MeshMutationEvent {
+    pub schema_version: u16,
+    pub origin_node_id: u32,
+    pub origin_incarnation: String,
+    pub origin_counter: u64,
+    pub ip: String,
+    pub action: MeshMutationAction,
+    pub created_at_ms: u64,
+    pub expires_at_ms: Option<u64>,
+    pub tier: u8,
+}
+
+/// Origin dot carried by a mesh WAL record.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct MeshDot {
+    pub node_id: u32,
+    pub incarnation: String,
+    pub counter: u64,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub enum WalEntry {
     BlockIp {
@@ -68,6 +90,15 @@ pub enum WalEntry {
         tier: u8,
         /// Optional detached signature; verification policy is enforced by the mesh layer.
         signature: Option<String>,
+        ts_ns: u64,
+    },
+    /// One atomic record for a multi-dot unblock. A per-dot record made a
+    /// multi-dot unblock N independent commits, so a mid-loop failure left a
+    /// durable partial unblock the caller was told failed (F-02).
+    MeshUnblockBatch {
+        schema_version: u16,
+        ip: String,
+        dots: Vec<MeshDot>,
         ts_ns: u64,
     },
     Checkpoint {

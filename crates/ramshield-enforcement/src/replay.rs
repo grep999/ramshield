@@ -286,66 +286,110 @@ fn replay_mesh_state(
         wal.replay()?
     };
     for entry in entries {
-        let WalEntry::MeshMutation {
-            schema_version,
-            origin_node_id,
-            origin_incarnation,
-            origin_counter,
-            ip,
-            action,
-            created_at_ms,
-            expires_at_ms,
-            tier,
-            ..
-        } = entry
-        else {
-            continue;
+        // A batch record expands to one event per dot, so the fold below has
+        // a single shape to reason about.
+        let events: Vec<ramshield_storage::wal::MeshMutationEvent> = match entry {
+            WalEntry::MeshMutation {
+                schema_version,
+                origin_node_id,
+                origin_incarnation,
+                origin_counter,
+                ip,
+                action,
+                created_at_ms,
+                expires_at_ms,
+                tier,
+                ..
+            } => vec![ramshield_storage::wal::MeshMutationEvent {
+                schema_version,
+                origin_node_id,
+                origin_incarnation,
+                origin_counter,
+                ip,
+                action,
+                created_at_ms,
+                expires_at_ms,
+                tier,
+            }],
+            WalEntry::MeshUnblockBatch {
+                schema_version,
+                ip,
+                dots,
+                ..
+            } => dots
+                .into_iter()
+                .map(|dot| ramshield_storage::wal::MeshMutationEvent {
+                    schema_version,
+                    origin_node_id: dot.node_id,
+                    origin_incarnation: dot.incarnation,
+                    origin_counter: dot.counter,
+                    ip: ip.clone(),
+                    action: ramshield_storage::wal::MeshMutationAction::Unblock,
+                    created_at_ms: 0,
+                    expires_at_ms: None,
+                    tier: 0,
+                })
+                .collect(),
+            _ => continue,
         };
-        if schema_version != 1 || origin_node_id == 0 || origin_counter == 0 {
-            anyhow::bail!(
-                "unsupported or invalid mesh WAL event: schema={schema_version}, node={origin_node_id}, counter={origin_counter}"
-            );
-        }
-        let ip: IpAddr = ip
-            .parse()
-            .map_err(|error| anyhow::anyhow!("invalid IP in mesh WAL event: {error}"))?;
-        if ip.is_unspecified() {
-            anyhow::bail!("unspecified IP in mesh WAL event");
-        }
-        let incarnation = uuid::Uuid::parse_str(&origin_incarnation).map_err(|error| {
-            anyhow::anyhow!("invalid origin incarnation in mesh WAL event: {error}")
-        })?;
-        if incarnation.is_nil() {
-            anyhow::bail!("nil origin incarnation in mesh WAL event");
-        }
-        touched.insert(ip);
-        let key = (ip, origin_node_id, incarnation.to_string());
-        match action {
-            ramshield_storage::wal::MeshMutationAction::Block => {
-                if origin_counter > tombstones.get(&key).copied().unwrap_or(0)
-                    && active
-                        .get(&key)
-                        .is_none_or(|existing| origin_counter > existing.0)
-                {
-                    active.insert(
-                        key,
-                        (
-                            origin_counter,
-                            created_at_ms.saturating_mul(1_000_000),
-                            expires_at_ms.map(|ms| ms.saturating_mul(1_000_000)),
-                            tier,
-                        ),
-                    );
-                }
+        for event in events {
+            let ramshield_storage::wal::MeshMutationEvent {
+                schema_version,
+                origin_node_id,
+                origin_incarnation,
+                origin_counter,
+                ip,
+                action,
+                created_at_ms,
+                expires_at_ms,
+                tier,
+            } = event;
+            if schema_version != 1 || origin_node_id == 0 || origin_counter == 0 {
+                anyhow::bail!(
+                    "unsupported or invalid mesh WAL event: schema={schema_version}, node={origin_node_id}, counter={origin_counter}"
+                );
             }
-            ramshield_storage::wal::MeshMutationAction::Unblock => {
-                let watermark = tombstones.entry(key.clone()).or_insert(0);
-                *watermark = (*watermark).max(origin_counter);
-                if active
-                    .get(&key)
-                    .is_some_and(|existing| existing.0 <= origin_counter)
-                {
-                    active.remove(&key);
+            let ip: IpAddr = ip
+                .parse()
+                .map_err(|error| anyhow::anyhow!("invalid IP in mesh WAL event: {error}"))?;
+            if ip.is_unspecified() {
+                anyhow::bail!("unspecified IP in mesh WAL event");
+            }
+            let incarnation = uuid::Uuid::parse_str(&origin_incarnation).map_err(|error| {
+                anyhow::anyhow!("invalid origin incarnation in mesh WAL event: {error}")
+            })?;
+            if incarnation.is_nil() {
+                anyhow::bail!("nil origin incarnation in mesh WAL event");
+            }
+            touched.insert(ip);
+            let key = (ip, origin_node_id, incarnation.to_string());
+            match action {
+                ramshield_storage::wal::MeshMutationAction::Block => {
+                    if origin_counter > tombstones.get(&key).copied().unwrap_or(0)
+                        && active
+                            .get(&key)
+                            .is_none_or(|existing| origin_counter > existing.0)
+                    {
+                        active.insert(
+                            key,
+                            (
+                                origin_counter,
+                                created_at_ms.saturating_mul(1_000_000),
+                                expires_at_ms.map(|ms| ms.saturating_mul(1_000_000)),
+                                tier,
+                            ),
+                        );
+                    }
+                }
+                ramshield_storage::wal::MeshMutationAction::Unblock => {
+                    let watermark = tombstones.entry(key.clone()).or_insert(0);
+                    *watermark = (*watermark).max(origin_counter);
+                    if active
+                        .get(&key)
+                        .is_some_and(|existing| existing.0 <= origin_counter)
+                    {
+                        active.remove(&key);
+                    }
                 }
             }
         }
