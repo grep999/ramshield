@@ -132,9 +132,11 @@ fn autonomous_drop(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> bool {
 
 /// L4 classification by header offsets. IPv4 walks IHL so prepended IP options
 /// cannot shift the TCP header and evade a SYN-only policy. IPv6 uses the fixed
-/// 40-byte header: extension headers under-count as plain packets, and the
-/// packet budget still bounds them. Fails closed on any OOB (never drops on a
-/// parse failure - only on an exceeded budget).
+/// 40-byte header. An unknown next-header or an exhausted extension chain is
+/// charged to the SYN budget (fail closed) rather than reported as neither
+/// class, so a SYN-only policy cannot be bypassed behind a long chain. Fails
+/// closed on any OOB (never drops on a parse failure - only on an exceeded
+/// budget).
 #[inline(always)]
 fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
     if is_v6 {
@@ -158,7 +160,27 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
                 }
                 17 => return (false, true),
                 59 => return (false, false),
-                0 | 43 | 44 | 60 | 135 => {
+                // Fragment header (RFC 8200 §4.5): fixed 8 bytes, and byte+1 is
+                // reserved, not a length. A non-first fragment carries no TCP
+                // header, so its bytes at the flags position are payload.
+                44 => {
+                    let frag = match ptr_at::<u16>(ctx, off + 2) {
+                        // SAFETY: ptr_at verified two bytes at off+2 are in bounds.
+                        Ok(p) => unsafe { *p },
+                        Err(_) => return (false, false),
+                    };
+                    let offset = u16::from_be(frag) >> 3;
+                    off = off.saturating_add(8);
+                    if offset != 0 {
+                        return (false, false);
+                    }
+                    nh = match ptr_at::<u8>(ctx, off) {
+                        // SAFETY: ptr_at verified the next-header byte is in bounds.
+                        Ok(p) => unsafe { *p },
+                        Err(_) => return (false, false),
+                    };
+                }
+                0 | 43 | 60 | 135 => {
                     let len = match ptr_at::<u8>(ctx, off + 1) {
                         // SAFETY: ptr_at verified the header-length byte is in bounds.
                         Ok(p) => (unsafe { *p }) as usize,
@@ -186,10 +208,15 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
                         Err(_) => return (false, false),
                     };
                 }
-                _ => return (false, false),
+                // Unknown next-header (e.g. ESP) or an exhausted 8-header
+                // chain: the L4 class is unknowable, so charge the SYN budget
+                // rather than returning "neither" — a SYN-only policy with no
+                // packet budget would otherwise be bypassable behind a long
+                // extension chain. `hit()` ignores the SYN budget when it is 0.
+                _ => return (true, false),
             }
         }
-        return (false, false);
+        return (true, false);
     }
 
     // IPv4: only the first fragment carries the L4 header. A non-zero fragment

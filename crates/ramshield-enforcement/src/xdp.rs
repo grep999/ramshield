@@ -567,10 +567,13 @@ pub fn parse_drop_event(rec: &[u8]) -> Option<XdpDropEvent> {
 }
 
 fn blocklist_capacity() -> usize {
-    // Must match the BPF map's `blocklist_cap_env()` compile-time default.
-    // ponytail: read the same env at build time if BLOCKLIST_CAP ever diverges.
-    std::env::var("BLOCKLIST_CAP")
-        .ok()
+    // Must be the SAME compile-time source as the BPF map size
+    // (`blocklist_cap_env()` in the BPF object). Reading the runtime env here
+    // let a daemon started with a different BLOCKLIST_CAP approve a blocklist
+    // the kernel map cannot hold, so the LRU evicted entries while reconcile
+    // reported success.
+    // ponytail: if the two builds ever diverge, export the value from build.rs.
+    option_env!("BLOCKLIST_CAP")
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|v| *v > 0)
         .unwrap_or(102_400)

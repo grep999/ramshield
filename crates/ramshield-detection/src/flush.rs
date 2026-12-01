@@ -22,7 +22,7 @@ impl DetectionEngine {
         subnet_counts: &HashMap<SubnetKey, (u32, Vec<IpAddr>)>,
         networks: &HashMap<SubnetKey, IpNetwork>,
         total_events: u64,
-        // F7: wall-clock ns span these events were collected over.
+        // F7: elapsed ns span these events were collected over (mono-derived duration).
         window_ns: u64,
     ) {
         let cfg = self.config.load();

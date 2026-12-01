@@ -2026,4 +2026,23 @@ fn threat_sample_gate_tracks_worker_lifecycle_not_hot_config() {
     );
 }
 
+// The flush scheduler compares against `mono_ns()`; a wall-clock seed makes
+// `saturating_sub` return 0 forever and disables the timeout trigger.
+#[test]
+fn pre_aggs_flush_clock_is_monotonic() {
+    let eng = engine();
+    let seeded = eng
+        .last_pre_aggs_flush_ns
+        .load(std::sync::atomic::Ordering::Relaxed);
+    // Wall-clock seeds are ~1e18 and saturate the monotonic subtraction to 0,
+    // so compare magnitudes directly: a monotonic seed can never exceed now.
+    assert!(
+        seeded <= mono_ns(),
+        "flush timestamp must be in the monotonic domain (seeded={seeded})"
+    );
+    eng.last_pre_aggs_flush_ns
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    assert!(eng.pre_aggs_needs_flush_due_to_timeout(0));
+}
+
 mod macro_replay;

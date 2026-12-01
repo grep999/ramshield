@@ -251,7 +251,7 @@ impl DetectionEngine {
             shutdown,
             pre_aggs: DashMap::with_hasher_and_shard_amount(ahash::RandomState::new(), 64),
             pre_aggs_merge_lock: std::sync::Mutex::new(()),
-            last_pre_aggs_flush_ns: AtomicU64::new(now_ns()),
+            last_pre_aggs_flush_ns: AtomicU64::new(mono_ns()),
             pre_aggs_batch_start_ns: AtomicU64::new(0),
             worker_handles: std::sync::Mutex::new(Vec::new()),
             // P2: one SHM open shared by proxy and CGNAT guard.

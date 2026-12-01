@@ -402,13 +402,24 @@ impl EnforcementService {
         // A mesh mutation is persisted with its original CRDT dot so recovery
         // can rebuild the CRDT from the log; a second, provenance-free record
         // is never written for it.
+        // A local mesh IP operation is journaled as its CRDT mutation ONLY.
+        // Writing a provenance-free BlockIp/UnblockIp record first would leave
+        // a durable action behind when the mesh append then fails, and recovery
+        // folds the two record kinds separately (the caller was told it failed).
         #[cfg(feature = "mesh")]
-        let wal_lsn = match incoming_mesh_mutation.as_ref() {
+        let local_mesh_provenance =
+            cmd.source != "mesh" && self.mesh_blocklist.is_some() && cmd.cidr.is_none();
+        #[cfg(not(feature = "mesh"))]
+        let _local_mesh_provenance = false;
+
+        #[cfg(feature = "mesh")]
+        let mut wal_lsn = match incoming_mesh_mutation.as_ref() {
             Some(mutation) => self.append_mesh_wal(mutation)?,
             // The caller states that this decision is already durable (a mesh
             // delta that was journalled with its origin dot when it was first
             // applied), so only the projection is repaired here.
             None if wal_durability == WalDurability::AlreadyDurable => None,
+            None if local_mesh_provenance => None,
             None => self.append_wal(&cmd)?,
         };
         #[cfg(not(feature = "mesh"))]
@@ -449,7 +460,7 @@ impl EnforcementService {
                         tier: pending_ban_delta.tier,
                     };
                     // append_mesh_wal appends AND syncs before returning.
-                    self.append_mesh_wal(&mesh_mutation)?;
+                    wal_lsn = self.append_mesh_wal(&mesh_mutation)?;
 
                     // Merge only after WAL durability so recovery can
                     // reconstruct the local node's CRDT history.
@@ -477,7 +488,7 @@ impl EnforcementService {
                             incarnation: delta.dot.incarnation,
                             counter: delta.dot.counter,
                         };
-                        self.append_mesh_wal(&unblock_mutation)?;
+                        wal_lsn = self.append_mesh_wal(&unblock_mutation)?;
                     }
                     for delta in &deltas {
                         mesh.merge_unblock_delta(delta);

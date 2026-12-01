@@ -523,6 +523,20 @@ impl AworsetBlocklist {
                         *baseline = (*baseline).max(*epoch);
                     }
                 }
+                // Seed the peer ack epoch from the persisted baseline: after a
+                // restart peer_acks starts empty, so a peer whose baseline is
+                // 100 would need 100 further acknowledgements before GC could
+                // collect. One ack past the baseline is the intended contract.
+                for (peer, epoch) in peers {
+                    let mut peer_epoch = self.peer_acks.entry(*peer).or_insert(PeerEpoch {
+                        peer_node_id: *peer,
+                        incarnation: Uuid::new_v4(),
+                        epoch: 0,
+                        last_acknowledged_lsn: 0,
+                        tombstone_expiry_epoch: u64::MAX,
+                    });
+                    peer_epoch.epoch = peer_epoch.epoch.max(*epoch);
+                }
             }
         }
         for delta in &snapshot.blocks {
@@ -670,9 +684,14 @@ impl AworsetBlocklist {
     /// * `acked_lsn` - The WAL LSN that the peer has acknowledged up to
     ///
     /// # Safety
-    /// This method is safe to call concurrently as it uses the thread-safe
-    /// DashMap for peer_acks.
+    /// Safe to call concurrently: `peer_acks` is a DashMap and the read-modify-
+    /// write is serialized by `mutation_lock` (same lock as tombstone creation).
     pub fn peer_acknowledged(&self, peer_node_id: u32, acked_lsn: u64) {
+        // Same lock as tombstone creation/expiry: the baseline captured at
+        // removal time and the ack epoch must be read and written in one
+        // order, or an ack that lands between capture and insert is counted
+        // as "after the removal" and the tombstone is collected too early.
+        let _mutation_guard = self.mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut epoch = self.peer_acks.entry(peer_node_id).or_insert(PeerEpoch {
             peer_node_id,
             incarnation: Uuid::new_v4(),
@@ -1412,6 +1431,52 @@ mod tests {
             0,
             "per-peer baseline must survive export/restore, not collapse to the global max"
         );
+    }
+
+    #[test]
+    fn tombstone_gc_needs_only_one_ack_after_restart() {
+        // F-005 restart: the persisted per-peer baseline must seed the ack
+        // epoch, otherwise a peer at baseline 100 needs 100 fresh
+        // acknowledgements before its tombstone can ever be collected.
+        use std::net::Ipv4Addr;
+        let node1 = AworsetBlocklist::new(1);
+        let node2 = AworsetBlocklist::new(2);
+        node1.set_expected_peers([2]);
+        for lsn in 1..=100 {
+            node1.peer_acknowledged(2, lsn);
+        }
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4));
+        let ban = node2.record_ban(ip, 60_000, 1);
+        assert!(node1.merge_delta(&ban));
+        assert_eq!(node1.record_unban(ip).len(), 1);
+
+        let restarted = AworsetBlocklist::new(1);
+        restarted.set_expected_peers([2]);
+        restarted.restore_snapshot(&node1.export_snapshot());
+        restarted.peer_acknowledged(2, 1);
+        restarted.gc_tombstones();
+        assert_eq!(restarted.tombstones.len(), 0);
+    }
+
+    #[test]
+    fn acknowledgement_serializes_with_tombstone_creation() {
+        // An ack that lands between baseline capture and tombstone insert must
+        // not be counted as "after the removal".
+        let node = std::sync::Arc::new(AworsetBlocklist::new(1));
+        node.set_expected_peers([2]);
+
+        let guard = node.mutation_lock.lock().unwrap();
+        let handle = {
+            let node = node.clone();
+            std::thread::spawn(move || {
+                node.peer_acknowledged(2, 7);
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!handle.is_finished(), "ack must block on the mutation lock");
+        drop(guard);
+        handle.join().unwrap();
+        assert_eq!(node.peer_acks.get(&2).unwrap().epoch, 1);
     }
 
     #[test]
