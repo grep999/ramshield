@@ -1378,6 +1378,7 @@ mod send_assert {
 /// F-02: a multi-dot unblock is ONE durability unit — one record carrying
 /// every dot. Per-dot records made it N independent commits, so a mid-loop
 /// failure left a durable partial unblock the caller was told failed.
+#[cfg(feature = "mesh")]
 #[tokio::test]
 async fn multi_dot_unblock_is_a_single_wal_record() {
     let dir =
@@ -1455,6 +1456,7 @@ async fn multi_dot_unblock_is_a_single_wal_record() {
 
 /// F-03: an unblock with no observed dot still mutates the store, so it
 /// still needs a durable record. The mesh branch used to journal nothing.
+#[cfg(feature = "mesh")]
 #[tokio::test]
 async fn empty_dot_unblock_still_writes_a_wal_record() {
     let dir = std::env::temp_dir().join(format!("rs_enf_empty_{}_{}", std::process::id(), "dots"));
