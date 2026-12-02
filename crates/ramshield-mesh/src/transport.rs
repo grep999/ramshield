@@ -1897,6 +1897,11 @@ fn now_ms() -> u64 {
 /// Number of recent frame nonces remembered per peer. A replay cache only
 /// has to outlive the acceptance window: a nonce older than
 /// MAX_CLOCK_SKEW_MS can never pass the timestamp check anyway.
+/// Documented limit: 4096 nonces per peer inside the 30 s skew window;
+/// once full, further unique nonces from that peer are rejected as replay
+/// until stale entries age out (see `ReplayCache::insert`). Raising this
+/// or moving to a per-peer sequence counter is the upgrade path once the
+/// peer protocol supports it.
 const MAX_REPLAY_CACHE: usize = 4096;
 
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);

@@ -1,9 +1,14 @@
 # RamShield Code Audit Report
 
 > **Historical assessment.** This report was produced against the audit-era
-> branch (pre-0.6.0). The P0/P1 findings below have since been worked through;
-> current master HEAD is `5876ccc8` (v0.6.0 release). Revalidate each finding
-> against that SHA before acting. Kept as audit evidence.
+> branch (pre-0.6.0, master HEAD `5876ccc8` at v0.6.0). The P0/P1 findings
+> below have since been worked through on that branch; the "Solution
+> Verification" claims reflect the audit-era branch only and do not assert
+> current master status. Current master HEAD is
+> `e953b8d31b7cf50fb42d963790f2223d2848059b`; carried-forward findings (mesh
+> replay-cache capacity M-1, convergence gate M-2, WAL poison recovery L-1
+> documented-intentional) are tracked against current master. Revalidate each
+> finding against current HEAD before acting. Kept as audit evidence.
 
 ## Executive Scorecard
 
