@@ -69,5 +69,5 @@ curl http://127.0.0.1:9999/metrics
 - Keep control plane on loopback or behind authenticated TLS boundary
 - XDP qualification requires actual kernel, driver, and capability verification
 - WAL must be enabled for production enforcement
-- See [TUNING.md] for detection threshold tuning
-- See [ARCHITECTURE.md] for runtime topology and data flow
+- See [Configuration](CONFIGURATION.md) for detection threshold tuning
+- See [Architecture](ARCHITECTURE.md) for runtime topology and data flow

@@ -40,8 +40,9 @@ A projection failure must be observable without corrupting authoritative state.
 | `ramshield-cgnat` | fixed-size SHM projection and CGNAT integration |
 | `ramshield-protocol` | IPC messages, authentication and replay defense |
 | `ramshield-metrics` | metrics, snapshots and health state |
-| `ramshield-analytics` | analytics primitives |
 | `ramshield-mesh` | experimental multi-node functionality |
+| `ramshield-bgp` | eBGP RTBH/FlowSpec speaker (opt-in) |
+| `ramshield-bgp-intel` | Prefix Strain Field core (no I/O) |
 | root `engine` | runtime composition, startup, recovery and orchestration |
 | root `ipc` | server boundary |
 | root `dashboard` | operator HTTP surface |

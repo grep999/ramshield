@@ -77,8 +77,10 @@ crates/
   ramshield-types
   ramshield-xdp
   ramshield-cgnat
-  ramshield-analytics
   ramshield-mesh
+  ramshield-bgp
+  ramshield-bgp-intel
+  ramwal
 
 scripts/
 tests/
