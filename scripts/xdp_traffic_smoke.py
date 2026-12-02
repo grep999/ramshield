@@ -73,9 +73,10 @@ def frame6(ext: bytes, l4: bytes, vlan: int = 0) -> bytes:
     """eth + [vlan tags] + IPv6 base(40) + ext chain + L4. ext must be a
     valid chain whose first next-header selects the L4 header (or 6/TCP)."""
     tags = b"".join(struct.pack("!HH", 0x8100, vlan) for _ in range(vlan))
+    inner_etype = struct.pack("!H", 0x86DD)
     etype = 0x8100 if vlan else 0x86DD
-    eth = DST_MAC + SRC_MAC + struct.pack("!H", etype) + tags
-    nh = ext[0] if ext else 6
+    eth = DST_MAC + SRC_MAC + struct.pack("!H", etype) + tags + inner_etype
+    nh = 51 if ext else 6
     ip6 = struct.pack("!IHBB", 0x60000000, len(ext) + len(l4), nh, 64) \
         + socket.inet_pton(socket.AF_INET6, "fd00:200::2") \
         + socket.inet_pton(socket.AF_INET6, "fd00:200::1")
@@ -91,7 +92,7 @@ def ext_chain_probe() -> int:
     s.bind((TX_IFACE, 0))
     for vlan in range(5):
         for size in (512, 516):
-            ext = _ah(6, size)  # single AH, next-header = TCP
+            ext = _ah(51, size)  # single AH, next-header = AH
             s.send(frame6(ext, _tcp_syn(), vlan))
     s.close()
     time.sleep(1)
