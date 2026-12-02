@@ -1,6 +1,6 @@
 # RamShield Production-Essential Audit Backlog
 
-**Target branch:** `master` · **Rows last assessed at:** `2c225d57` · **Current master HEAD:** `42474310bd4da1b666e502a994604c805891460c` (as stated by the audit brief; confirm with `git rev-parse HEAD`)
+**Target branch:** `master` · **Rows last assessed at:** `2c225d57` · **Current master HEAD:** `b6d9e4d4` (confirmed with `git rev-parse HEAD`)
 
 **Status note:** the row assessments below were rebuilt against `2c225d57`
 (2026-11-08). Many commits have landed since, including the BGP wire-hardening

@@ -1,5 +1,10 @@
 # RamShield Independent Audit Report (CORRECTED)
 
+> **Status: HISTORICAL.** This report was produced against master HEAD
+> `4cb692d89803d6e4e391d3a39ca2aecb8463bf66` (2026-11-28). The findings
+> below reflect that tree. Current master HEAD is `b6d9e4d4`; revalidate
+> each finding against current HEAD before acting. Kept as audit evidence.
+
 **Date**: 2026-11-28  
 **Auditor**: Independent external audit (Hermes ramshield profile)  
 **Scope**: Full repository, all workspace crates, committed tree AND dirty tree separately

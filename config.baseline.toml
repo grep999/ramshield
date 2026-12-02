@@ -147,7 +147,7 @@ tls_enabled = false
 # ─────────────────────────────────────────────────────────────────────────────
 [wal]
 enabled = true
-dir = "/tmp/ramshield-wal"
+dir = "/var/lib/ramshield/wal"
 # GroupCommit = fsync amortized across concurrent commits (~100ms window).
 # Flush = fdatasync per write (slower, safer). Use "flush" only when every
 # block must survive power loss.
@@ -191,9 +191,10 @@ enabled = false
 interface = "eth0"
 # "skb" (generic, works everywhere) or "drv" (native, production NICs).
 mode = "drv"
-# When XDP attach fails, continue in-band (DEGRADED). Default false:
-# configured XDP not attached = FAILED (/healthz 503).
-allow_inband_fallback = true
+# When XDP attach fails, continue in-band (DEGRADED). Code default is false
+# (fail-closed: attach failure prevents startup, /healthz 503).
+# Set true only for dev/test.
+allow_inband_fallback = false
 # Autonomous protection qualified only for native/driver XDP.
 require_native_for_autonomous = true
 # Refuse autonomous startup if RSS cannot be rebalanced.

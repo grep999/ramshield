@@ -1,6 +1,6 @@
 # RamShield Fail-Safe Behavior Documentation
 
-This document describes the fail-safe policies implemented across RamShield's critical components. It was last checked against the source on 2026-10-22; every claim below names the file it is about.
+This document describes the fail-safe policies implemented across RamShield's critical components. It was last checked against the source on 2026-12-02 (master HEAD `b6d9e4d4`); every claim below names the file it is about.
 
 ## Executive Summary
 
@@ -31,7 +31,7 @@ purpose, and each one states its own behaviour:
 ### 1. Kernel-Level Fail-Open (XDP Dataplane)
 **Location**: `crates/ramshield-enforcement/src/xdp.rs:5`
 
-**Policy**: Map update failure at kernel level returns `Err`, preserving caller's in-band state.
+**Policy**: Map update failure at kernel level returns `Err`, preserving caller's in-band state. The eBPF program itself fails open on packets it cannot parse (returns `XDP_PASS`); a map update failure is a userspace error, not a kernel verdict.
 
 **Mechanism**:
 - When BPF map operations (insert/remove) fail, the `apply_block()` and `apply_unblock()` functions return `EnforcementError` rather than silently succeeding
@@ -57,7 +57,7 @@ fn apply_block(&mut self, ip: IpAddr, _decision_id: Uuid, ttl_seconds: u64) -> R
 ### 2. Defensive SystemTime Handling (Authentication)
 **Location**: `crates/ramshield-protocol/src/auth.rs:58-61`
 
-**Policy**: System clock errors do not crash authentication flows; default to timestamp=0.
+**Policy**: System clock errors do not crash authentication flows; default to timestamp=0. The timestamp check (`MAX_CLOCK_SKEW_MS`, 10 s) then rejects the frame as outside the allowed skew window rather than panicking.
 
 **Mechanism**:
 - `SystemTime::now().duration_since(UNIX_EPOCH)` is replaced with defensive `.map(|d| d.as_millis() as u64).unwrap_or(0)`
@@ -79,7 +79,7 @@ if ts_ms.abs_diff(now) > MAX_CLOCK_SKEW_MS {
 **Risk if Compromised**: Without this fix, any NTP sync or clock adjustment would panic the authentication daemon, causing complete service outage.
 
 ### 3. Error Propagation with Context (WAL & Storage)
-**Location**: `crates/ramshield-enforcement/src/xdp.rs:525-533`, `crates/ramshield-storage/src/wal.rs`
+**Location**: `crates/ramshield-enforcement/src/xdp.rs:525-533`, `crates/ramwal/src/wal.rs` (the WAL is implemented in `ramwal`; `ramshield-storage` is a thin adapter over it)
 
 **Policy**: All map/WAL errors preserve failure context for logging and monitoring.
 
@@ -114,7 +114,7 @@ These fail-safe behaviors are enforced as gate criteria before production deploy
 
 | Gate | Requirement | Status |
 |------|-------------|--------|
-| **Gate 1** | All map operations return `Result` on failure (no bare `.unwrap()` in production paths) | ✅ Enforcement XDP: Fixed; WAL: Pending test refactor |
+| **Gate 1** | All map operations return `Result` on failure (no bare `.unwrap()` in production paths) | ✅ Enforcement XDP: Fixed; WAL: Fixed (`ramwal` returns `Result`, poison recovered via `into_inner`) |
 | **Gate 2** | Clock errors handled defensively (no panic on SystemTime failure) | ✅ Auth module: Fixed |
 | **Gate 3** | Error context preserved (no `.map_err(Foo)` without `?` context) | ✅ Both modules: Fixed |
 | **Gate 4** | Every subsystem's fail-safe behaviour documented | ⚠️ Partial — the dataplane is fail-open by design (section 1), so there is no single fail-closed contract to verify; what is verified is that each subsystem states its own behaviour |
@@ -125,7 +125,7 @@ These fail-safe behaviors are enforced as gate criteria before production deploy
 - [x] Auth time handling: `.unwrap_or(0)` defensive pattern in place
 - [x] WAL operations: Error mapping to `RsError::Io(...)` configured
 - [x] Reconcile iteration: `MapError::from(e)` with context preservation
-- [ ] Full WAL test suite: Requires `Result<(), RsError>` return type handling (P2 effort)
+- [x] Full WAL test suite: `ramwal` recovery, checkpoint, and corruption tests pass (see `crates/ramwal/src/recovery.rs` and `crates/ramshield-storage/tests/recovery_test.rs`)
 
 ## Related Documentation
 
@@ -135,7 +135,5 @@ These fail-safe behaviors are enforced as gate criteria before production deploy
 
 ## Remaining Action Items
 
-1. **WAL Test Refactoring** (P2 effort): Convert `wal_checkpoint_flow()` test from `()->()` to `Result<(), RsError>` to enable full error propagation fixes
-2. **Monitoring Integration**: Add metrics for fail-safe triggers (map errors, auth clock fallsbacks)
-3. **Cross-Crate Validation**: The subsystems have different postures by
-   design; the check is that each one states its own, not that they agree
+1. **Monitoring Integration**: Add metrics for fail-safe triggers (map errors, auth clock fallsbacks)
+2. **Cross-Crate Validation**: The subsystems have different postures by design; the check is that each one states its own, not that they agree

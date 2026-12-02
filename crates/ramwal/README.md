@@ -86,15 +86,14 @@ the incomplete tail back to the last verified record.
 
 ## Documentation
 
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — layering, flows, boundaries
-- [`docs/FORMAT.md`](docs/FORMAT.md) — the on-disk format, **authoritative**
-- [`docs/RECOVERY.md`](docs/RECOVERY.md) — scanner algorithm and rules
-- [`docs/DURABILITY.md`](docs/DURABILITY.md) — the sync contract and modes
-- [`docs/CHECKPOINTING.md`](docs/CHECKPOINTING.md) — snapshot ownership, retention
-- [`docs/CORRUPTION.md`](docs/CORRUPTION.md) — damage classification matrix
-- [`docs/API_FREEZE.md`](docs/API_FREEZE.md) — frozen public surface
-- [`RELEASES.md`](RELEASES.md) — release notes
-- [`SECURITY.md`](SECURITY.md) — what is and is not a security boundary
+The on-disk format, recovery rules, durability contract, and corruption
+classification are documented inline in the source:
+
+- [`src/record.rs`](src/record.rs) — on-disk record layout (authoritative)
+- [`src/recovery.rs`](src/recovery.rs) — scanner algorithm and rules
+- [`src/config.rs`](src/config.rs) — durability modes and the sync contract
+- [`src/segment.rs`](src/segment.rs) — segment naming, rotation, retention
+- [`src/wal.rs`](src/wal.rs) — the `Wal` handle, `append`, `sync`, `checkpoint`
 
 ## License
 

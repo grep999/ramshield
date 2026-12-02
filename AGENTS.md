@@ -43,8 +43,8 @@ cargo test -p ramshield-storage
 # Quick local run (requires config.toml)
 cargo run --release --features full -- --config config.toml
 
-# Start XDP daemon
-./target/release/ramshield-xdp --config config.toml
+# Start the daemon (XDP mode; requires --features full)
+./target/release/ramshield --config config.toml
 
 # Run mesh services
 cargo run --release --features mesh
@@ -58,7 +58,7 @@ cargo run --release --features bgp
 ### Language Standards
 - **Indentation**: 4 spaces (Rust default)
 - **Naming**: snake_case for functions/variables, PascalCase for types
-- **Modules**: camelCase (e.g., `Aworset`, `BlocklistKey`)
+- **Modules**: PascalCase (e.g., `Aworset`, `BlocklistKey`)
 - **Constants**: UPPERCASE_SNAKE_CASE (e.g., `PERMANENT`, `MAX_SYNC_FRAME_ENTRIES`)
 - **Documentation**: `///` doc comments for all public APIs
 

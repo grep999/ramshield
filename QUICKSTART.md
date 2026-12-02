@@ -13,7 +13,7 @@ No kernel capabilities or XDP setup needed — safe mode runs entirely in usersp
 ## Step 1: One-Command Install (2 minutes)
 
 ```bash
-curl -fsSL https://ramshield.io/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/grep999/ramshield/master/scripts/install.sh | sudo bash -s -- --version 0.6.0
 ```
 
 This downloads the latest binary, creates a system user, writes a safe-mode
@@ -152,10 +152,10 @@ Before going to production:
    ```
 
 2. **Enable XDP** — for full throughput, set `xdp.enabled = true` in
-   config.toml and grant `CAP_NET_ADMIN` to the binary:
+   config.toml and grant the required capabilities to the binary:
 
    ```bash
-   setcap cap_net_admin+ep /usr/local/bin/ramshield
+   setcap cap_net_admin,cap_perfmon,cap_bpf+ep /usr/local/bin/ramshield
    ```
 
 3. **Tune thresholds** — adjust `detection.rps_threshold` based on your
@@ -186,7 +186,7 @@ Before going to production:
 | `WAL segment creation failed` | Ensure `/var/lib/ramshield/wal` is writable by `ramshield` user |
 | Traffic returns 502 | RamShield not running; check `systemctl status ramshield` |
 | No blocks detected | Lower `detection.rps_threshold` or increase traffic volume |
-| `CAP_NET_ADMIN` missing (XDP mode) | `setcap cap_net_admin+ep /usr/local/bin/ramshield` |
+| `CAP_NET_ADMIN` / `CAP_BPF` / `CAP_PERFMON` missing (XDP mode) | `setcap cap_net_admin,cap_perfmon,cap_bpf+ep /usr/local/bin/ramshield` |
 
 ## Next Steps
 

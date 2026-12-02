@@ -51,8 +51,10 @@ Detection runs in userspace. XDP is the enforcement boundary, not the detector.
 | `ramshield-protocol` | IPC request/response/auth contract |
 | `ramshield-xdp` | userspace XDP loader and eBPF program |
 | `ramshield-cgnat` | CGNAT telemetry support |
-| `ramshield-analytics` | batch analytics |
 | `ramshield-mesh` | multi-instance coordination code; not the primary single-node deployment model |
+| `ramshield-bgp` | eBGP RTBH/FlowSpec speaker (opt-in, `[bgp].enabled`) |
+| `ramshield-bgp-intel` | Prefix Strain Field core (no protocol I/O) |
+| `ramwal` | WAL persistence: append-only log, checkpoints, snapshots |
 
 ## Enforcement order
 

@@ -28,6 +28,12 @@
   path, FIFO writer and `doctor`.
 - Docs: `/metrics` authentication policy corrected; BACKLOG header and F23 text
   no longer describe superseded state.
+- WAL: lock poisoning recovered via `PoisonError::into_inner` instead of
+  `.unwrap()` — a panic inside a critical section no longer cascades into
+  re-panic on the next operation.
+- Mesh: documented replay-cache capacity limit (4096 nonces per peer inside
+  the 30 s skew window; once full, further unique nonces are rejected as
+  replay until stale entries age out).
 - New advisory `strict-lints` workflow and `scripts/strict_lints.sh`.
 
 ## 0.6.0 — Security gateway closure and maturity hardening (2026-10-29)
