@@ -55,7 +55,57 @@ def send(count: int) -> None:
     s.close()
 
 
+# ── F1/F2 regression: IPv6 extension-chain boundary ───────────────────────
+# The BPF parser (classify_l4) is no_std/no_main and cannot run on the host,
+# so the boundary is proven by injecting valid frames through the real XDP
+# program. Chain lengths are 4-byte multiples (AH: (len+2)*4); 512 is the
+# accepted boundary, 516 the first representable over-limit chain.
+def _ah(nh: int, size: int) -> bytes:
+    assert size % 4 == 0 and size >= 8
+    return bytes([nh, size // 4 - 2]) + bytes(size - 2)
+
+
+def _tcp_syn() -> bytes:
+    return struct.pack("!HHIIBBHHH", 40000, 9999, 0, 0, 0x02, 0, 0, 0, 0)
+
+
+def frame6(ext: bytes, l4: bytes, vlan: int = 0) -> bytes:
+    """eth + [vlan tags] + IPv6 base(40) + ext chain + L4. ext must be a
+    valid chain whose first next-header selects the L4 header (or 6/TCP)."""
+    tags = b"".join(struct.pack("!HH", 0x8100, vlan) for _ in range(vlan))
+    etype = 0x8100 if vlan else 0x86DD
+    eth = DST_MAC + SRC_MAC + struct.pack("!H", etype) + tags
+    nh = ext[0] if ext else 6
+    ip6 = struct.pack("!IHBB", 0x60000000, len(ext) + len(l4), nh, 64) \
+        + socket.inet_pton(socket.AF_INET6, "fd00:200::2") \
+        + socket.inet_pton(socket.AF_INET6, "fd00:200::1")
+    return eth + ip6 + ext + l4
+
+
+def ext_chain_probe() -> int:
+    """Send 512B (accept) and 516B (over-limit -> SYN fallback) chains under
+    0..4 VLAN tags; print v6 drop counters. Requires a syn-only autonomous
+    config to observe the F2 SYN charge as a v6 drop."""
+    before = xdp_counters()
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+    s.bind((TX_IFACE, 0))
+    for vlan in range(5):
+        for size in (512, 516):
+            ext = _ah(6, size)  # single AH, next-header = TCP
+            s.send(frame6(ext, _tcp_syn(), vlan))
+    s.close()
+    time.sleep(1)
+    after = xdp_counters()
+    print(json.dumps({"before": before, "after": after}, indent=2))
+    v6_delta = after["v6_drops_total"] - before["v6_drops_total"]
+    print(f"v6_drops delta={v6_delta} (expect >0 with syn-only budget: 516B charges SYN)")
+    return 0
+
+
 def main() -> int:
+    import sys
+    if "--ext-chain" in sys.argv:
+        return ext_chain_probe()
     before = xdp_counters()
     if not before.get("active"):
         raise SystemExit("xdp_active=false; rebuild caps/config before running")

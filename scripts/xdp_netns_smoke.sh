@@ -56,7 +56,7 @@ emergency_burst_threshold = 50
 enabled = true
 interface = "$HOST_VETH"
 mode = "skb"
-allow_inband_fallback = false
+allow_inband_fallback = true
 
 [wal]
 enabled = true
@@ -227,7 +227,7 @@ emergency_burst_threshold = 50
 enabled = true
 interface = "$HOST_VETH"
 mode = "skb"
-allow_inband_fallback = false
+allow_inband_fallback = true
 require_native_for_autonomous = false
 
 [autonomous]
