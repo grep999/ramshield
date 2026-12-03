@@ -150,7 +150,7 @@ fn ansible_renders_a_full_pinned_server_deployment() {
 
     // 3. template has the complete server profile Deployment
     for needle in [
-        "image: {{ k8s_image | default('ghcr.io/grep999/ramshield') }}:{{ k8s_image_tag | default('0.6.0') }}",
+        "image: {{ k8s_image | default('ghcr.io/grep999/ramshield') }}:{{ k8s_image_tag | default('0.7.0') }}",
         "name: ramshield-admin",
         "claimName: ramshield-wal",
         "configMap:\n            name: ramshield-config",

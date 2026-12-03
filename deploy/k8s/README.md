@@ -50,13 +50,13 @@ XDP remains kernel/driver/NIC dependent and must be qualified on target nodes.
 ## Build and deploy
 
 ```bash
-docker build --build-arg RAMSHIELD_VERSION=0.6.0 -t ghcr.io/grep999/ramshield:0.6.0 .
+docker build --build-arg RAMSHIELD_VERSION=0.7.0 -t ghcr.io/grep999/ramshield:0.7.0 .
 
 # Build the host-network node guard after producing target/release/ramshield.
-docker build -f Containerfile.node-guard -t ghcr.io/grep999/ramshield:0.6.0-node .
+docker build -f Containerfile.node-guard -t ghcr.io/grep999/ramshield:0.7.0-node .
 
-docker push ghcr.io/grep999/ramshield:0.6.0
-docker push ghcr.io/grep999/ramshield:0.6.0-node
+docker push ghcr.io/grep999/ramshield:0.7.0
+docker push ghcr.io/grep999/ramshield:0.7.0-node
 kubectl apply -f deploy/k8s/
 ```
 

@@ -13,7 +13,7 @@ No kernel capabilities or XDP setup needed — safe mode runs entirely in usersp
 ## Step 1: One-Command Install (2 minutes)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/grep999/ramshield/master/scripts/install.sh | sudo bash -s -- --version 0.6.0
+curl -fsSL https://raw.githubusercontent.com/grep999/ramshield/master/scripts/install.sh | sudo bash -s -- --version 0.7.0
 ```
 
 This downloads the latest binary, creates a system user, writes a safe-mode

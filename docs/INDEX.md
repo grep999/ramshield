@@ -1,6 +1,6 @@
 # RamShield Documentation Index
 
-This is the canonical documentation map for RamShield 0.6.0. The repository is a Linux-native, single-node ingress-defense system. The userspace state and WAL are authoritative; XDP is a kernel projection.
+This is the canonical documentation map for RamShield 0.7.0. The repository is a Linux-native, single-node ingress-defense system. The userspace state and WAL are authoritative; XDP is a kernel projection.
 
 ## Operators
 

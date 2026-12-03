@@ -40,7 +40,7 @@ esac
 # Fetch latest release info from GitHub API (no VERSION pin required)
 REPO="grep999/ramshield"
 API="https://api.github.com/repos/$REPO/releases/latest"
-LATEST=$(curl -fsSL --retry 5 -H "Accept: application/vnd.github.v3+json" "$API" | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'].lstrip('v'))" 2>/dev/null || echo "0.6.0")
+LATEST=$(curl -fsSL --retry 5 -H "Accept: application/vnd.github.v3+json" "$API" | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'].lstrip('v'))" 2>/dev/null || echo "0.7.0")
 VERSION="${VERSION:-$LATEST}"
 
 if [ -z "$VERSION" ] || [ "$VERSION" = "null" ]; then

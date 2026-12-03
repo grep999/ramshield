@@ -1,5 +1,58 @@
 # Changelog
 
+## 0.7.0 — 2026-12-02
+
+Layered defense: kernel-first XDP, opt-in upstream BGP escalation, mesh
+reliability hardening, fail-closed defaults. 149 commits since 0.6.0.
+See `docs/RELEASE_NOTES_0.7.0.md` for the full list and
+`docs/DIRECTION_0.7.md` for the design direction.
+
+### Added
+- `ramshield-bgp`: eBGP RTBH (RFC 7999) and FlowSpec (RFC 8955/8956) speaker,
+  integrated behind `--features bgp` and `[bgp].enabled` (off by default).
+  Reconciles blocked IPv4 → BLACKHOLE/NO_EXPORT announcements, withdraws on
+  clear. Explicit router ID required; HMAC-SHA256 PDU auth (non-standard, WIP);
+  Schmitt trigger hysteresis. Metrics: `bgp_session_established`,
+  `bgp_announce_total`, `bgp_withdraw_total`, `bgp_last_error`.
+- `ramshield-discovery`: passive production-environment discovery (hourly
+  traffic shape, calendar, workload declarations).
+- `ramwal` promoted out of `crates/ramshield-storage`.
+- `crates/ramshield-mesh/README.md`.
+
+### Changed
+- XDP: autonomous per-CPU PPS guard in the kernel program (userspace
+  precomputes budgets); IPv6 extension-chain walk bounded at compile time
+  (`MAX_EXT_CHAIN=512`); fragment offset read byte-wise; v4-mapped IPv6
+  canonicalized to the v4 maps; CIDR TTL enforced in the dataplane; single
+  `CLOCK_MONOTONIC` source; drop-event throttle 1/64 per CPU under flood.
+- Config defaults now fail closed: `allow_inband_fallback = false`,
+  `allow_volatile_fallback = false`; WAL dir defaults to
+  `/var/lib/ramshield/wal`.
+- Mesh: per-peer HMAC keys (no cluster-wide key), replay cache 4096/peer with
+  30s skew window, CRDT provenance (ClusterDot) in snapshot and WAL, durable
+  acknowledgement with real WAL LSN, tombstone collection per-peer ack LSN.
+- WAL: lock poisoning recovered via `PoisonError::into_inner` instead of
+  cascading re-panic.
+
+### Fixed
+- Audit remediation F-001..F-024, R-01..R-05, RS-001..RS-013: restart
+  recovery, pre-aggregation clock, single-record WAL writes, ack race, BPF
+  fragment/AH/exhaustion handling, capacity accounting.
+- P0: LZ4 expansion failure now falls back to uncompressed instead of
+  aborting recovery; RAM capacity accounted on replacement.
+- P1: `unreachable!` in 11 IPC handlers → HTTP 500; gauge decrements
+  saturate; checkpoint bounded at 512 MiB.
+- Mesh F-01/F-02/F-03: stale ack rejection, multi-dot unblock in a single WAL
+  record, unblock with no dot journaled.
+
+### Known gaps
+- BGP: no real-peer interop evidence; HMAC framing non-standard; no
+  RPKI/OTC/GTSM; not full RFC 7606.
+- Mesh: experimental, not production-ready (convergence, lifecycle and
+  bounded-state gates open).
+- XDP: qualified for native `drv` mode; `skb`/generic mode available but not
+  autonomous-qualified.
+
 ## Unreleased — audit remediation
 
 - XDP: the first-line autonomous PPS guard is now implemented in the kernel

@@ -26,7 +26,7 @@ spec:
         - operator: Exists
       containers:
         - name: ramshield
-          image: ghcr.io/grep999/ramshield:0.6.0-node
+          image: ghcr.io/grep999/ramshield:0.7.0-node
           imagePullPolicy: IfNotPresent
           args: ["--config", "/etc/ramshield/config.toml"]
           securityContext:
