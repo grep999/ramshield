@@ -27,11 +27,11 @@ const GROUP_COMMIT_WINDOW_NS: u64 = 100_000_000;
 /// OPEN --write failure--> POISONED --reopen--> RECOVERY --> OPEN
 /// ```
 ///
-/// Lock poisoning is recovered with `PoisonError::into_inner`, never
-/// `.unwrap()`: after a panic inside a critical section the mutex is
-/// poisoned, and unwrapping would re-panic on the very next operation —
-/// cascading failure in a durability component. Recovering the inner state
-/// lets the caller retry or reopen instead.
+/// Lock poisoning is recovered with `PoisonError::into_inner`, never by
+/// unwrapping the lock result: after a panic inside a critical section the
+/// mutex is poisoned, and unwrapping would re-panic on the very next
+/// operation — cascading failure in a durability component. Recovering the
+/// inner state lets the caller retry or reopen instead.
 pub struct Wal {
     inner: Arc<Mutex<Inner>>,
     compression: Compression,
