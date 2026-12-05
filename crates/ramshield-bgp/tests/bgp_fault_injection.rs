@@ -7,7 +7,6 @@ use ramshield_bgp::fsm::{BgpEvent, BgpFsm, BgpState};
 use ramshield_bgp::messages::BgpHeader;
 use ramshield_bgp::{BgpConfig, BgpError, verify_hmac};
 use std::net::IpAddr;
-use std::time::Duration;
 
 /// Verify that a sequence of BGP FSM events produces the expected state transitions.
 /// Simulates a session that establishes, receives a notification (peer error),

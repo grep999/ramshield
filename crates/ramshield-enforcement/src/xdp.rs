@@ -943,7 +943,6 @@ mod tests {
         assert_eq!(AyaXdpApplier::new("eth0", "skb").flags, XdpMode::Skb);
     }
 
-    #[test]
     /// F-07: a TTL so large it would encode PERMANENT must saturate to the
     /// largest finite expiry instead of silently becoming permanent.
     #[test]
@@ -953,6 +952,7 @@ mod tests {
         assert_eq!(v, PERMANENT - 1);
     }
 
+    #[test]
     fn blocklist_value_ttl_zero_is_permanent() {
         assert_eq!(blocklist_value(1_000, 0), PERMANENT);
     }
