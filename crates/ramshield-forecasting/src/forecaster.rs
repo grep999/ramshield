@@ -18,17 +18,21 @@ impl PeakReservoir {
         if dev <= 0.0 {
             return false;
         }
-        if self.vals.len() == self.cap {
-            // True reservoir sampling: keep a uniform sample of the stream
-            // seen so far (xorshift64 — deterministic, no dependency).
-            self.rng ^= self.rng << 13;
-            self.rng ^= self.rng >> 7;
-            self.rng ^= self.rng << 17;
-            let idx = (self.rng as usize) % self.cap;
-            self.vals[idx] = dev;
+        // F-026: true reservoir sampling — the replace index is drawn over
+        // ALL observations seen, so early samples are not progressively
+        // discarded at a fixed rate.
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        let idx = (self.rng as usize) % self.ticks as usize;
+        if idx < self.cap {
+            if self.vals.len() == self.cap {
+                self.vals[idx] = dev;
+            } else {
+                self.vals.push(dev);
+            }
             true
         } else {
-            self.vals.push(dev);
             false
         }
     }
@@ -77,6 +81,7 @@ impl Forecaster {
             bayesian: tokio::sync::Mutex::new(HypothesisTracker::new()),
             prev_entropy: tokio::sync::Mutex::new(0.0),
             last_slow_ramp_warn_ms: std::sync::atomic::AtomicU64::new(0),
+            last_forecast_block_ms: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -114,7 +119,10 @@ impl Forecaster {
         };
         // CUSUM is two-sided: it needs the signed residual. Magnitude-based
         // consumers (metrics, Bayesian likelihoods, spot alarms) use abs.
+        // F-027: keep the SIGNED z for the directional likelihoods (H1/H3 have
+        // negative-z branches); only magnitude-based consumers take abs.
         let z = z_signed.abs();
+        let _ = z;
 
         let cusum_alarm = self.cusum.lock().await.update(z_signed);
 
@@ -170,7 +178,7 @@ impl Forecaster {
         // ── Bayesian update ──────────────────────────────────────────────────
         let hypothesis = {
             let mut bt = self.bayesian.lock().await;
-            let p = bt.bayesian_update(z, delta_h, threat, cusum_alarm);
+            let p = bt.bayesian_update(z_signed, delta_h, threat, cusum_alarm);
             let priors = p;
             let decision = bt.best_above_threshold();
 
@@ -284,10 +292,27 @@ impl Forecaster {
 
         let mut n = 0usize;
         let mut rejected_q = 0u32;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut cooldown = self.last_forecast_block_ms.lock().await;
         for &(ip, threat) in sample {
             if threat <= 0.7 {
                 continue;
             }
+            // F-017: same (ip, reason) admission contract as detection.
+            if !forecast_cooldown_allows(
+                cooldown.get(&ip).copied(),
+                now_ms,
+                FORECAST_BLOCK_TTL_SECS,
+            ) {
+                continue;
+            }
+            if cooldown.len() >= 4096 && !cooldown.contains_key(&ip) {
+                cooldown.clear();
+            }
+            cooldown.insert(ip, now_ms);
             let cmd = EnforceCommand {
                 decision_id: Uuid::new_v4(),
                 policy_version: 1,
@@ -332,5 +357,45 @@ impl Forecaster {
         if n > 0 {
             info!("pre-emptive blocks: {}", n);
         }
+    }
+}
+
+#[cfg(test)]
+mod reservoir_tests {
+    use super::PeakReservoir;
+
+    /// F-026: after the reservoir fills, the sample must still be uniform —
+    /// a filled reservoir's quantile is not the newest value.
+    #[test]
+    fn filled_reservoir_keeps_early_values() {
+        let mut r = PeakReservoir::new(16);
+        for _ in 0..16 {
+            r.push(1.0);
+        }
+        for _ in 0..2000 {
+            r.push(2.0);
+        }
+        // One late outlier: true reservoir keeps it with p = 16/2001; the
+        // biased replace-one-slot version keeps it with certainty.
+        r.push(9999.0);
+        // The biased version replaces a slot on EVERY observation, so the
+        // outlier is always retained; true reservoir keeps it with p=16/2017.
+        assert!(
+            !r.vals.contains(&9999.0),
+            "reservoir is biased to the newest value"
+        );
+    }
+}
+
+#[cfg(test)]
+mod cooldown_tests {
+    use super::forecast_cooldown_allows;
+
+    /// F-017: a second forecast block for the same IP is suppressed inside the TTL.
+    #[test]
+    fn second_block_inside_ttl_is_suppressed() {
+        assert!(forecast_cooldown_allows(None, 0, 60));
+        assert!(!forecast_cooldown_allows(Some(1_000), 2_000, 60));
+        assert!(forecast_cooldown_allows(Some(1_000), 61_000, 60));
     }
 }

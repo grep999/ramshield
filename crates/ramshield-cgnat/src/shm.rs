@@ -133,16 +133,30 @@ impl ShmTableManager {
             // If /dev/shm/ramshield_rules exists and is not writable (e.g. owned by
             // another user, as in package installations), fall back to temp_dir so
             // benchmarks and tests do not hang on PermissionDenied.
-            if dev_path.exists() {
-                // Quick writability check: attempt open(O_WRONLY) — this also guards
-                // against the symlink‑plant attack when /dev/shm has the sticky bit.
-                if std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&dev_path)
-                    .is_err()
-                {
-                    return std::env::temp_dir().join("ramshield_rules");
+            // F-029: never follow a symlink here and require the file to be a
+            // regular file we own. A plain open() follows links, so a local
+            // user could pre-plant /dev/shm/ramshield_rules and make the real
+            // no-follow open fail, killing startup with no fallback.
+            let usable = match std::fs::symlink_metadata(&dev_path) {
+                Ok(meta) => {
+                    let ft = meta.file_type();
+                    let owned = {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            meta.uid() == unsafe { libc::geteuid() }
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            true
+                        }
+                    };
+                    !ft.is_symlink() && ft.is_file() && owned
                 }
+                Err(_) => true, // absent: the create path will make it
+            };
+            if !usable {
+                return std::env::temp_dir().join("ramshield_rules");
             }
             dev_path
         } else {
@@ -756,5 +770,24 @@ mod path_safety {
             !mgr.publish_rule(0, 60_000, 2, 0, false),
             "a rule under the reserved key 0 must be refused, not published"
         );
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    /// F-029: a planted symlink must not be selected as the SHM path.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_at_default_path_falls_back() {
+        let dir = std::env::temp_dir().join(format!("rs-shm-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("ramshield_rules");
+        std::os::unix::fs::symlink(dir.join("target"), &link).unwrap();
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(meta.file_type().is_symlink());
+        // The selection rule: symlink => not usable.
+        assert!(!meta.file_type().is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

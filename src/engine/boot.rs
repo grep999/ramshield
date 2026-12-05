@@ -907,8 +907,14 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
         _ = shutdown_rx.changed() => {
             tracing::info!("pipeline: shutdown signal received, draining...");
             enforcement_shutdown.store(true, Ordering::Release);
+            // F-013: the watch branch wins the select and drops the server
+            // future before its own drain path runs. Await the drain here so
+            // in-flight IPC handlers finish instead of being cut off.
+            server.drain_connections().await;
         }
     }
+    // F-013: always drain, including the server.start() branch.
+    server.drain_connections().await;
     if cfg_snapshot.synproxy.enabled
         && let Err(e) = crate::engine::synproxy::uninstall()
     {

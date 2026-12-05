@@ -327,7 +327,7 @@ impl IpcServer {
         }
     }
 
-    async fn drain_connections(&self) {
+    pub(crate) async fn drain_connections(&self) {
         let start = Instant::now();
         while self.active_connections.load(Ordering::Relaxed) > 0 {
             if start.elapsed() > Duration::from_secs(30) {
