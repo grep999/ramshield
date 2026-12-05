@@ -997,6 +997,15 @@ fn set_sockopt<T>(fd: i32, level: i32, name: i32, value: &T) -> std::io::Result<
     }
 }
 
+/// F-012: an older captured second must never rewind a newer epoch.
+pub(crate) fn advance_epoch(epoch: u64, count: u64, second: u64) -> (u64, u64) {
+    if second > epoch {
+        (second, 0)
+    } else {
+        (epoch, count)
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)] // Producer state stays explicit at this boundary.
 fn process_packet(
@@ -1074,11 +1083,9 @@ fn process_packet(
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |packed| {
             let epoch = packed >> 32;
             let count = packed & 0xFFFF_FFFF;
-            let (epoch, count) = if epoch == second {
-                (epoch, count)
-            } else {
-                (second, 0)
-            };
+            // F-012: an older captured second must never rewind a newer
+            // epoch (that reset admitted more than max_eps per window).
+            let (epoch, count) = advance_epoch(epoch, count, second);
             let next = count.checked_add(1)?;
             if next <= max_eps {
                 Some((epoch << 32) | next)
@@ -2392,5 +2399,17 @@ mod tests {
             1,
             "malformed tp_snaplen must be rejected; decoy tp_len at offset 16 is in range"
         );
+    }
+}
+
+#[cfg(test)]
+mod epoch_tests {
+    use super::advance_epoch;
+
+    #[test]
+    fn older_second_never_rewinds_the_epoch() {
+        assert_eq!(advance_epoch(10, 5, 10), (10, 5));
+        assert_eq!(advance_epoch(10, 5, 11), (11, 0));
+        assert_eq!(advance_epoch(10, 5, 9), (10, 5));
     }
 }

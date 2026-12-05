@@ -230,7 +230,10 @@ impl DetectionEngine {
                 std::net::IpAddr::V4(network) => {
                     ramshield_cgnat::shm::subnet_key(u32::from(network), cidr.prefix_len())
                 }
-                std::net::IpAddr::V6(_) => sk as u64,
+                // F-015: `sk as u64` truncated to 0 for every IPv6 /64,
+                // which is the table's empty-slot sentinel. Fold the 128-bit
+                // key into 64 bits so each /64 gets a distinct non-zero key.
+                std::net::IpAddr::V6(_) => shm_subnet_key(sk),
             };
             if subnet_tier != ramshield_cgnat::CGNAT_TIER_ALLOW {
                 if shm_key == 0 {
@@ -286,5 +289,23 @@ impl DetectionEngine {
                 self.store.reset_subnet_window(sk);
             }
         }
+    }
+}
+
+/// F-015: fold a 128-bit subnet key into a non-zero 64-bit SHM key.
+pub(crate) fn shm_subnet_key(sk: u128) -> u64 {
+    let k = (sk as u64) ^ ((sk >> 64) as u64);
+    k.rotate_left(17) | 1
+}
+
+#[cfg(test)]
+mod shm_key_tests {
+    /// F-015: `sk as u64` was 0 for every IPv6 /64 (the empty-slot sentinel).
+    #[test]
+    fn v6_subnet_key_is_never_the_reserved_zero() {
+        let sk: u128 = 0x2001_0db8_0000_0000_0000_0000_0000_0000;
+        assert_ne!(shm_subnet_key(sk), 0);
+        assert_ne!(shm_subnet_key(0), 0);
+        assert_ne!(shm_subnet_key(1), 0);
     }
 }
