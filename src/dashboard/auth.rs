@@ -643,6 +643,30 @@ pub use require_auth as middleware;
 mod tests {
     use super::*;
 
+    /// B-8: the lockout table ceiling is config-driven and enforced at use.
+    #[test]
+    fn max_tracked_failures_caps_the_lockout_table() {
+        let mut auth = AuthState::new(
+            Some(hash_of("pw")),
+            3_600,
+            50,
+            1_024,
+            vec![],
+            false,
+            Arc::new(ramshield_metrics::Metrics::new()),
+            4,
+        );
+        auth.set_max_tracked_failures(3);
+        for i in 0..10u8 {
+            auth.note_failure(IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, i + 1)));
+        }
+        assert!(
+            auth.failures.len() <= 3,
+            "lockout table must not exceed the configured ceiling, got {}",
+            auth.failures.len()
+        );
+    }
+
     fn hash_of(pw: &str) -> String {
         use argon2::password_hash::{PasswordHasher, SaltString, rand_core::OsRng};
         let salt = SaltString::generate(&mut OsRng);

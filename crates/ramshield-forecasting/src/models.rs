@@ -30,11 +30,12 @@ impl HoltWinters {
         self.trend = self.beta * (self.level - prev) + (1.0 - self.beta) * self.trend;
         self.seasonal[s] = self.gamma * (y - self.level) + (1.0 - self.gamma) * seas;
         self.tick += 1;
-        // Forecast for the NEXT tick: its seasonal slot is (tick + 1) % period.
-        // (Reading `tick % period` returns the slot just updated, which
-        // collapses residuals to near-zero on regular cycles and biases
-        // z-scores — the exact defect this line avoids.)
-        let ns = self.seasonal[(self.tick + 1) % self.period];
+        // Forecast for the NEXT tick. `tick` was already advanced past the
+        // sample just consumed, so the next sample's slot is `tick % period`.
+        // (F-36 was reported as "reads the just-updated slot"; that was wrong —
+        // `(tick + period) % period` is the same value, and it is the correct
+        // one. The real defect was only the misleading comment.)
+        let ns = self.seasonal[self.tick % self.period];
         (self.level + self.trend + ns).max(0.0)
     }
 }

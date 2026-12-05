@@ -27,7 +27,9 @@ fn hw_forecast_uses_future_seasonal_slot() {
     let mut hw = HoltWinters::new(0.3, 0.1, 0.1, period);
     // Feed a sine-wave pattern through two full periods so seasonal stabilises.
     // Each value repeats every `period` ticks.
-    let pattern = [100.0, 200.0, 100.0, 50.0];
+    // Slot 1 is deliberately far from slot 0 so "which slot did the forecast
+    // read?" is observable in the returned value.
+    let pattern = [100.0, 500.0, 100.0, 100.0];
     for _ in 0..(period * 3) {
         for &v in &pattern {
             hw.update(v);
@@ -37,11 +39,21 @@ fn hw_forecast_uses_future_seasonal_slot() {
     // future position — which is the slot NOT updated by the last call.
     // With the bug (read-same-slot), forecast ≈ last value. With the fix
     // (read future slot), forecast is in the range of the pattern.
+    let level_before = hw.level;
     let f = hw.update(100.0);
     assert!(
-        (50.0..=200.0).contains(&f),
-        "forecast {} out of expected pattern range [50, 200]",
+        (50.0..=500.0).contains(&f),
+        "forecast {} out of expected pattern range [50, 500]",
         f
+    );
+    // Intent, not range: the call above updates slot 0 (pattern 100) and the
+    // forecast for the NEXT tick must read slot 1 (pattern 500). The seasonal
+    // component for slot 1 is therefore large and positive, so the forecast
+    // has to sit clearly above the level. Reading the just-updated slot (the
+    // old bug) leaves the forecast at the level.
+    assert!(
+        f > level_before + 50.0,
+        "forecast {f} must use the next seasonal slot, level {level_before}"
     );
 }
 
