@@ -136,14 +136,30 @@ impl Store {
                 e.get_mut().remove(&ip_key);
                 if e.get().is_empty() {
                     e.remove(); // consumes the entry; shard lock held throughout
+                    // F-19: keep the ceiling counter in step with the map.
+                    let _ = self.subnet_index_len.try_update(
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                        |n| Some(n.saturating_sub(1)),
+                    );
                 }
             }
         } else {
             // Hard cardinality ceiling: IPv6 prefix hopping can manufacture an
             // unbounded number of /64 keys. Detection continues to operate, but
             // the reverse index refuses new keys once bounded capacity is reached.
-            if !self.subnet_index.contains_key(&sk)
-                && self.subnet_index.len() >= Self::MAX_SUBNET_INDEX_KEYS
+            // F-19: check-then-act on `len()` raced with concurrent inserts.
+            // The counter is the gate, reserved with a CAS before the insert.
+            let is_new = !self.subnet_index.contains_key(&sk);
+            if is_new
+                && self
+                    .subnet_index_len
+                    .try_update(
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                        |n| (n < Self::MAX_SUBNET_INDEX_KEYS).then_some(n + 1),
+                    )
+                    .is_err()
             {
                 return;
             }

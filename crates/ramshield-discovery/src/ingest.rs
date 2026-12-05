@@ -123,7 +123,6 @@ impl IngestionEngine {
             if timestamp_secs > max_future_secs {
                 return Err(WindowError::InvalidObservation);
             }
-            let timestamp_secs = event.timestamp_ns / 1_000_000_000;
             let window_seconds = u64::from(self.config.window_seconds);
             let window_start = (timestamp_secs / window_seconds) * window_seconds;
             staged

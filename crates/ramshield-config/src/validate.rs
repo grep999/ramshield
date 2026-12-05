@@ -31,6 +31,15 @@ impl Config {
                 self.engine.worker_threads
             );
         }
+        // B-7: enforcement tick bounds. 50 ms keeps the tick from starving the
+        // enforcement thread; 10 s is the slowest useful reconcile cadence.
+        if !(50..=10_000).contains(&self.engine.enforcement_tick_ms) {
+            anyhow::bail!("engine.enforcement_tick_ms must be in 50..=10000");
+        }
+        // B-10: checkpoint interval bounds.
+        if !(10..=86_400).contains(&self.wal.checkpoint_interval_secs) {
+            anyhow::bail!("wal.checkpoint_interval_secs must be in 10..=86400");
+        }
 
         Ok(())
     }
@@ -287,6 +296,13 @@ impl Config {
                     "synproxy.max_connections_total must be >= max_connections_per_source"
                 );
             }
+            // B-5: src/engine/synproxy.rs renders the conn_limit sets with a
+            // fixed `size 65536`. A larger total would silently under-enforce.
+            if self.synproxy.max_connections_total > 65_536 {
+                anyhow::bail!(
+                    "synproxy.max_connections_total must be <= 65536 (nft conn_limit set size)"
+                );
+            }
             if self.synproxy.new_connections_per_second == 0
                 || self.synproxy.new_connection_burst == 0
                 || self.synproxy.new_connections_total_per_second == 0
@@ -344,6 +360,22 @@ impl Config {
         }
         if self.ipc.max_connections > 1_024 {
             anyhow::bail!("ipc.max_connections should not exceed 1,024");
+        }
+        // N-2/N-4: the global replay cap must be a real ceiling. 0 would mean
+        // "reject everything" and an unbounded value is a memory risk, so both
+        // are refused here instead of silently clamped at the call site.
+        if let Some(cap) = self.ipc.replay_global_cap
+            && (cap == 0 || cap > 1 << 20)
+        {
+            anyhow::bail!("ipc.replay_global_cap must be in 1..=1048576");
+        }
+        // B-12: batch cap bounds (a batch is applied in one pass).
+        if self.ipc.batch_max == 0 || self.ipc.batch_max > 65_536 {
+            anyhow::bail!("ipc.batch_max must be in 1..=65536");
+        }
+        // B-8: lockout table ceiling bounds.
+        if self.dashboard.max_tracked_failures == 0 {
+            anyhow::bail!("dashboard.max_tracked_failures must be > 0");
         }
         if let Some(mll) = self.ipc.max_line_length
             && mll < 256

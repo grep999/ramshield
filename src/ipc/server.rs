@@ -36,6 +36,27 @@ fn parse_replay_cap_override(value: Option<String>) -> usize {
     value.and_then(|v| v.parse::<usize>().ok()).unwrap_or(256)
 }
 
+/// F-16: global replay-marker ceiling. Config-driven (`[ipc] replay_global_cap`),
+/// `RAMSHIELD_REPLAY_GLOBAL_CAP` override is read once at bind (not reloadable),
+/// same contract as `RAMSHIELD_REPLAY_PER_KEY_CAP`. The store
+/// rejects a fresh nonce at capacity, so this bounds authenticated frames per
+/// 65 s TTL across all keys; it must be tunable without a rebuild.
+const DEFAULT_REPLAY_GLOBAL_CAP: usize = 1024;
+
+fn replay_global_cap(config: &crate::config::Config) -> usize {
+    if let Ok(raw) = std::env::var("RAMSHIELD_REPLAY_GLOBAL_CAP")
+        && let Ok(n) = raw.parse::<usize>()
+        && n > 0
+    {
+        return n;
+    }
+    config
+        .ipc
+        .replay_global_cap
+        .unwrap_or(DEFAULT_REPLAY_GLOBAL_CAP)
+        .max(1)
+}
+
 /// Authenticated principal resolved from the IPC auth envelope. Carries the
 /// key identity and role so enforcement commands are attributed to the real
 /// caller and authorization can be enforced (P2).
@@ -63,7 +84,6 @@ struct ConnectionConfig {
 const DEFAULT_MAX_CONNECTION_BYTES: usize = 1_048_576; // 1MB per connection
 const DEFAULT_READ_TIMEOUT_MS: u64 = 5000;
 const DEFAULT_WRITE_TIMEOUT_MS: u64 = 5000;
-const BATCH_MAX: usize = 8_192;
 /// Upper bound on a block TTL. 1 year in seconds — the panic class here is
 /// `Instant::now() + Duration::from_secs(u64::MAX)` overflowing; the clamp
 /// keeps every TTL arithmetic in the enforcement task well inside range.
@@ -182,6 +202,8 @@ impl IpcServer {
         let per_key_cap =
             parse_replay_cap_override(std::env::var("RAMSHIELD_REPLAY_PER_KEY_CAP").ok());
         info!("IPC replay per-key cap: {}", per_key_cap);
+        let global_cap = replay_global_cap(&config.load());
+        info!("IPC replay global cap: {}", global_cap);
 
         Ok(Self {
             listener,
@@ -213,7 +235,7 @@ impl IpcServer {
             // evicting a live one, so capacity pressure cannot reopen a
             // replay window.
             replay_store: Arc::new(ramshield_protocol::auth::ReplayStore::with_per_key_cap(
-                1024, // global cap
+                global_cap,
                 per_key_cap,
                 Duration::from_secs(65),
             )),

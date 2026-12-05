@@ -12,6 +12,8 @@ pub struct Beta {
 impl Beta {
     pub fn new(a: f64, b: f64) -> Self {
         Self {
+            // F-48: the posterior saturates at 1e6 pseudo-counts by design
+            // (shadow-mode only) — documented bound, not a defect.
             a: a.clamp(1.0, 1_000_000.0),
             b: b.clamp(1.0, 1_000_000.0),
         }

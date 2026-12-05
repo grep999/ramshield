@@ -77,6 +77,9 @@ pub struct AuthState {
     /// bad logins from saturating the blocking pool with 100ms CPU-bound hashes.
     /// Constructor inputs below 1 are clamped to 1; zero never disables the bound.
     argon2_parallelism: u32,
+    /// B-8: ceiling on distinct source IPs tracked for lockout (config:
+    /// `dashboard.max_tracked_failures`). Hard-capped at 10_000.
+    max_tracked_failures: usize,
     /// Semaphore to limit Argon2 concurrent operations.
     argon2_semaphore: Arc<Semaphore>,
 }
@@ -181,8 +184,14 @@ impl AuthState {
             secure_cookie,
             metrics,
             argon2_parallelism: parallelism,
+            max_tracked_failures: 10_000,
             argon2_semaphore: Arc::new(Semaphore::new(parallelism as usize)),
         }
+    }
+
+    /// B-8: set the lockout-table ceiling from config (clamped at use).
+    pub fn set_max_tracked_failures(&mut self, n: usize) {
+        self.max_tracked_failures = n;
     }
 
     pub fn enabled(&self) -> bool {
@@ -252,6 +261,7 @@ impl AuthState {
         // evict one tracked slot rather than growing memory or scanning the
         // whole map on every attacker-controlled source address.
         const MAX_TRACKED_FAILURE_IPS: usize = 10_000;
+        let max_tracked = self.max_tracked_failures.min(MAX_TRACKED_FAILURE_IPS);
         let _guard = self
             .failure_lock
             .lock()
@@ -269,7 +279,7 @@ impl AuthState {
         }
 
         let victim = self.failures.iter().next().map(|entry| *entry.key());
-        if self.failures.len() >= MAX_TRACKED_FAILURE_IPS
+        if self.failures.len() >= max_tracked
             && let Some(victim) = victim
         {
             // Drop the DashMap iterator/ref before removing the key; otherwise

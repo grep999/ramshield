@@ -47,7 +47,7 @@ impl EnforcementService {
             }
         }
 
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        let mut tick = tokio::time::interval(Duration::from_millis(self.tick_ms.max(1)));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Continuous store→XDP reconcile: every 40 ticks ≈ 10s. Closes map-loss
         // drift after driver reload or external map wipe without waiting for restart.
@@ -78,7 +78,15 @@ impl EnforcementService {
                         .as_secs();
                     self.metrics.tick_reconcile_age(now_unix);
                     reconcile_ticks = reconcile_ticks.wrapping_add(1);
-                    if reconcile_ticks.is_multiple_of(RECONCILE_EVERY_TICKS) {
+                    // F-01: a failed apply marks the projection stale; reconcile
+                    // immediately on the next tick (≤250 ms) instead of waiting out
+                    // the 10 s period. Self-limiting: success clears the flag.
+                    let stale = self
+                        .metrics
+                        .xdp_projection_stale
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        != 0;
+                    if stale || reconcile_ticks.is_multiple_of(RECONCILE_EVERY_TICKS) {
                         let expected = self.store.get_all_blocked_ips();
                         let expected_cidrs: Vec<IpNetwork> = self.store.active_cidrs.iter().map(|e| *e.key()).collect();
                         let expected_ttl = self.expected_block_ttls();
@@ -151,13 +159,6 @@ impl EnforcementService {
                     // dashboard reads live values instead of dead zeros.
                     if let Some(lsn) = self.last_wal_lsn {
                         self.metrics.set_wal_lsn(lsn);
-                    }
-                    // Qual metric: drain WAL prune counter.
-                    if let Some(ref w) = self.wal {
-                        let n = w.take_segments_pruned();
-                        if n > 0 {
-                            self.metrics.inc_wal_segments_pruned_n(n);
-                        }
                     }
                     self.metrics.set_pending_expirations(self.expirations.len() as u64);
                     self.metrics.set_active_cidr_blocks(self.store.active_cidrs.len());
@@ -241,7 +242,8 @@ impl EnforcementService {
         let mut gaps = 0u64;
         for ev in drops {
             if self.blocked_ips.contains(&ev.ip) {
-                *self.drops_by_blocked.entry(ev.ip).or_insert(0) += 1;
+                let drops = self.drops_by_blocked.entry(ev.ip).or_insert(0);
+                *drops = drops.saturating_add(1);
             } else {
                 gaps += 1;
             }

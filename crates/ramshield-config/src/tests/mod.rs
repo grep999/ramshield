@@ -581,3 +581,19 @@ fn rust_defaults_match_config_baseline_toml() {
     assert_eq!(parsed.pulse_window_secs, d.pulse_window_secs);
     assert_eq!(parsed.pulse_threshold_samples, d.pulse_threshold_samples);
 }
+
+/// B-5: the nft `conn_limit` set is a fixed 65536 entries
+/// (src/engine/synproxy.rs). A configured total above that silently under-
+/// enforces, so validation must reject it instead.
+#[test]
+fn synproxy_total_connections_cannot_exceed_the_nft_set() {
+    let mut cfg = Config::default();
+    cfg.synproxy.enabled = true;
+    cfg.synproxy.max_connections_total = 65_536;
+    assert!(cfg.validate().is_ok(), "65536 must be accepted");
+    cfg.synproxy.max_connections_total = 65_537;
+    assert!(
+        cfg.validate().is_err(),
+        "a total above the nft set size must be rejected"
+    );
+}

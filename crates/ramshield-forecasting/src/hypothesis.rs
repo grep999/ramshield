@@ -13,7 +13,7 @@ impl HypothesisTracker {
     pub(crate) const DECAY: f64 = 0.98; // 98% old belief, 2% baseline
 
     /// Create a new tracker with baseline priors. Uses cold start
-    /// threshold for the first 30 ticks.
+    /// threshold for the first 60 ticks (`cold_ticks`).
     pub fn new() -> Self {
         Self {
             priors: Self::BASELINE,

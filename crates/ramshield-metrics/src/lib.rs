@@ -121,6 +121,10 @@ pub struct Metrics {
     pub blocks_detection: Arc<AtomicU64>,
     pub blocks_subnet: Arc<AtomicU64>,
     pub blocks_forecast: Arc<AtomicU64>,
+    /// Forecast blocks the enforcement channel REJECTED (queue full or closed).
+    /// F-42: `blocks_forecast` counts only accepted commands, so this counter is
+    /// the operator-visible half that explains a stalled mitigation leg.
+    pub forecast_blocks_rejected_total: Arc<AtomicU64>,
     /// Block commands dropped because the detection→enforcement channel was
     /// full. A dropped security command means the attacker keeps flooding
     /// while the engine believes the IP is blocked; this counter is the only
@@ -251,6 +255,8 @@ pub struct Metrics {
     pub batch_history: Arc<Mutex<VecDeque<Arc<BatchRecord>>>>,
     pub block_log: Arc<Mutex<VecDeque<BlockRecord>>>,
     pub block_log_cap: usize,
+    /// F-58: history records dropped because a mutex was poisoned.
+    pub history_drops: Arc<AtomicU64>,
     /// Write-path sequence for the JSON caches (RAM-for-CPU item 16): bumped
     /// under the same mutex the ring mutation holds, read by get_*_json.
     /// Plain atomics — Metrics itself always lives behind an Arc.
@@ -306,6 +312,7 @@ impl Metrics {
             blocks_detection: Arc::new(AtomicU64::new(0)),
             blocks_subnet: Arc::new(AtomicU64::new(0)),
             blocks_forecast: Arc::new(AtomicU64::new(0)),
+            forecast_blocks_rejected_total: Arc::new(AtomicU64::new(0)),
             enforcement_dropped: Arc::new(AtomicU64::new(0)),
             capacity_exceeded_count: Arc::new(AtomicU64::new(0)),
             capacity_exceeded_ips: Arc::new(AtomicU64::new(0)),
@@ -378,6 +385,7 @@ impl Metrics {
             batch_history: Arc::new(Mutex::new(VecDeque::with_capacity(HISTORY))),
             block_log: Arc::new(Mutex::new(VecDeque::with_capacity(block_log_size.max(1)))),
             block_log_cap: block_log_size.max(1),
+            history_drops: Arc::new(AtomicU64::new(0)),
             block_seq: AtomicU64::new(0),
             batch_seq: AtomicU64::new(0),
             metrics_cache: Mutex::new(None),

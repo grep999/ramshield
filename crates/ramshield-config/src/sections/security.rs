@@ -50,8 +50,10 @@ pub struct NativeIngestConfig {
     pub enabled: bool,
     #[serde(default = "default_native_ingest_interface")]
     pub interface: String,
-    /// Maximum telemetry events emitted per second. SYN packets are always
-    /// admitted until this cap is reached; ordinary packets are sampled.
+    /// Maximum telemetry events emitted per second **per capture worker**.
+    /// SYN packets are always admitted until this cap is reached; ordinary
+    /// packets are sampled. The effective ceiling is this value times the
+    /// worker count (`available_parallelism`, capped at 8).
     ///
     /// **This is an admission cap, not a delivery guarantee.** It bounds how
     /// many packets may *become* observation events per second. It says

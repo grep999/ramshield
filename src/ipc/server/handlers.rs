@@ -641,7 +641,8 @@ fn handle_report_connections(req: Request, ctx: &RequestContext<'_>) -> Response
                         }
                     }
                 }
-                if accepted + rejected >= BATCH_MAX as u32 && total > accepted + rejected {
+                let batch_max = engine.config.load().ipc.batch_max as u32;
+                if accepted + rejected >= batch_max && total > accepted + rejected {
                     let dropped = total - accepted - rejected;
                     rejected += dropped;
                     tail_dropped = dropped;

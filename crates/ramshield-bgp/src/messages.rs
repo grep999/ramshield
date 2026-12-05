@@ -50,14 +50,11 @@ impl BgpHeader {
         if buf[0..16] != [0xFFu8; 16] {
             return Err(BgpError::BadMagic([0u8; 2]));
         }
-        let marker = buf[0..16]
-            .try_into()
-            .map_err(|_| BgpError::BadMagic([0u8; 2]))?;
-        let length = u16::from_be_bytes(
-            buf[16..18]
-                .try_into()
-                .map_err(|_| BgpError::BadMagic([0u8; 2]))?,
-        );
+        // F-30: bounds are checked above (MIN_LEN), so these conversions cannot
+        // fail — no misleading BadMagic for a length/type problem.
+        let mut marker = [0u8; 16];
+        marker.copy_from_slice(&buf[0..16]);
+        let length = u16::from_be_bytes([buf[16], buf[17]]);
         let msg_type = BgpMsgType::try_from(buf[18])?;
 
         // Length must be at least 19 and at most 4096. Full-frame presence is

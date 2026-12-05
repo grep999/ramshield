@@ -193,6 +193,8 @@ async fn main() -> Result<()> {
         config.dashboard.block_log_size,
     ));
     let engine = Arc::new(Engine::new(config.clone(), store.clone(), metrics.clone()));
+    // F-18: the engine thread is intentionally detached — process exit covers
+    // it; shutdown joins only the detection workers.
     let _engine_handle = engine
         .clone()
         .start_async()
@@ -207,17 +209,23 @@ async fn main() -> Result<()> {
         .await
         .context("engine pipeline failed to start")?;
 
-    // Periodic uptime updater (every second)
+    // Periodic uptime updater (every second). F-17: exits on shutdown instead
+    // of living until process exit.
     {
         let started = std::time::Instant::now();
         let traffic = store.traffic.clone();
+        let mut shutdown = engine.shutdown_rx();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-                traffic.uptime_secs.store(
-                    started.elapsed().as_secs(),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+                tokio::select! {
+                    _ = tokio::time::sleep(tokio::time::Duration::from_secs(1)) => {
+                        traffic.uptime_secs.store(
+                            started.elapsed().as_secs(),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
+                    _ = shutdown.changed() => break,
+                }
             }
         });
     }

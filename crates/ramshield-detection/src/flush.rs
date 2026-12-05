@@ -27,14 +27,15 @@ impl DetectionEngine {
     ) {
         let cfg = self.config.load();
         let det = &cfg.detection;
-        let ram_lim = cfg.engine.ram_limit_mb * 1024 * 1024;
+        let ram_lim = cfg.engine.ram_limit_mb.saturating_mul(1024 * 1024);
         let now = now_ns();
 
         // Incremental counters for forecasting (no full-store scan).
         let subnet_vals: Vec<u64> = subnet_counts.values().map(|&(ev, _)| ev as u64).collect();
         // F7: events_last_second must be a RATE. Prod flushes every 100ms;
         // storing the raw per-flush count lied 10x low to the forecaster.
-        let rate = total_events.saturating_mul(1_000_000_000) / window_ns;
+        // F-15/F-24: a zero window must never divide by zero.
+        let rate = total_events.saturating_mul(1_000_000_000) / window_ns.max(1);
         self.store
             .traffic
             .record_flush(rate, ip_aggs.len() as u64, &subnet_vals);

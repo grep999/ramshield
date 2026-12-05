@@ -133,7 +133,7 @@ impl Store {
                 // will both exceed the budget — the CAS serializes them.
                 let mut current = self.ram_bytes.load(Ordering::Relaxed);
                 loop {
-                    if current + entry_size > ram_limit_bytes {
+                    if current.saturating_add(entry_size) > ram_limit_bytes {
                         tracing::warn!(
                             key = %key,
                             limit_mb = ram_limit_bytes / (1024 * 1024),

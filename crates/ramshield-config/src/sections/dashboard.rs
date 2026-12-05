@@ -66,6 +66,10 @@ pub struct DashboardConfig {
     /// Values below 1 are clamped to 1; zero never disables the bound.
     #[serde(default = "default_argon2_parallelism")]
     pub argon2_parallelism: u32,
+    /// Ceiling on distinct source IPs tracked for login lockout (default 10000).
+    /// Hard-capped at 10_000 at use.
+    #[serde(default = "default_max_tracked_failures")]
+    pub max_tracked_failures: usize,
 }
 
 fn default_session_ttl_secs() -> u64 {
@@ -82,6 +86,10 @@ fn default_max_password_length() -> usize {
 
 fn default_argon2_parallelism() -> u32 {
     4
+}
+
+fn default_max_tracked_failures() -> usize {
+    10_000
 }
 
 fn default_dashboard_http_addr() -> String {
@@ -104,6 +112,7 @@ impl Default for DashboardConfig {
             max_login_attempts: default_max_login_attempts(),
             max_password_length: default_max_password_length(),
             argon2_parallelism: default_argon2_parallelism(),
+            max_tracked_failures: default_max_tracked_failures(),
             trusted_proxies: Vec::new(),
             tls_enabled: false,
             cookie_secure: None,

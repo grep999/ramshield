@@ -132,6 +132,8 @@ pub fn assess_metric_distribution(assessment: &MetricAssessment) -> Distribution
     if assessment.quality != crate::ObservationQuality::Clean
         || matches!(
             assessment.metric,
+            // F-46: Flows/Bytes are collected but have no validated
+            // assessment path yet — report the raw value, never an assessment.
             crate::CountMetric::Flows | crate::CountMetric::Bytes
         )
         || assessment.degraded_observations != 0

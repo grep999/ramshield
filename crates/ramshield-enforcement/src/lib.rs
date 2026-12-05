@@ -122,6 +122,9 @@ pub struct EnforcementService {
     /// Checkpoint coordination: barrier + absolute-deadline mirror. None =
     /// engine never attached one (standalone use, tests).
     checkpoint_shared: Option<Arc<CheckpointShared>>,
+    /// B-7: enforcement tick period (ms), config-driven
+    /// (`engine.enforcement_tick_ms`). 250 ms default.
+    tick_ms: u64,
 }
 
 impl EnforcementService {
@@ -161,7 +164,14 @@ impl EnforcementService {
             #[cfg(feature = "mesh")]
             mesh_projection_pending: HashSet::new(),
             checkpoint_shared: None,
+            tick_ms: 250,
         }
+    }
+
+    /// B-7: set the enforcement tick period from config.
+    pub fn with_tick_ms(mut self, tick_ms: u64) -> Self {
+        self.tick_ms = tick_ms.max(1);
+        self
     }
 
     /// Attach checkpoint coordination (engine calls this during boot).

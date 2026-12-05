@@ -362,6 +362,8 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
     // periodic checkpoint loop (PATCH 7/8: build_snapshot consumes real state).
     let checkpoint_shared = Arc::new(CheckpointShared::new());
     enforcement = enforcement.with_checkpoint_shared(checkpoint_shared.clone());
+    // B-7: enforcement tick period from config.
+    enforcement = enforcement.with_tick_ms(cfg_snapshot.engine.enforcement_tick_ms);
     // Lift WAL handle into pipeline scope for checkpoint loop.
     let mut pipeline_wal: Option<Arc<Wal>> = None;
     // Snapshot-derived CIDR/expiration seeds (None = no snapshot used).
@@ -801,7 +803,9 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
     if let Some(wal) = pipeline_wal {
         let engine = engine.clone();
         std::mem::drop(tokio::spawn(async move {
-            let interval = std::time::Duration::from_secs(300);
+            let interval = std::time::Duration::from_secs(
+                engine.config.load().wal.checkpoint_interval_secs.max(1),
+            );
             let mut tick = tokio::time::interval(interval);
             tick.tick().await; // skip immediate first fire (empty snapshot)
             let mut sd = engine.shutdown_rx();
@@ -894,17 +898,6 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
         _ = shutdown_rx.changed() => {
             tracing::info!("pipeline: shutdown signal received, draining...");
             enforcement_shutdown.store(true, Ordering::Release);
-            // Join with timeout to avoid hanging on stuck tasks.
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-                        tokio::select! {
-                            _ = shutdown_rx.changed() => {
-                                tracing::warn!("enforcement shutdown timed out via rx changed");
-                            }
-                            _ = tokio::time::sleep_until(deadline) => {
-                                tracing::warn!("enforcement shutdown timed out");
-                            }
-                        }
-
         }
     }
     if cfg_snapshot.synproxy.enabled

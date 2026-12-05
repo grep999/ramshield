@@ -126,6 +126,60 @@ fn preemptive_block_emits_for_hot_threats() {
     assert!(rx.try_recv().is_err(), "sub-threshold threat must not emit");
 }
 
+/// F-42 regression: a forecast block that the enforcement channel REJECTED
+/// must not be counted as a block. The old code discarded `try_send`'s
+/// result and incremented `blocks_forecast` unconditionally, so during
+/// channel saturation the dashboard reported mitigation that never reached
+/// enforcement — exactly when an operator is deciding whether the flood is
+/// being handled.
+#[test]
+fn rejected_forecast_block_is_not_counted_as_a_block() {
+    let store = Arc::new(Store::new(4));
+    let cfg = ForecastingConfig::default();
+    // Capacity 1, pre-filled: every try_send in preemptive_block must fail.
+    let (tx, _rx) = mpsc::channel(1);
+    tx.try_send(EnforceCommand {
+        decision_id: Uuid::nil(),
+        policy_version: 1,
+        source: "test".into(),
+        actor: "test".into(),
+        timestamp_utc: 0,
+        ttl_seconds: 1,
+        reason: "filler".into(),
+        ip: "192.0.2.99".parse().unwrap(),
+        cidr: None,
+        action: EnforceAction::Block,
+        evidence_source: ramshield_types::EvidenceSource::LocalSignals,
+    })
+    .expect("filler must fit in the empty channel");
+    let metrics = Arc::new(Metrics::new());
+    let fc = Arc::new(Forecaster::new(store, cfg, tx, metrics.clone()));
+    let hot: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(fc.preemptive_block(&[(hot, 0.9f32)]));
+    assert_eq!(
+        metrics.blocks_forecast.load(Ordering::Relaxed),
+        0,
+        "a rejected command must not increment blocks_forecast"
+    );
+    assert_eq!(
+        metrics
+            .forecast_blocks_rejected_total
+            .load(Ordering::Relaxed),
+        1,
+        "the rejected command must be visible in forecast_blocks_rejected_total"
+    );
+    assert!(
+        metrics
+            .render_prometheus()
+            .contains("ramshield_forecast_blocks_rejected_total 1"),
+        "the rejected counter must be exported"
+    );
+}
+
 // ── Phase 1: EWMA variance + CUSUM tests ──────────────────────────────
 
 #[test]

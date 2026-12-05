@@ -336,6 +336,7 @@ impl BgpSession {
         } else {
             self.hold_time.max(1)
         } as u64);
+        // F-32: one bounded (≤4096) buffer per PDU, off the packet hot path.
         let mut raw_buf = Vec::with_capacity(4096);
         let mut header_buf = [0u8; 19];
         let stream = self
@@ -459,9 +460,15 @@ impl BgpSession {
             .stream
             .as_mut()
             .ok_or(BgpError::Session("not connected".into()))?;
-        write_all_with_timeout(stream, buf, write_timeout).await?;
+        // F-31: body+tag in ONE framed write — a failure between the two used
+        // to desync the stream for the rest of the session.
         if let Some(tag) = hmac_tag {
-            write_all_with_timeout(stream, &tag, write_timeout).await?;
+            let mut framed = Vec::with_capacity(buf.len() + tag.len());
+            framed.extend_from_slice(buf);
+            framed.extend_from_slice(&tag);
+            write_all_with_timeout(stream, &framed, write_timeout).await?;
+        } else {
+            write_all_with_timeout(stream, buf, write_timeout).await?;
         }
         Ok(())
     }

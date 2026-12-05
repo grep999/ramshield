@@ -190,8 +190,11 @@ pub fn pulse_tracker_step(
 
     let mut fired = false;
     if over_threshold {
+        let prev_count = count;
         count = count.saturating_add(1);
-        if count >= threshold {
+        // Fire only on the transition into the over-threshold state, not on
+        // every subsequent sample in the same window.
+        if count >= threshold && prev_count < threshold {
             fired = true;
         }
     }
@@ -202,7 +205,19 @@ pub fn pulse_tracker_step(
 mod pulse_tracker_tests {
     use super::*;
 
+    /// F-03: `fired` is a transition, not a level — exactly one fire across
+    /// N consecutive over-threshold samples in one window.
     #[test]
+    fn pulse_tracker_fires_once_per_window() {
+        let now = 1_000_000_000;
+        let (c1, _, f1) = pulse_tracker_step(0, 0, now, true, 2, 2);
+        assert_eq!((c1, f1), (1, false), "first sample must not fire");
+        let (c2, _, f2) = pulse_tracker_step(c1, now, now, true, 2, 2);
+        assert_eq!((c2, f2), (2, true), "crossing the threshold fires");
+        let (c3, _, f3) = pulse_tracker_step(c2, now, now, true, 2, 2);
+        assert_eq!((c3, f3), (3, false), "same window must not re-fire");
+    }
+
     fn pulse_tracker_quiet_never_fires() {
         let mut c = 0u8;
         let mut s = 0u64;
@@ -268,8 +283,6 @@ mod pulse_tracker_tests {
 // Solution: 11s sliding window, persistent tracking across bursts
 // ============================================================
 
-use std::collections::VecDeque;
-
 /// T13 Pulse-Wave Fix Constants
 ///
 /// T13 pulse analysis revealed fundamental window/cycle mismatch:
@@ -285,310 +298,12 @@ pub const PULSE_ACTIVE_NS: u64 = 2_000_000_000; // 2 seconds active phase
 pub const PULSE_MIN_BURSTS: u8 = 2; // Minimum 2 bursts for detection
 pub const PULSE_REFIRE_TTL_NS: u64 = 15_000_000_000; // 15 seconds refire TTL
 pub const PULSE_REFIRE_COOLDOWN_NS: u64 = 1_000_000_000; // 1 second cooldown
-/// Hard ceiling on buffered observations inside the sliding window.
-/// Without this, an attacker can push millions of samples within 11s and
-/// grow the VecDeque unboundedly even though the time window is finite.
-pub const MAX_PULSE_OBSERVATIONS: usize = 4_096;
-
-/// PulseTracker state machine for T13 pulse-wave detection
-#[derive(Debug, Default)]
-pub struct PulseTracker {
-    /// All observations within sliding window (max 11s)
-    observations: VecDeque<PulseObservation>,
-    /// Timestamp when last pulse was emitted (cooldown tracking)
-    last_refire_ns: u64,
-    /// Current count of over-threshold observations in window
-    pulse_count: u8,
-    /// Window start timestamp (when first observation entered)
-    window_start_ns: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct PulseObservation {
-    pub timestamp_ns: u64,
-    pub events: u64,
-}
-
-impl PulseTracker {
-    /// Create new pulse tracker
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Process new observation and check for pulse detection
-    ///
-    /// Returns true when a new pulse is detected (2+ correlated bursts)
-    pub fn observe(&mut self, timestamp_ns: u64, events: u64) -> bool {
-        // Add new observation
-        self.observations.push_back(PulseObservation {
-            timestamp_ns,
-            events,
-        });
-
-        // Remove expired observations (maintain 11s window)
-        while self.is_window_expired(timestamp_ns) {
-            self.observations.pop_front();
-        }
-        // Hard cardinality cap: drop oldest if still over budget.
-        while self.observations.len() > MAX_PULSE_OBSERVATIONS {
-            self.observations.pop_front();
-        }
-
-        // Recalculate pulse state
-        self.update_pulse_state(timestamp_ns);
-
-        // Check for new pulse detection
-        self.has_min_bursts()
-    }
-
-    /// Check if window has expired for oldest observation
-    fn is_window_expired(&self, current_ns: u64) -> bool {
-        self.observations
-            .front()
-            .is_some_and(|first| current_ns.saturating_sub(first.timestamp_ns) > PULSE_WINDOW_NS)
-    }
-
-    /// Update pulse count and detection state
-    fn update_pulse_state(&mut self, timestamp_ns: u64) {
-        // Reset window if expired
-        if timestamp_ns.saturating_sub(self.window_start_ns) > PULSE_WINDOW_NS {
-            self.pulse_count = 0;
-            self.window_start_ns = timestamp_ns;
-        }
-
-        // Count observations over threshold
-        let mut count: u8 = 0;
-        for obs in &self.observations {
-            if obs.events >= THRESHOLD_FOR_PULSE_DETECTION {
-                count = count.saturating_add(1);
-            }
-        }
-
-        self.pulse_count = count;
-    }
-
-    /// Check if we have at least 2 correlated bursts within same cycle
-    fn has_min_bursts(&self) -> bool {
-        if self.observations.len() < usize::from(PULSE_MIN_BURSTS) {
-            return false;
-        }
-
-        let mut burst_count = 1;
-        let mut current_burst_start = self.observations[0].timestamp_ns;
-
-        for obs in self.observations.iter().skip(1) {
-            let time_since_burst_start = obs.timestamp_ns.saturating_sub(current_burst_start);
-
-            if time_since_burst_start <= PULSE_ACTIVE_NS {
-                // Still in same burst
-                continue;
-            } else if time_since_burst_start <= PULSE_CYCLE_NS + PULSE_ACTIVE_NS {
-                // New burst within same cycle
-                burst_count += 1;
-                current_burst_start = obs.timestamp_ns;
-            } else {
-                // Beyond current cycle - stop counting
-                break;
-            }
-        }
-
-        burst_count >= PULSE_MIN_BURSTS
-    }
-
-    /// Check if pulse can be emitted (cooldown logic)
-    pub fn can_emit_pulse(&self, now_ns: u64) -> bool {
-        now_ns.saturating_sub(self.last_refire_ns) >= PULSE_REFIRE_COOLDOWN_NS
-    }
-
-    /// Record that pulse has been emitted
-    pub fn record_pulse_emission(&mut self, timestamp_ns: u64) {
-        self.last_refire_ns = timestamp_ns;
-    }
-
-    /// Get current pulse count (for metrics/monitoring)
-    pub fn pulse_count(&self) -> u8 {
-        self.pulse_count
-    }
-
-    /// Check if pulse is currently active (2+ correlated bursts)
-    pub fn pulse_active(&self) -> bool {
-        self.has_min_bursts()
-    }
-
-    /// Check if observation should be considered over threshold
-    #[expect(dead_code)]
-    fn is_over_threshold(&self, events: u64) -> bool {
-        events >= THRESHOLD_FOR_PULSE_DETECTION
-    }
-}
-
-// Constant for pulse detection threshold
-const THRESHOLD_FOR_PULSE_DETECTION: u64 = 100; // Configurable as needed
-
 /// Helper function for jitter-aware burst gap checking
 pub fn is_pulse_gap(previous_ns: u64, current_ns: u64) -> bool {
     let gap = current_ns.saturating_sub(previous_ns);
     let min_gap = PULSE_CYCLE_NS.saturating_sub(PULSE_ACTIVE_NS);
     let max_gap = PULSE_CYCLE_NS + PULSE_ACTIVE_NS;
     (min_gap..=max_gap).contains(&gap)
-}
-
-#[cfg(test)]
-mod t13_pulse_tracker_tests {
-    use super::*;
-
-    #[test]
-    fn test_pulse_tracker_basic_functionality() {
-        let mut tracker = PulseTracker::new();
-        let base_time = 1_000_000_000u64;
-
-        // Single observation should not trigger pulse
-        assert!(!tracker.observe(base_time, 50));
-        assert_eq!(tracker.pulse_count(), 0);
-        assert!(!tracker.pulse_active());
-
-        // Add first over-threshold observation
-        assert!(!tracker.observe(base_time + 1_000_000_000, 150));
-        assert_eq!(tracker.pulse_count(), 1);
-        assert!(!tracker.pulse_active());
-
-        // Add second correlated burst
-        assert!(tracker.observe(base_time + 5_000_000_000, 150));
-        assert_eq!(tracker.pulse_count(), 2);
-        assert!(tracker.pulse_active());
-    }
-
-    #[test]
-    fn test_pulse_tracker_window_expiry() {
-        let mut tracker = PulseTracker::new();
-        let t0 = 1_000_000_000u64;
-
-        // Add observation
-        tracker.observe(t0, 150);
-        assert_eq!(tracker.pulse_count(), 1);
-
-        // Wait for window to expire
-        let t_expired = t0 + PULSE_WINDOW_NS + 1_000_000;
-        tracker.observe(t_expired, 150);
-
-        // Should have reset
-        assert_eq!(tracker.pulse_count(), 1);
-        assert!(!tracker.pulse_active()); // 1 observation is not enough
-    }
-
-    #[test]
-    fn test_pulse_tracker_refire_cooldown() {
-        let mut tracker = PulseTracker::new();
-        let t0 = 1_000_000_000u64;
-
-        // First pulse
-        tracker.observe(t0, 150);
-        tracker.observe(t0 + 5_000_000_000, 150);
-        tracker.record_pulse_emission(t0);
-
-        // Should be in cooldown
-        assert!(!tracker.can_emit_pulse(t0 + 500_000_000));
-
-        // Should allow after cooldown
-        assert!(tracker.can_emit_pulse(t0 + PULSE_REFIRE_COOLDOWN_NS));
-    }
-
-    #[test]
-    fn test_pulse_tracker_four_consecutive_bursts() {
-        let mut tracker = PulseTracker::new();
-        let base_time = 1_000_000_000u64;
-
-        // Simulate 4 T13 bursts
-        let mut detections = 0;
-        for burst in 0..4 {
-            let burst_time = base_time + burst * 5_000_000_000;
-            let pulse_detected = tracker.observe(burst_time, 150);
-            if pulse_detected {
-                detections += 1;
-            }
-        }
-
-        // Should have detected pulses starting from 2nd burst
-        assert!(detections >= 3, "Expected at least 3 pulse detections");
-    }
-
-    #[test]
-    fn test_pulse_tracker_jitter_tolerance() {
-        let mut tracker = PulseTracker::new();
-        let base_time = 1_000_000_000u64;
-
-        // Add bursts with ±200ms jitter (real-world scenario)
-        let jittered_times = vec![
-            base_time,
-            base_time + 4_800_000_000,  // -200ms from 5s
-            base_time + 5_200_000_000,  // +200ms from 5s
-            base_time + 10_100_000_000, // Next cycle with jitter
-        ];
-
-        let mut detections = 0;
-        for &time in &jittered_times {
-            let pulse_detected = tracker.observe(time, 150);
-            if pulse_detected {
-                detections += 1;
-            }
-        }
-
-        // Should tolerate jitter and still detect
-        assert!(
-            detections >= 2,
-            "Jitter tolerance failed: detections={}",
-            detections
-        );
-    }
-
-    #[test]
-    fn test_pulse_tracker_subnet_correlation() {
-        let mut tracker1 = PulseTracker::new();
-        let mut tracker2 = PulseTracker::new();
-        let mut tracker3 = PulseTracker::new();
-
-        let base_time = 1_000_000_000u64;
-
-        // Staggered bursts within same subnet (different IPs)
-        tracker1.observe(base_time, 100); // IP1 t0
-        tracker2.observe(base_time + 2_000_000_000, 100); // IP2 t+2s
-        tracker3.observe(base_time + 4_000_000_000, 100); // IP3 t+4s
-
-        // Each needs at least 2 bursts to trigger T13 pattern
-        assert!(!tracker1.pulse_active(), "tracker1 needs more bursts");
-        assert!(!tracker2.pulse_active(), "tracker2 needs more bursts");
-        assert!(!tracker3.pulse_active(), "tracker3 needs more bursts");
-
-        // Add second bursts to trigger detection
-        tracker1.observe(base_time + 5_000_000_000, 100);
-        tracker2.observe(base_time + 7_000_000_000, 100);
-
-        assert!(
-            tracker1.pulse_active(),
-            "tracker1 should detect after 2 bursts"
-        );
-        assert!(
-            tracker2.pulse_active(),
-            "tracker2 should detect after 2 bursts"
-        );
-        assert!(!tracker3.pulse_active(), "tracker3 still needs more bursts");
-    }
-
-    #[test]
-    fn pulse_observations_hard_capped() {
-        let mut tracker = PulseTracker::new();
-        let base = 1_000_000_000u64;
-        // Flood within the 11s window so time-based expiry does not help.
-        for i in 0..(MAX_PULSE_OBSERVATIONS as u64 + 500) {
-            tracker.observe(base + i * 1_000, 100);
-            assert!(
-                tracker.observations.len() <= MAX_PULSE_OBSERVATIONS,
-                "len={} at i={i}",
-                tracker.observations.len()
-            );
-        }
-        assert_eq!(tracker.observations.len(), MAX_PULSE_OBSERVATIONS);
-    }
 }
 
 // P7/P8 adaptive detector: kept additive to preserve the existing rate-tracker API.

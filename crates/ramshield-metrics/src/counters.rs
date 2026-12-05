@@ -78,6 +78,13 @@ impl Metrics {
         self.xdp_apply_failures.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// F-42: a forecast block command the enforcement channel refused. Counted
+    /// separately so `blocks_forecast` stays a count of commands actually issued.
+    pub fn inc_forecast_block_rejected(&self) {
+        self.forecast_blocks_rejected_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Low-signal events shed at the IPC high-water mark to preserve space
     /// for attack telemetry (status>=400, anomalous fingerprint, >64 KiB).
     pub fn inc_shed(&self, n: u64) {

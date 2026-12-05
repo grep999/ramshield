@@ -1,6 +1,6 @@
 # RamShield Production-Essential Audit Backlog
 
-**Target branch:** `master` · **Rows last assessed at:** `2c225d57` · **Current master HEAD:** `b6d9e4d4` (confirmed with `git rev-parse HEAD`)
+**Target branch:** `master` · **Rows last assessed at:** `2c225d57` · **Current master HEAD at assessment:** `b6d9e4d4` · **Current tip:** `cbe6c459`
 
 **Status note:** the row assessments below were rebuilt against `2c225d57`
 (2026-11-08). Many commits have landed since, including the BGP wire-hardening
@@ -210,3 +210,21 @@ Done. Kept here so the tables above answer one question only: **what is still to
 | I-010 | XDP map reconcile iterator churn | CLOSED (`2868250`) — the reconcile plans first and deletes afterwards from a bounded staged vector, `ENOENT` is handled explicitly, and `reconcile_enumeration_terminates_with_a_stale_key` covers the stale-key enumeration termination. This is exactly what the row asked for. |
 
 | I-021 | Container build-cache behavior | NOT APPLICABLE (evidence) — the described layer-cache hazard is not present in the current `Containerfile`: the dependency inputs are copied in an earlier layer than the sources (`COPY Cargo.toml Cargo.lock ./` and `COPY crates ./crates` before `COPY src ./src`), and the build layer additionally busts on touched `.rs` files. The row's "prove the problem before patching" precondition is met in the opposite direction, so there is nothing to patch. |
+
+## Audit 2026-12-05 — IDs F-36..F-41 / F-49..F-55 (never recorded, now assessed at `cbe6c459`)
+
+| ID | Finding | Status / closure criterion |
+|---|---|---|
+| F-36 | `crates/ramshield-forecasting/src/models.rs:38` — seasonal slot index `(tick + period) % period` == `tick % period`, i.e. the just-updated slot; the comment claiming it reads the *next* slot is false, so the forecast is biased and z-scores collapse on regular cycles. | CLOSED (batch 4, tree cbe6c459+patches) — index is `(tick + 1) % period`; existing `hw_forecast_uses_future_seasonal_slot` now exercises the fixed path. |
+| F-37 | `crates/ramshield-bgp/src/controller.rs` — `SchmittTrigger` has no production caller (only `tests/bgp_fault_injection.rs:134`); `engage_threshold` is fed `engage_secs` but compared against a flap *count* (unit mismatch); `disengage_timer` is written, never read. | CLOSED (batch 4) — module deleted (`lib.rs`, `controller.rs`, integration test block); no production caller existed. |
+| F-38 | `crates/ramwal/src/error.rs:197` — `Error::Tail` renders `TailState` with `{:?}`; `TailState` has no `Display`. | CLOSED (batch 4) — `impl Display for TailState` + `{state}`; test `tail_state_display_is_human_readable`. |
+| F-39 | `crates/ramshield-config/src/sections/bgp.rs` — `BgpSection` has no serde defaults, so a partial `[bgp]` block fails to parse. | REJECTED — explicit parse is correct (`enabled = false` default; a partial block must not silently enable a speaker). No patch. |
+| F-40 | `crates/ramwal/src/testkit.rs:44` — `FailingReader::read` calls `stream_position()` per read. | REJECTED — test-only scaffolding, one syscall per read is the intended fault boundary. No patch. |
+| F-41 | `crates/ramwal/src/bin/cli.rs:8` — empty dir argument reaches `verify_dir("")`. | REJECTED — produces `status: FAILED` + exit 1; usage line already states the contract. No patch. |
+| F-49 | `crates/ramshield-config/src/sections/forecasting.rs` — no serde defaults; partial `[forecasting]` fails. | REJECTED — AGENTS.md requires every config variant to carry complete forecasting fields. No patch. |
+| F-50 | `controller.rs:21` `disengage_timer` write-only field. | FOLDED INTO F-37 (same file, same fix). |
+| F-51 | `crates/ramwal/src/error.rs:127-133` — `From<io::Error>` maps `StorageFull` to `DiskFull`, dropping the OS message. | REJECTED (INFO) — `Display` already reports "disk full"; the OS detail is not needed to act. No patch. |
+| F-52 | `crates/ramwal/src/bin/cli.rs:18,50,56` — write errors ignored with `.ok()`. | REJECTED — deliberate EPIPE tolerance for a report CLI. No patch. |
+| F-53 | `crates/ramshield-config/src/sections/mod.rs` — re-export list. | REJECTED — clean, no defect. |
+| F-54 | `crates/ramwal/src/testkit.rs` — `pub` but `#[doc(hidden)]`. | REJECTED — deliberate: fixture constructors are not consumer API (docs/FORMAT.md is). No patch. |
+| F-55 | `crates/ramshield-forecasting/src/models.rs:106` `shannon_entropy(counts, total)` — `total != sum(counts)` yields silently wrong bits. | CLOSED (batch 4) — `debug_assert_eq!(total, sum(counts))`; `total == 0` path already covered. |

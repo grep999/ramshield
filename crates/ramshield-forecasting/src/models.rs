@@ -30,12 +30,11 @@ impl HoltWinters {
         self.trend = self.beta * (self.level - prev) + (1.0 - self.beta) * self.trend;
         self.seasonal[s] = self.gamma * (y - self.level) + (1.0 - self.gamma) * seas;
         self.tick += 1;
-        // Forecast for the NEXT tick. The seasonal slot at (tick % period)
-        // is the one we just updated, so add `period` to read the future slot.
-        // (Without this, the forecast always used the just-updated slot,
-        // which biases z-scores by collapsing residuals to near-zero on
-        // regular cycles.)
-        let ns = self.seasonal[(self.tick + self.period) % self.period];
+        // Forecast for the NEXT tick: its seasonal slot is (tick + 1) % period.
+        // (Reading `tick % period` returns the slot just updated, which
+        // collapses residuals to near-zero on regular cycles and biases
+        // z-scores — the exact defect this line avoids.)
+        let ns = self.seasonal[(self.tick + 1) % self.period];
         (self.level + self.trend + ns).max(0.0)
     }
 }
@@ -104,6 +103,11 @@ impl CusumState {
 /// Callers must pass `total` equal to the sum of `counts`; zero totals return
 /// `0.0` instead of producing NaN. Shared by forecasting and CGNAT analysis.
 pub fn shannon_entropy(counts: &[u64], total: u64) -> f64 {
+    debug_assert_eq!(
+        total,
+        counts.iter().sum::<u64>(),
+        "total must equal the sum of counts"
+    );
     if total == 0 {
         return 0.0;
     }
