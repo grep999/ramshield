@@ -63,10 +63,7 @@ impl TrafficCounters {
     /// Push multiple threat samples into the queue.
     pub fn push_threat_samples(&self, samples: Vec<(IpAddr, f32)>) {
         for item in samples {
-            if self.threat_sample.len() >= THREAT_SAMPLE_CAPACITY {
-                self.threat_samples_dropped.fetch_add(1, Ordering::Relaxed);
-                break;
-            }
+            // F-018: no racy len() precheck — push() is the authority.
             match self.threat_sample.push(item) {
                 Ok(()) => {}
                 Err(_) => {
@@ -219,6 +216,10 @@ pub struct SubnetRecord {
     /// `unique_ips()` returning 0 only means "not the v4 fast path".
     pub host_bitmap: [u64; 4],
     pub last_updated_ns: u64,
+    /// F-016: start of the current fixed window. The old code reset only
+    /// after an INACTIVITY gap, so continuous traffic kept one accumulator
+    /// alive forever and the gate treated it as windowed evidence.
+    pub window_start_ns: u64,
 }
 
 impl SubnetRecord {
@@ -245,5 +246,22 @@ pub struct Entry {
 impl Entry {
     pub fn is_expired(&self) -> bool {
         self.expires_at.is_some_and(|e| Instant::now() > e)
+    }
+}
+
+#[cfg(test)]
+mod threat_queue_tests {
+    use super::*;
+
+    /// F-018: push() is the only authority; a full queue drops per item.
+    #[test]
+    fn full_queue_drops_without_a_racy_precheck() {
+        let t = TrafficCounters::new();
+        for i in 0..THREAT_SAMPLE_CAPACITY as u32 {
+            t.push_threat_samples(vec![("1.2.3.4".parse().unwrap(), i as f32)]);
+        }
+        let before = t.threat_samples_dropped.load(Ordering::Relaxed);
+        t.push_threat_samples(vec![("1.2.3.5".parse().unwrap(), 1.0)]);
+        assert_eq!(t.threat_samples_dropped.load(Ordering::Relaxed), before + 1);
     }
 }

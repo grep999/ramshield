@@ -7,10 +7,25 @@ use std::str::FromStr;
 /// Supports both IPv4 and IPv6 with normalized byte order (network byte order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct IpNetwork {
-    /// Network address in network byte order (big-endian)
-    pub addr: IpAddr,
-    /// CIDR prefix length (0-32 for IPv4, 0-128 for IPv6)
-    pub prefix_len: u8,
+    /// Network address in network byte order (big-endian).
+    /// Private (F-010): `new()` is the only way to build a value whose
+    /// `prefix_len` is in range for its family. Public fields let any caller
+    /// forge /33 and make `contains()` shift by `32 - 33`.
+    addr: IpAddr,
+    /// CIDR prefix length (0-32 for IPv4, 0-128 for IPv6).
+    prefix_len: u8,
+}
+
+impl IpNetwork {
+    /// Network address in network byte order.
+    pub fn addr(&self) -> IpAddr {
+        self.addr
+    }
+
+    /// CIDR prefix length, guaranteed in range for the address family.
+    pub fn prefix_len(&self) -> u8 {
+        self.prefix_len
+    }
 }
 
 /// Deserialize through `new()` instead of deriving, so a hand-crafted frame
@@ -303,5 +318,19 @@ mod tests {
     fn test_new_normalizes_non_byte_aligned_prefix() {
         let net = IpNetwork::new(IpAddr::V4(Ipv4Addr::new(10, 20, 30, 255)), 25).unwrap();
         assert_eq!(net.addr, IpAddr::V4(Ipv4Addr::new(10, 20, 30, 128)));
+    }
+}
+
+#[cfg(test)]
+mod invariant_tests {
+    use super::*;
+
+    /// F-010: the invariant-bearing fields are private, so the only public
+    /// constructors are `new`/`from_str`/deserialize — all of which validate.
+    #[test]
+    fn invalid_prefix_is_rejected() {
+        assert!(IpNetwork::new("192.0.2.0".parse().unwrap(), 33).is_err());
+        assert!(IpNetwork::new("2001:db8::".parse().unwrap(), 129).is_err());
+        assert!(IpNetwork::new("192.0.2.0".parse().unwrap(), 24).is_ok());
     }
 }

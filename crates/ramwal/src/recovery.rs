@@ -154,8 +154,14 @@ pub(crate) fn scan_segment<R: Read + Seek>(
             });
         }
 
+        // F-007: monotonicity alone accepted a hole (1 then 3). Appends take
+        // one LSN per record under the writer lock and a failed write poisons
+        // the log, so a retained history may only be missing a PREFIX
+        // (retention), never a middle record. `first_lsn` distinguishes the
+        // two: the first retained record may be > 1, every later one must be
+        // exactly prev + 1.
         if let Some(prev) = *prev_lsn
-            && hdr.lsn <= prev
+            && hdr.lsn.get() != prev.get().saturating_add(1)
         {
             return Err(Error::Corruption {
                 segment: segment_id,
@@ -182,6 +188,14 @@ pub(crate) fn scan_segment<R: Read + Seek>(
             })?;
 
         last_valid = file.stream_position().map_err(Error::from_io)?;
+        // F-004: the record ceiling was checked only after a whole segment
+        // had been appended, so one large segment could allocate far past
+        // MAX_RECOVERY_RECORDS before anything ran. Check per record.
+        if out.len() >= MAX_RECOVERY_RECORDS {
+            return Err(Error::Manifest(format!(
+                "WAL recovery exceeds {MAX_RECOVERY_RECORDS} records — failing closed to avoid silent truncation"
+            )));
+        }
         out.push(RecoveredRecord {
             lsn: hdr.lsn,
             payload: decoded,
@@ -226,6 +240,7 @@ pub fn scan_dir(dir: &str, repair: bool) -> Result<RecoveryReport, Error> {
     let mut truncated_bytes: u64 = 0;
     let mut segment_reports: Vec<SegmentReport> = Vec::new();
 
+    let mut prev_seg_idx: Option<u64> = None;
     for (i, seg) in segs.iter().enumerate() {
         let is_newest = i == segs.len() - 1;
         let segment_id = seg
@@ -233,6 +248,22 @@ pub fn scan_dir(dir: &str, repair: bool) -> Result<RecoveryReport, Error> {
             .and_then(|n| n.to_str())
             .and_then(crate::segment::parse_seg_idx)
             .unwrap_or(0);
+        // F-007: a missing MIDDLE segment leaves a monotonic-but-gapped
+        // history the record check alone cannot see. Only the oldest
+        // retained index may be > 1 (prefix retention).
+        if let Some(prev_idx) = prev_seg_idx
+            && segment_id != prev_idx.saturating_add(1)
+        {
+            return Err(Error::Corruption {
+                segment: segment_id,
+                offset: 0,
+                reason: Corruption::SegmentGap {
+                    previous: prev_idx,
+                    current: segment_id,
+                },
+            });
+        }
+        prev_seg_idx = Some(segment_id);
         let orig_len = std::fs::metadata(seg).map_err(Error::from_io)?.len();
         let before = all_records.len();
         let mut reader = open_segment_read(seg).map_err(Error::from_io)?;
@@ -442,5 +473,63 @@ mod tests {
             assert_eq!(out[0].payload, b"payload");
             assert!(reader.interrupted);
         }
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::*;
+    use crate::record::{HEADER_SIZE, RecordHeader, encode_payload};
+    use std::io::Write;
+
+    fn seg(dir: &str, idx: u64) -> std::path::PathBuf {
+        std::path::PathBuf::from(dir).join(format!("segment-{idx:020}.rwl"))
+    }
+
+    fn write_rec(f: &mut std::fs::File, lsn: u64, body: &[u8]) {
+        let (payload, flags) = encode_payload(body, false, 0);
+        let hdr = RecordHeader::new(crate::lsn::Lsn::from(lsn), &payload, flags);
+        let mut buf = [0u8; HEADER_SIZE];
+        hdr.encode(&mut buf);
+        f.write_all(&buf).unwrap();
+        f.write_all(&payload).unwrap();
+    }
+
+    /// F-007: a monotonic-but-gapped history (1 then 3) was accepted.
+    #[test]
+    fn gapped_lsn_history_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("ramwal-gap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut f = std::fs::File::create(seg(dir.to_str().unwrap(), 1)).unwrap();
+        write_rec(&mut f, 1, br#"{"a":1}"#);
+        write_rec(&mut f, 3, br#"{"a":3}"#);
+        drop(f);
+        let err = match recover_dir(dir.to_str().unwrap()) {
+            Ok(_) => panic!("expected corruption"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, Error::Corruption { .. }), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-007: a missing middle segment is corruption, not a short history.
+    #[test]
+    fn missing_middle_segment_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("ramwal-seggap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut f1 = std::fs::File::create(seg(dir.to_str().unwrap(), 1)).unwrap();
+        write_rec(&mut f1, 1, br#"{"a":1}"#);
+        drop(f1);
+        let mut f3 = std::fs::File::create(seg(dir.to_str().unwrap(), 3)).unwrap();
+        write_rec(&mut f3, 2, br#"{"a":2}"#);
+        drop(f3);
+        let err = match recover_dir(dir.to_str().unwrap()) {
+            Ok(_) => panic!("expected corruption"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, Error::Corruption { .. }), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

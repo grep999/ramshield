@@ -87,7 +87,11 @@ impl DetectionEngine {
 
                 // P7/P8 adaptive: bucket quantization — accumulate sub-second
                 // counts, only advance CUSUM at completed 1-second boundaries.
-                rec.bucket_accum_pps += inst_rps;
+                // F-011: integrate the rate over the elapsed bucket time
+                // instead of summing sub-second rates. Four 250 ms flushes at
+                // 100 RPS used to reach the tracker as 400 RPS.
+                rec.bucket_accum_pps =
+                    accumulate_bucket(rec.bucket_accum_pps, inst_rps, rec.last_bucket_ns, now);
                 let bucket_ready = rec.last_bucket_ns == 0
                     || now.saturating_sub(rec.last_bucket_ns) >= 1_000_000_000;
 
@@ -261,5 +265,41 @@ impl DetectionEngine {
         // block emitted even when already blocked: caller relies on the
         // enforcement dedup to refresh TTL (semantics preserved from pre-fix).
         (ewma_rps, threat, block, was_blocked, stored)
+    }
+}
+
+/// F-011: integrate a rate over the elapsed bucket time. Summing sub-second
+/// rates made four 250 ms flushes at 100 RPS reach the tracker as 400 RPS.
+pub(crate) fn accumulate_bucket(acc: f64, inst_rps: f64, last_bucket_ns: u64, now: u64) -> f64 {
+    let dt = if last_bucket_ns == 0 {
+        1.0
+    } else {
+        now.saturating_sub(last_bucket_ns) as f64 / 1e9
+    };
+    acc + inst_rps * dt
+}
+
+#[cfg(test)]
+mod bucket_integration_tests {
+    use super::accumulate_bucket;
+
+    #[test]
+    fn subsecond_flushes_integrate_not_sum() {
+        // First sample seeds the bucket at its own rate; a later 250 ms flush
+        // at 100 RPS adds 25, not another 100.
+        assert!((accumulate_bucket(0.0, 100.0, 0, 250_000_000) - 100.0).abs() < 1e-9);
+        let acc = accumulate_bucket(0.0, 100.0, 1_000_000_000, 1_250_000_000);
+        assert!((acc - 25.0).abs() < 1e-9, "acc={acc}");
+        // Three more 250 ms flushes span 1.0 s of bucket time: still ~100,
+        // never 400 (the old code summed four 100 RPS samples).
+        let mut acc = 0.0;
+        let mut last = 1_000_000_000u64;
+        for i in 1..=3u64 {
+            let now = 1_000_000_000 + i * 250_000_000;
+            acc = accumulate_bucket(acc, 100.0, last, now);
+            last = now;
+        }
+        assert!((acc - 75.0).abs() < 1e-9, "acc={acc}");
+        assert!(acc < 100.0, "must not sum rates");
     }
 }

@@ -171,13 +171,27 @@ async fn session_loop(
         if section.announce_blocks {
             reconcile(session, cfg, store, metrics, announced).await?;
         }
-        session.send_keepalive().await.map_err(|e| e.to_string())?;
+        // F-024: send KEEPALIVE on the NEGOTIATED timer, not once per inbound
+        // message. A zero negotiated keepalive disables periodic sends
+        // (RFC 4271 §4.2/§6.2) instead of substituting a 90 s read timeout.
+        let keepalive = session.negotiated_keepalive();
+        let mut ticker = if keepalive == 0 {
+            None
+        } else {
+            let mut t = tokio::time::interval(std::time::Duration::from_secs(keepalive as u64));
+            t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            t.tick().await; // consume the immediate first tick
+            Some(t)
+        };
         // Only `read_message` borrows the session inside the select; the handlers
         // touch no session state, so the mutable borrows never overlap.
         let mut stop = false;
         tokio::select! {
             biased;
             _ = shutdown.changed() => { stop = true; }
+            _ = async { match ticker.as_mut() { Some(t) => t.tick().await, None => std::future::pending().await } } => {
+                session.send_keepalive().await.map_err(|e| e.to_string())?;
+            }
             res = session.read_message() => match res {
                 Ok(BgpMessage::Keepalive) => {}
                 Ok(BgpMessage::Notification(_)) => stop = true,

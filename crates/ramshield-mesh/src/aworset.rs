@@ -6,6 +6,7 @@
 //!   `merge_delta` absorbs one, `is_blocked` answers membership.
 
 use super::hlc::Hlc;
+use crate::transport::MAX_RECOVERY_ENTRIES;
 use dashmap::DashMap;
 use std::net::IpAddr;
 use std::sync::{
@@ -111,6 +112,32 @@ impl AworsetSnapshot {
                 return Err("duplicate mesh tombstone epoch key in checkpoint");
             }
         }
+        // F-006: `tombstone_peer_epochs` and `peer_acks` steer GC. Validating
+        // only the global watermark let a malformed snapshot supply a peer
+        // baseline/ack that made a tombstone collectible before the peer had
+        // observed the removal, resurrecting a stale peer's block.
+        let mut peer_epoch_keys = std::collections::HashSet::new();
+        for (key, peers) in &self.tombstone_peer_epochs {
+            let (ip, node_id, incarnation) = *key;
+            if ip.is_unspecified() || node_id == 0 || incarnation.is_nil() {
+                return Err("invalid mesh tombstone peer epoch in checkpoint");
+            }
+            if !peer_epoch_keys.insert(*key) {
+                return Err("duplicate mesh tombstone peer epoch key in checkpoint");
+            }
+            let mut seen = std::collections::HashSet::new();
+            for (peer, _) in peers {
+                if *peer == 0 || !seen.insert(*peer) {
+                    return Err("invalid mesh tombstone peer baseline in checkpoint");
+                }
+            }
+        }
+        let mut ack_peers = std::collections::HashSet::new();
+        for (peer, _, _) in &self.peer_acks {
+            if *peer == 0 || !ack_peers.insert(*peer) {
+                return Err("invalid mesh peer acknowledgment in checkpoint");
+            }
+        }
         Ok(())
     }
 }
@@ -128,6 +155,11 @@ pub struct Element {
 pub(crate) struct TombstoneState {
     /// The removed dot's counter: the causal high-water mark of the removal.
     counter: u64,
+    /// F-019: local WAL LSN of the removal (0 = legacy/unknown). GC also
+    /// requires the peer's acknowledged LSN to cover this position; the ack
+    /// epoch alone is arrival-ordered and an older recovery completion that
+    /// lands late would otherwise collect a tombstone it never included.
+    removal_lsn: u64,
     /// Peer acknowledgment epoch per peer at removal time. A removal may only
     /// be collected once every declared peer has acknowledged *past its own*
     /// baseline. A global max watermark (F-005) can never be passed by a peer
@@ -346,6 +378,19 @@ impl AworsetBlocklist {
         // them and then have this stale block resurrected (RS-REV-003).
         let _mutation_guard = self.mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         if delta.dot.node_id == 0 || delta.dot.incarnation.is_nil() {
+            return false;
+        }
+        // F-009: the recovery protocol caps a full snapshot at
+        // MAX_RECOVERY_ENTRIES combined blocks+unblocks and refuses to send
+        // more (transport::request_full_sync). Without an admission gate the
+        // CRDT could grow past what a peer can ever recover, pinning its
+        // cursor forever. Refuse the insert instead.
+        if self.entries.len() >= MAX_RECOVERY_ENTRIES {
+            tracing::warn!(
+                entries = self.entries.len(),
+                max_entries = MAX_RECOVERY_ENTRIES,
+                "mesh blocklist at recovery capacity; refusing new dot"
+            );
             return false;
         }
         // HLC time and operation identity are separate domains. The dot counter
@@ -635,6 +680,7 @@ impl AworsetBlocklist {
                 .and_modify(|existing| existing.counter = existing.counter.max(counter))
                 .or_insert(TombstoneState {
                     counter,
+                    removal_lsn: 0,
                     created_at_epochs: created_at_epochs.clone(),
                 });
         }
@@ -652,7 +698,18 @@ impl AworsetBlocklist {
     }
 
     /// Merge an observed-remove tombstone.
-    pub fn merge_unblock_delta(&self, delta: &ClusterUnblockDelta) -> bool {
+    /// F-019: record the local WAL LSN of the removal so GC can require the
+    /// peer's acknowledged LSN to cover it. Callers without an LSN keep the
+    /// legacy epoch-only rule (removal_lsn = 0).
+    pub fn merge_unblock_delta_at(&self, delta: &ClusterUnblockDelta, removal_lsn: u64) -> bool {
+        self.merge_unblock_delta_inner(delta, Some(removal_lsn))
+    }
+
+    fn merge_unblock_delta_inner(
+        &self,
+        delta: &ClusterUnblockDelta,
+        removal_lsn: Option<u64>,
+    ) -> bool {
         let _snapshot_guard = self
             .snapshot_barrier
             .read()
@@ -680,6 +737,7 @@ impl AworsetBlocklist {
                 changed = true;
                 TombstoneState {
                     counter: delta.dot.counter,
+                    removal_lsn: removal_lsn.unwrap_or(0),
                     created_at_epochs,
                 }
             });
@@ -693,6 +751,10 @@ impl AworsetBlocklist {
         }
         changed
     }
+    pub fn merge_unblock_delta(&self, delta: &ClusterUnblockDelta) -> bool {
+        self.merge_unblock_delta_inner(delta, None)
+    }
+
     /// Update peer's epoch when they acknowledge our state
     ///
     /// This method is called when a peer confirms they have received and applied
@@ -849,6 +911,11 @@ impl AworsetBlocklist {
                 let baseline = tombstone.created_at_epochs.get(peer).copied().unwrap_or(0);
                 if epoch.epoch <= baseline {
                     // The peer has not acknowledged since the removal.
+                    return true;
+                }
+                // F-019: the ack must also COVER the removal's WAL position.
+                if tombstone.removal_lsn > 0 && epoch.last_acknowledged_lsn < tombstone.removal_lsn
+                {
                     return true;
                 }
             }
@@ -1255,6 +1322,7 @@ mod tests {
                 (tombstone_ip, 7, tombstone_incarnation),
                 TombstoneState {
                     counter: n as u64 + 1,
+                    removal_lsn: 0,
                     created_at_epochs: std::collections::BTreeMap::from([(2, 0)]),
                 },
             );
@@ -2129,5 +2197,60 @@ mod tests {
             1,
             "the earlier removal is stable and must be collected"
         );
+    }
+}
+
+#[cfg(test)]
+mod validate_peer_state_tests {
+    use super::*;
+
+    /// F-006: `peer_acks`/`tombstone_peer_epochs` steer GC and were not
+    /// validated, so a malformed snapshot could make a tombstone collectible
+    /// before the peer observed the removal.
+    #[test]
+    fn validate_rejects_zero_peer_ack() {
+        let snap = AworsetSnapshot {
+            peer_acks: vec![(0, 1, 1)],
+            ..Default::default()
+        };
+        assert!(snap.validate().is_err());
+    }
+
+    #[test]
+    fn validate_accepts_well_formed_peer_state() {
+        let snap = AworsetSnapshot {
+            peer_acks: vec![(7, 2, 9)],
+            tombstone_peer_epochs: vec![(
+                ("198.51.100.1".parse().unwrap(), 7, Uuid::from_u128(1)),
+                vec![(7, 2)],
+            )],
+            ..Default::default()
+        };
+        assert!(snap.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod gc_lsn_tests {
+    use super::*;
+
+    /// F-019: an ack epoch newer than the baseline is not enough — the peer's
+    /// acknowledged LSN must cover the removal position.
+    #[test]
+    fn gc_waits_for_ack_lsn_coverage() {
+        let mesh = AworsetBlocklist::new(1);
+        mesh.set_expected_peers([2]);
+        let ip: IpAddr = "198.51.100.9".parse().unwrap();
+        let ban = mesh.record_ban(ip, 60_000, 1);
+        let unblock = ClusterUnblockDelta { ip, dot: ban.dot };
+        mesh.merge_unblock_delta_at(&unblock, 200);
+        // Peer 2 acked an epoch but only up to LSN 10; removal is at 200.
+        mesh.peer_acknowledged(2, 10);
+        mesh.gc_tombstones();
+        assert_eq!(mesh.tombstones.len(), 1, "tombstone must survive");
+        // Ack covering the removal releases it.
+        mesh.peer_acknowledged(2, 200);
+        mesh.gc_tombstones();
+        assert_eq!(mesh.tombstones.len(), 0, "tombstone collectable");
     }
 }

@@ -143,6 +143,16 @@ pub struct Forecaster {
     // Cooldown gate: SLOW-RAMP WARN emitted at most once per WARN_COOLDOWN_MS
     // while the hypothesis persists; quieter debug ticks in between.
     last_slow_ramp_warn_ms: std::sync::atomic::AtomicU64,
+    /// F-017: per-IP forecast-block cooldown mirroring the detection flush's
+    /// admit_mitigation gate; without it every tick re-sent a fresh UUID for
+    /// the same IP and each reached the WAL.
+    last_forecast_block_ms: tokio::sync::Mutex<std::collections::HashMap<std::net::IpAddr, u64>>,
+}
+
+/// F-017: per-IP forecast-block cooldown decision (same contract as the
+/// detection flush's admit_mitigation gate).
+pub(crate) fn forecast_cooldown_allows(last: Option<u64>, now_ms: u64, ttl_secs: u64) -> bool {
+    last.is_none_or(|l| now_ms.saturating_sub(l) >= ttl_secs * 1000)
 }
 
 /// Bounded reservoir of positive deviations; `extreme_q` returns the value that

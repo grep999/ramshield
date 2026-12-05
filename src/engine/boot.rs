@@ -875,10 +875,19 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
                     }
                 };
                 match wal.finish_checkpoint(boundary.lsn) {
-                    Ok(new_lsn) => info!(
-                        "checkpoint (lsn={} snap_lsn={}): {}",
-                        new_lsn, boundary.lsn, snap_path
-                    ),
+                    Ok(new_lsn) => {
+                        info!(
+                            "checkpoint (lsn={} snap_lsn={}): {}",
+                            new_lsn, boundary.lsn, snap_path
+                        );
+                        // F-005: prune only AFTER the manifest is committed, so
+                        // a crash never leaves the loader without its snapshot.
+                        match crate::engine::checkpoint::prune_snapshots(&cfg_dir, boundary.lsn) {
+                            Ok(n) if n > 0 => info!(removed = n, "pruned obsolete snapshots"),
+                            Ok(_) => {}
+                            Err(e) => tracing::warn!(error = %e, "snapshot prune failed"),
+                        }
+                    }
                     Err(e) => tracing::error!("WAL checkpoint: {}", e),
                 }
             }
@@ -898,8 +907,14 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
         _ = shutdown_rx.changed() => {
             tracing::info!("pipeline: shutdown signal received, draining...");
             enforcement_shutdown.store(true, Ordering::Release);
+            // F-013: the watch branch wins the select and drops the server
+            // future before its own drain path runs. Await the drain here so
+            // in-flight IPC handlers finish instead of being cut off.
+            server.drain_connections().await;
         }
     }
+    // F-013: always drain, including the server.start() branch.
+    server.drain_connections().await;
     if cfg_snapshot.synproxy.enabled
         && let Err(e) = crate::engine::synproxy::uninstall()
     {

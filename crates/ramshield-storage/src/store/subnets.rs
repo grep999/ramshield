@@ -27,9 +27,13 @@ impl Store {
                 // events still accumulate, and the high-water baseline keeps
                 // the window expiring on real forward time.
                 let now_ns = now_ns.max(rec.last_updated_ns);
-                if now_ns.saturating_sub(rec.last_updated_ns) > WINDOW_NS {
+                // F-016: fixed window from window_start_ns, not inactivity.
+                if rec.window_start_ns == 0
+                    || now_ns.saturating_sub(rec.window_start_ns) >= WINDOW_NS
+                {
                     rec.total_rps = 0;
                     rec.host_bitmap = [0; 4];
+                    rec.window_start_ns = now_ns;
                 }
                 rec.total_rps = rec.total_rps.saturating_add(events as u64);
                 if let Some(ms) = members {
@@ -45,6 +49,7 @@ impl Store {
                     total_rps: 0,
                     host_bitmap: [0; 4],
                     last_updated_ns: now_ns,
+                    window_start_ns: now_ns,
                 };
                 rec.total_rps = rec.total_rps.saturating_add(events as u64);
                 if let Some(ms) = members {
@@ -60,6 +65,7 @@ impl Store {
         if let Some(mut e) = self.subnet_table.get_mut(&key) {
             e.total_rps = 0;
             e.host_bitmap = [0; 4];
+            e.window_start_ns = 0;
         }
     }
 
@@ -170,5 +176,28 @@ impl Store {
                 )
                 .insert(ip_key);
         }
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    /// F-016: the window is fixed, not reset by inactivity.
+    #[test]
+    fn continuous_traffic_still_expires_the_window() {
+        let store = Store::new(4);
+        let key = crate::subnet_key_u128("198.51.100.1".parse::<IpAddr>().unwrap()).unwrap();
+        let net = IpNetwork::new("198.51.100.1".parse().unwrap(), 24).unwrap();
+        let start = 1_000_000_000u64;
+        store.merge_subnet_window(key, net, 10, None, start);
+        store.merge_subnet_window(key, net, 10, None, start + 1_000_000_000);
+        store.merge_subnet_window(key, net, 10, None, start + 2_000_000_000);
+        store.merge_subnet_window(key, net, 10, None, start + 3_000_000_000);
+        // 4 s window: the fifth update lands in a fresh window.
+        store.merge_subnet_window(key, net, 10, None, start + 4_000_000_000);
+        let rec = store.subnet_table().get(&key).unwrap();
+        assert_eq!(rec.total_rps, 10, "previous window must have been reset");
     }
 }

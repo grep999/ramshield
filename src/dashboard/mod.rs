@@ -462,6 +462,7 @@ async fn api_set_config(
         .dashboard
         .as_ref()
         .and_then(|d| d.admin_password_hash.clone());
+    let dashboard_supplied = patch.dashboard.is_some();
     if let Some(v) = patch.dashboard {
         if v.require_auth_for_config
             && !state.engine.config.load().dashboard.require_auth_for_config
@@ -484,8 +485,10 @@ async fn api_set_config(
         );
     }
     state.engine.config.store(Arc::new(cfg.clone()));
-    // D4 fix: hot-refresh dashboard password hash on config change
-    if new_pw_hash.is_some() {
+    // D4 fix / F-014: hot-refresh the hash whenever the dashboard section is
+    // supplied — including removal (None), which must clear the old hash and
+    // sessions instead of leaving the live policy disagreeing with config.
+    if dashboard_supplied {
         state.auth.set_password_hash(new_pw_hash);
     }
     (

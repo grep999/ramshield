@@ -722,9 +722,9 @@ fn v6_subnet_swarm_blocks_via_index_cardinality() {
         .filter(|c| c.ip.is_ipv6() && c.reason == "subnet_burst")
         .collect();
     assert_eq!(v6_blocks.len(), 1, "v6 /64 swarm emits one CIDR decision");
-    assert_eq!(v6_blocks[0].cidr.map(|n| n.prefix_len), Some(64));
+    assert_eq!(v6_blocks[0].cidr.map(|n| n.prefix_len()), Some(64));
     assert_eq!(
-        v6_blocks[0].cidr.map(|n| n.addr),
+        v6_blocks[0].cidr.map(|n| n.addr()),
         Some("2001:db8:abcd::".parse().unwrap()),
     );
 }

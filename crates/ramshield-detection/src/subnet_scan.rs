@@ -180,13 +180,13 @@ impl DetectionEngine {
             // The CIDR is one decision. Exact-IP expansion leaves rotating
             // hosts uncovered; the XDP LPM map enforces the complete prefix.
             let now = now_ns();
-            let subnet_tier = self.cgnat_guard.classify_subnet(cidr.addr, uniq, count);
+            let subnet_tier = self.cgnat_guard.classify_subnet(cidr.addr(), uniq, count);
             if subnet_tier == ramshield_cgnat::CGNAT_TIER_BLOCK {
                 // Same admission gate as per-IP blocks: one /24 decision
                 // re-emitted every 500ms tick would otherwise re-do the
                 // whole enforcement path for the prefix. Cooldown =
                 // subnet_burst_ttl/2; rejection still retries next tick.
-                let key = (cidr.addr, BlockReason::SubnetBatch);
+                let key = (cidr.addr(), BlockReason::SubnetBatch);
                 if self.admit_mitigation(key, cfg.detection.subnet_burst_ttl_secs, now) {
                     let cmd = EnforceCommand {
                         decision_id: Uuid::new_v4(),
@@ -196,7 +196,7 @@ impl DetectionEngine {
                         timestamp_utc: (now / 1_000_000_000) as i64,
                         ttl_seconds: cfg.detection.subnet_burst_ttl_secs,
                         reason: "subnet_burst".into(),
-                        ip: cidr.addr,
+                        ip: cidr.addr(),
                         cidr: Some(cidr),
                         action: EnforceAction::Block,
                         evidence_source: ramshield_types::EvidenceSource::LocalSignals,
@@ -226,11 +226,14 @@ impl DetectionEngine {
                 ramshield_cgnat::CGNAT_TIER_BLOCK => self.metrics.inc_cgnat_block(),
                 _ => {} // ponytail: future tiers — no crash, just don't count
             }
-            let shm_key = match cidr.addr {
+            let shm_key = match cidr.addr() {
                 std::net::IpAddr::V4(network) => {
-                    ramshield_cgnat::shm::subnet_key(u32::from(network), cidr.prefix_len)
+                    ramshield_cgnat::shm::subnet_key(u32::from(network), cidr.prefix_len())
                 }
-                std::net::IpAddr::V6(_) => sk as u64,
+                // F-015: `sk as u64` truncated to 0 for every IPv6 /64,
+                // which is the table's empty-slot sentinel. Fold the 128-bit
+                // key into 64 bits so each /64 gets a distinct non-zero key.
+                std::net::IpAddr::V6(_) => shm_subnet_key(sk),
             };
             if subnet_tier != ramshield_cgnat::CGNAT_TIER_ALLOW {
                 if shm_key == 0 {
@@ -276,7 +279,7 @@ impl DetectionEngine {
                 // network address. blocks_subnet was already counted when the
                 // enforcement command was accepted above (no double count).
                 self.metrics
-                    .record_block_ip(&cidr.addr, "subnet_batch", "detection");
+                    .record_block_ip(&cidr.addr(), "subnet_batch", "detection");
                 // Window consumed: this scan acted on the accumulated rate,
                 // roll the window fresh. Only here — resetting on
                 // ALLOW/CHALLENGE would zero total_rps every 500 ms tick and
@@ -286,5 +289,23 @@ impl DetectionEngine {
                 self.store.reset_subnet_window(sk);
             }
         }
+    }
+}
+
+/// F-015: fold a 128-bit subnet key into a non-zero 64-bit SHM key.
+pub(crate) fn shm_subnet_key(sk: u128) -> u64 {
+    let k = (sk as u64) ^ ((sk >> 64) as u64);
+    k.rotate_left(17) | 1
+}
+
+#[cfg(test)]
+mod shm_key_tests {
+    /// F-015: `sk as u64` was 0 for every IPv6 /64 (the empty-slot sentinel).
+    #[test]
+    fn v6_subnet_key_is_never_the_reserved_zero() {
+        let sk: u128 = 0x2001_0db8_0000_0000_0000_0000_0000_0000;
+        assert_ne!(shm_subnet_key(sk), 0);
+        assert_ne!(shm_subnet_key(0), 0);
+        assert_ne!(shm_subnet_key(1), 0);
     }
 }

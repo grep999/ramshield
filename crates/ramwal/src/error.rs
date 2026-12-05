@@ -36,6 +36,13 @@ pub enum Corruption {
         current: Lsn,
     },
 
+    /// A retained segment index is not exactly one past the previous one.
+    /// Only the oldest retained index may be > 1 (prefix retention).
+    SegmentGap {
+        previous: u64,
+        current: u64,
+    },
+
     /// A partial record was found in a segment that is not the final one.
     ///
     /// Only the final segment may end in an incomplete record; a historical
@@ -155,6 +162,12 @@ impl fmt::Display for Corruption {
                 write!(
                     f,
                     "LSN violation: previous={previous:?}, current={current:?}"
+                )
+            }
+            Self::SegmentGap { previous, current } => {
+                write!(
+                    f,
+                    "missing segment between {previous} and {current} in retained history"
                 )
             }
             Self::NonFinalSegmentTail { offset } => {

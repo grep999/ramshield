@@ -246,3 +246,28 @@ fn log_likelihood_h3(z: f64, delta_h: f64, threat: f64, _cusum: bool) -> f64 {
 
     clamp_ll(ll, CLAMP_LL)
 }
+
+#[cfg(test)]
+mod sign_tests {
+    use super::*;
+
+    /// F-027: a collapse (negative z) must not look like a spike (positive z).
+    #[test]
+    fn negative_z_is_not_scored_as_a_spike() {
+        let mut up = HypothesisTracker::new();
+        let mut down = HypothesisTracker::new();
+        // Directional branches: +6 must score H1 as a spike, -6 must not.
+        let up_ll = log_likelihood_h1(6.0, 0.0, 0.0, false);
+        let down_ll = log_likelihood_h1(-6.0, 0.0, 0.0, false);
+        assert!(
+            up_ll > down_ll,
+            "h1 must be directional: {up_ll} vs {down_ll}"
+        );
+        // The tracker must stay directional end to end: same |z|, opposite sign.
+        let mut up = HypothesisTracker::new();
+        let mut down = HypothesisTracker::new();
+        let a = up.bayesian_update(6.0, 0.0, 0.0, false);
+        let b = down.bayesian_update(-6.0, 0.0, 0.0, false);
+        assert!(!a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 1e-12));
+    }
+}
