@@ -369,6 +369,15 @@ impl EnforcementService {
             false
         });
         self.metrics.inc_blocks();
+        // A-01: the BPF maps are LRU. At capacity an insert evicts the coldest
+        // live block without any error, so `xdp_applied` is true while an
+        // older block has silently stopped being enforced. Mark the projection
+        // stale at that point so the next tick reconciles (≤250 ms) instead of
+        // waiting out the 10 s periodic window.
+        #[cfg(feature = "xdp")]
+        if xdp_applied && self.blocked_ips.len() >= crate::xdp::CIDR_LPM_CAPACITY {
+            self.metrics.mark_xdp_projection_stale();
+        }
         xdp_applied
     }
 

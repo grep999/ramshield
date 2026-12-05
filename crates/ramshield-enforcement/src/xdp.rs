@@ -735,7 +735,10 @@ impl XdpApplier for AyaXdpApplier {
         let now_ns = monotonic_now_ns()?;
         let capacity = blocklist_capacity();
         for (name, expected) in [("BLOCKLIST", v4_keys), ("BLOCKLIST6", v6_keys)] {
-            if expected.len() > capacity {
+            // `>=` not `>`: at exactly capacity a single LRU eviction cannot be
+            // repaired by the missing-key insert below (it would evict another
+            // live key and churn forever). Surface the shortfall instead.
+            if expected.len() >= capacity {
                 return Err(EnforcementError::Xdp(format!(
                     "{name} capacity exceeded: {} blocked IPs > {capacity} map slots — kernel projection incomplete",
                     expected.len()

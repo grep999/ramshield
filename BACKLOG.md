@@ -228,3 +228,25 @@ Done. Kept here so the tables above answer one question only: **what is still to
 | F-53 | `crates/ramshield-config/src/sections/mod.rs` — re-export list. | REJECTED — clean, no defect. |
 | F-54 | `crates/ramwal/src/testkit.rs` — `pub` but `#[doc(hidden)]`. | REJECTED — deliberate: fixture constructors are not consumer API (docs/FORMAT.md is). No patch. |
 | F-55 | `crates/ramshield-forecasting/src/models.rs:106` `shannon_entropy(counts, total)` — `total != sum(counts)` yields silently wrong bits. | CLOSED (batch 4) — `debug_assert_eq!(total, sum(counts))`; `total == 0` path already covered. |
+
+## Pending audit tasks — line-by-line pass (opened 2026-12-05, tree afa8ff8b)
+
+Rule: a file is COMPLETE only when every implementation line was read. Resume at the named line; do not restart.
+
+| ID | Target | Next line | Status |
+|---|---|---|---|
+| P-01 | `crates/ramshield-mesh/src/transport.rs` (3209) — production 1-1975 read | 1976 (tests) | COMPLETE (prod) |
+| P-02 | `crates/ramshield-mesh/src/aworset.rs` (2133) — merge/GC/restore read | 1 | PARTIAL — 240-880 read; 1-239, 630-699 unread |
+| P-03 | `crates/ramshield-cgnat/src/shm.rs` (760) — seqlock writer read | 405 | COMPLETE (prod) |
+| P-04 | `src/dashboard/mod.rs` (1379) — production 1-750 read; 751+ is `mod tests` | 751 (tests) | COMPLETE (prod) |
+| P-05 | `crates/ramshield-bgp/src/session.rs` (750) — read/write/OPEN/HMAC/keepalive read | 620 (tests) | COMPLETE (prod) |
+| P-06 | `crates/ramshield-bgp/src/{attributes,flowspec,rtbh,fsm,messages}.rs` — encoders/decoders/FSM read | 230 (fsm tail) | COMPLETE (prod) |
+| P-07 | `crates/ramshield-discovery/src/lib.rs` (1817) — production 1-755 read; 757+ tests | 757 (tests) | COMPLETE (prod) |
+| P-08 | `crates/ramshield-discovery/src/{window,ingest}.rs` read; calendar/metric/stats partial | metric.rs:1 | PARTIAL |
+| P-09 | `crates/ramshield-metrics/src/{prometheus,xdp_health,system,cache,history,counters}.rs` | — | COMPLETE (prod) |
+| P-10 | `src/engine/mod.rs` (485) + `src/{cli,doctor}.rs` read; other engine tails partial | boot.rs:1 | PARTIAL |
+| P-11 | `crates/ramshield-storage/src/store/{capacity,write}.rs` + `wal.rs` adapter read; access/subnets partial | subnets.rs:1 | PARTIAL |
+| P-12 | `crates/ramshield-protocol/src/message.rs` + `auth/replay_store.rs` read | message.rs:121 | PARTIAL |
+| P-13 | tests/benches/fuzz: `tests/`, `crates/*/tests/`, `benches/`, fuzz targets | 1 | NOT STARTED — assert-as-buggy-behaviour check |
+| P-14 | eBPF runtime load + map-full (A-01 repro) | — | BLOCKED — needs root (uid 1000) |
+| P-15 | live mesh convergence (2-node loopback) | — | BLOCKED — needs cluster; `CARGO_TARGET_DIR=/home/m/.cache/ramshield-mesh-venv cargo test -p ramshield-mesh` = 85+4+4 PASS |
