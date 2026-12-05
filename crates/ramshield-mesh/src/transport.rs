@@ -754,13 +754,17 @@ impl MeshHandle {
         boundary_lsn: u64,
         snapshot: AworsetSnapshot,
     ) {
+        // F-020: 16 entries per frame plus ONE authenticated Complete frame,
+        // and the receiver's replay cache holds MAX_REPLAY_CACHE nonces per
+        // peer. Cap the snapshot so the completion frame always fits.
+        let max_snapshot = recovery_snapshot_cap();
         if snapshot
             .blocks
             .len()
             .saturating_add(snapshot.unblocks.len())
-            > MAX_RECOVERY_ENTRIES
+            > max_snapshot
         {
-            warn!(peer = %peer, max_entries = MAX_RECOVERY_ENTRIES, "recovery snapshot exceeds bounded protocol limit; cursor remains pinned");
+            warn!(peer = %peer, max_entries = max_snapshot, "recovery snapshot exceeds bounded protocol limit; cursor remains pinned");
             return;
         }
         let snapshot = match canonical_snapshot(snapshot) {
@@ -3205,5 +3209,24 @@ mod frame_tests {
             ack.recovery_proof.is_none(),
             "no completion proof without a durable local LSN"
         );
+    }
+}
+
+/// F-020: snapshot cap that leaves room for the authenticated Complete frame.
+pub(crate) fn recovery_snapshot_cap() -> usize {
+    (MAX_REPLAY_CACHE - 1) * MAX_SYNC_FRAME_ENTRIES
+}
+
+#[cfg(test)]
+mod recovery_cap_tests {
+    use super::recovery_snapshot_cap;
+    use super::{MAX_RECOVERY_ENTRIES, MAX_REPLAY_CACHE, MAX_SYNC_FRAME_ENTRIES};
+    /// F-020: the snapshot cap leaves room for the Complete frame.
+    #[test]
+    fn snapshot_cap_reserves_the_completion_frame() {
+        let max_snapshot = recovery_snapshot_cap();
+        assert_eq!(max_snapshot, 65_520);
+        assert!(max_snapshot / MAX_SYNC_FRAME_ENTRIES + 1 <= MAX_REPLAY_CACHE);
+        assert!(max_snapshot < MAX_RECOVERY_ENTRIES);
     }
 }

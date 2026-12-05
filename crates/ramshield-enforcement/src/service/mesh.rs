@@ -114,7 +114,8 @@ impl EnforcementService {
             self.last_wal_lsn = Some(lsn);
         }
         if let Some(mesh) = &self.mesh_blocklist {
-            mesh.merge_unblock_delta(delta);
+            // F-019: journal the removal's WAL position when we appended one.
+            mesh.merge_unblock_delta_at(delta, self.last_wal_lsn.unwrap_or(0));
         }
         Ok(())
     }
@@ -370,15 +371,9 @@ impl EnforcementService {
                 continue;
             }
             if let Some(ttl_seconds) = active_ttls.get(&ip).copied() {
-                let store_blocked = matches!(
-                    self.store.get(&ip),
-                    Some(Value::IpRecord(record)) if matches!(record.block_state, BlockState::Blocked { .. })
-                );
-                if store_blocked {
-                    self.mesh_applied_ips.insert(ip);
-                    self.mesh_projection_pending.remove(&ip);
-                    continue;
-                }
+                // F-021: no Store-state shortcut — a blocked Store record is
+                // not evidence the kernel map holds the entry, so always
+                // re-project and let the verified result clear pending.
                 let cmd = EnforceCommand {
                     decision_id: Uuid::new_v4(),
                     policy_version: 1,
@@ -612,8 +607,23 @@ impl EnforcementService {
         if should_skip_mesh_block(changed, self.mesh_applied_ips.contains(&delta.ip)) {
             return (changed, Ok(MeshApplyOutcome::Ignored));
         }
-        let remaining_ms = delta.expires_at_ms.saturating_sub(now_ms);
-        let ttl = if delta.expires_at_ms == u64::MAX {
+        // F-023: derive the deadline from the AGGREGATE CRDT state (max
+        // active expiry, permanent wins). A shorter incoming dot must not
+        // shorten a longer-lived or permanent origin's timer.
+        let aggregate = self.mesh_blocklist.as_ref().and_then(|m| {
+            m.active_block_ttls(now_ms)
+                .into_iter()
+                .find(|(ip, _)| *ip == delta.ip)
+                .map(|(_, t)| t)
+        });
+        // active_block_ttls: 0 means at least one permanent origin dot.
+        let expires_at_ms = match aggregate {
+            Some(0) => u64::MAX,
+            Some(t) => now_ms.saturating_add(t).max(delta.expires_at_ms),
+            None => delta.expires_at_ms,
+        };
+        let remaining_ms = expires_at_ms.saturating_sub(now_ms);
+        let ttl = if expires_at_ms == u64::MAX {
             0
         } else {
             remaining_ms.saturating_add(999) / 1000
@@ -653,10 +663,16 @@ impl EnforcementService {
             self.enforce_durable_mesh_projection(cmd).await
         }
         .and_then(|result| require_xdp_projection(result, "block"));
-        if matches!(
-            self.store.get(&delta.ip),
-            Some(Value::IpRecord(record)) if matches!(record.block_state, BlockState::Blocked { .. })
-        ) {
+        // F-021: Store state is not proof the XDP projection exists. Only a
+        // successful projection (which require_xdp_projection verified) may
+        // clear the pending marker; otherwise the retry is erased while the
+        // kernel stays divergent.
+        if enforce_result.is_ok()
+            && matches!(
+                self.store.get(&delta.ip),
+                Some(Value::IpRecord(record)) if matches!(record.block_state, BlockState::Blocked { .. })
+            )
+        {
             self.mesh_applied_ips.insert(delta.ip);
             self.mesh_projection_pending.remove(&delta.ip);
         }
@@ -722,10 +738,14 @@ impl EnforcementService {
             self.enforce_durable_mesh_projection(cmd).await
         }
         .and_then(|result| require_xdp_projection(result, "unblock"));
-        if !matches!(
-            self.store.get(&delta.ip),
-            Some(Value::IpRecord(record)) if matches!(record.block_state, BlockState::Blocked { .. })
-        ) {
+        // F-021: same rule as the block path — only a verified projection
+        // clears the pending marker.
+        if enforce_result.is_ok()
+            && !matches!(
+                self.store.get(&delta.ip),
+                Some(Value::IpRecord(record)) if matches!(record.block_state, BlockState::Blocked { .. })
+            )
+        {
             self.mesh_applied_ips.remove(&delta.ip);
             self.mesh_projection_pending.remove(&delta.ip);
         }

@@ -571,7 +571,8 @@ impl EnforcementService {
                         wal_lsn = self.append_mesh_wal_batch(&mutations)?;
                     }
                     for delta in &deltas {
-                        mesh.merge_unblock_delta(delta);
+                        // F-019: record the removal's WAL position.
+                        mesh.merge_unblock_delta_at(delta, wal_lsn.unwrap_or(0));
                     }
                     // Broadcast happens after the Store mutation, in the
                     // Unblock arm below, for the complete tombstone set.
@@ -682,7 +683,10 @@ impl EnforcementService {
                     #[cfg(feature = "mesh")]
                     {
                         if self.mesh_blocklist.is_some() {
-                            if cmd.source != "mesh" {
+                            // F-022: automatic TTL expiry is not an operator
+                            // override; suppressing future mesh blocks for
+                            // that IP for the process lifetime was wrong.
+                            if cmd.source != "mesh" && cmd.source != "ttl" {
                                 // A local/operator unblock originates its own
                                 // tombstone and publishes it to the peers.
                                 // (already journaled and merged under the barrier).
