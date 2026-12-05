@@ -218,6 +218,7 @@ mod pulse_tracker_tests {
         assert_eq!((c3, f3), (3, false), "same window must not re-fire");
     }
 
+    #[test]
     fn pulse_tracker_quiet_never_fires() {
         let mut c = 0u8;
         let mut s = 0u64;
