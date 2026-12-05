@@ -53,7 +53,7 @@ mod tests {
         let ip: IpAddr = "10.20.30.40".parse().unwrap();
         let (key, net) = subnet_key(ip).unwrap();
         assert_eq!(key, (10u32 << 24 | 20 << 16 | 30 << 8) as u128);
-        assert_eq!(net.prefix_len, 24);
+        assert_eq!(net.prefix_len(), 24);
         assert_eq!(net.to_string(), "10.20.30.0/24");
     }
 
@@ -62,7 +62,7 @@ mod tests {
         let ip: IpAddr = "2001:db8::1".parse().unwrap();
         let (key, net) = subnet_key(ip).unwrap();
         assert_eq!(key & 0xFFFF, 0); // host bits zero
-        assert_eq!(net.prefix_len, 64);
+        assert_eq!(net.prefix_len(), 64);
         let k2 = subnet_key_u128(ip).unwrap();
         assert_eq!(key, k2);
     }
