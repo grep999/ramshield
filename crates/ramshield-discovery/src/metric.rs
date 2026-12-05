@@ -26,11 +26,20 @@ mod map_as_vec {
     pub fn deserialize<'de, D, K, V>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
     where
         D: Deserializer<'de>,
-        K: DeserializeOwned + Ord,
+        K: DeserializeOwned + Ord + std::fmt::Debug,
         V: DeserializeOwned,
     {
         let vec: Vec<(K, V)> = Vec::deserialize(deserializer)?;
-        Ok(vec.into_iter().collect())
+        // F-008: `collect()` silently kept the LAST value for a duplicate
+        // key, so a hand-edited or corrupt profile file lost data with no
+        // error. Reject the duplicate instead of applying last-write-wins.
+        let mut map = BTreeMap::new();
+        for (k, v) in vec {
+            if map.insert(k, v).is_some() {
+                return Err(serde::de::Error::custom("duplicate key in map"));
+            }
+        }
+        Ok(map)
     }
 }
 
@@ -180,11 +189,45 @@ pub struct CardinalityEstimate {
 /// Only producer-side hashed keys are observed — no raw IP addresses.
 /// Hash quality matters: poor distribution biases estimates. Prefer stable,
 /// well-distributed hashes from the capture/producer layer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CardinalityEstimator {
     bitmap: Vec<u64>,
     bit_count: usize,
     observed: u64,
+}
+
+/// F-003: derived `Deserialize` let persisted JSON set `bit_count`/`bitmap`
+/// independently, so `bit_count = 1` with an empty bitmap passed
+/// `serde_json::from_slice` and panicked later at `bitmap[word]`
+/// (release `panic = "abort"` kills the daemon). Validate on the way in.
+impl<'de> Deserialize<'de> for CardinalityEstimator {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            bitmap: Vec<u64>,
+            bit_count: usize,
+            observed: u64,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        if raw.bit_count == 0 {
+            return Err(serde::de::Error::custom("bit_count must be >= 1"));
+        }
+        if raw.bitmap.len() != raw.bit_count.div_ceil(64) {
+            return Err(serde::de::Error::custom(format!(
+                "bitmap length {} does not match bit_count {}",
+                raw.bitmap.len(),
+                raw.bit_count
+            )));
+        }
+        Ok(Self {
+            bitmap: raw.bitmap,
+            bit_count: raw.bit_count,
+            observed: raw.observed,
+        })
+    }
 }
 
 impl CardinalityEstimator {
@@ -692,5 +735,36 @@ mod retention_tests {
                 .source_cardinality_estimate("service-a", TrafficDirection::Ingress, 20)
                 .is_some()
         );
+    }
+}
+
+#[cfg(test)]
+mod invariant_tests {
+    use super::*;
+
+    /// F-003: derived Deserialize accepted `bit_count = 1` with an empty
+    /// bitmap; `zero_bits()`/`observe()` then indexed `bitmap[0]` and
+    /// panicked (release panic=abort).
+    #[test]
+    fn estimator_rejects_bitmap_bit_count_mismatch() {
+        let bad = r#"{"bitmap":[],"bit_count":1,"observed":0}"#;
+        assert!(serde_json::from_str::<CardinalityEstimator>(bad).is_err());
+        let good = r#"{"bitmap":[0],"bit_count":1,"observed":0}"#;
+        assert!(serde_json::from_str::<CardinalityEstimator>(good).is_ok());
+    }
+
+    /// F-008: duplicate keys in the persisted map were silently collapsed
+    /// (last write wins) instead of reported as data loss.
+    #[test]
+    fn duplicate_map_keys_are_rejected() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Holder {
+            #[serde(with = "map_as_vec")]
+            m: BTreeMap<String, u64>,
+        }
+        let dup = r#"{"m":[["a",1],["a",2]]}"#;
+        assert!(serde_json::from_str::<Holder>(dup).is_err());
+        let ok = r#"{"m":[["a",1],["b",2]]}"#;
+        assert!(serde_json::from_str::<Holder>(ok).is_ok());
     }
 }

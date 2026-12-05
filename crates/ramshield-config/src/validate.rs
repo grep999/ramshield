@@ -334,7 +334,7 @@ impl Config {
             }
             if self.upstream.bgp_mode != "none" {
                 let prefix = self.upstream.protected_prefix.as_deref().unwrap_or("").parse::<ramshield_types::IpNetwork>().map_err(|_| anyhow::anyhow!("upstream.protected_prefix must be a valid CIDR when BGP mode is enabled"))?;
-                if prefix.prefix_len == 0 {
+                if prefix.prefix_len() == 0 {
                     anyhow::bail!("upstream.protected_prefix must not be /0");
                 }
             }

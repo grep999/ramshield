@@ -1422,11 +1422,11 @@ fn parse_ipv6(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, b
 }
 
 fn network_contains(network: &IpNetwork, ip: std::net::IpAddr) -> bool {
-    match (network.addr, ip) {
+    match (network.addr(), ip) {
         (std::net::IpAddr::V4(net), std::net::IpAddr::V4(host)) => {
             let n = u32::from(net);
             let h = u32::from(host);
-            let bits = network.prefix_len;
+            let bits = network.prefix_len();
             if bits == 0 {
                 true
             } else {
@@ -1436,7 +1436,7 @@ fn network_contains(network: &IpNetwork, ip: std::net::IpAddr) -> bool {
         (std::net::IpAddr::V6(net), std::net::IpAddr::V6(host)) => {
             let n = u128::from(net);
             let h = u128::from(host);
-            let bits = network.prefix_len;
+            let bits = network.prefix_len();
             if bits == 0 {
                 true
             } else {

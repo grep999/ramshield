@@ -244,7 +244,7 @@ mod tests {
         assert_eq!(net.to_string(), "10.20.30.0/24");
         assert!(same_subnet(ip, ip));
         assert!(!same_subnet(ip, IpAddr::V4(Ipv4Addr::new(10, 20, 31, 1))));
-        assert_eq!(net.prefix_len, 24);
+        assert_eq!(net.prefix_len(), 24);
         assert_eq!(net.family(), 4);
         assert_eq!(key, net.pack(), "subnet key == packed network address");
     }
@@ -264,10 +264,10 @@ mod tests {
     fn subnet_key_v6_roundtrip() {
         let ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 1, 2, 3, 4));
         let (key, net) = subnet_key(ip).unwrap();
-        assert_eq!(net.prefix_len, 64);
+        assert_eq!(net.prefix_len(), 64);
         assert_eq!(net.family(), 6);
         // Verify network address has host bits zeroed
-        match net.addr {
+        match net.addr() {
             IpAddr::V6(n) => assert_eq!(n.octets()[8..], [0u8; 8]),
             _ => panic!("expected IPv6"),
         }

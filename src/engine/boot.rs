@@ -875,10 +875,19 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
                     }
                 };
                 match wal.finish_checkpoint(boundary.lsn) {
-                    Ok(new_lsn) => info!(
-                        "checkpoint (lsn={} snap_lsn={}): {}",
-                        new_lsn, boundary.lsn, snap_path
-                    ),
+                    Ok(new_lsn) => {
+                        info!(
+                            "checkpoint (lsn={} snap_lsn={}): {}",
+                            new_lsn, boundary.lsn, snap_path
+                        );
+                        // F-005: prune only AFTER the manifest is committed, so
+                        // a crash never leaves the loader without its snapshot.
+                        match crate::engine::checkpoint::prune_snapshots(&cfg_dir, boundary.lsn) {
+                            Ok(n) if n > 0 => info!(removed = n, "pruned obsolete snapshots"),
+                            Ok(_) => {}
+                            Err(e) => tracing::warn!(error = %e, "snapshot prune failed"),
+                        }
+                    }
                     Err(e) => tracing::error!("WAL checkpoint: {}", e),
                 }
             }

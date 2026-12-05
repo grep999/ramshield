@@ -88,6 +88,43 @@ pub fn write_snapshot(dir: &str, snap: &CheckpointSnapshot, lsn: u64) -> Result<
     Ok(path)
 }
 
+/// F-005: prune obsolete snapshots after a checkpoint is durably committed.
+/// Keeps `keep_lsn` (the snapshot just committed) plus the newest other
+/// generation as a fallback, removes the rest, then syncs the directory so
+/// the deletions survive a crash. WAL retention never touched these files,
+/// so they accumulated one per checkpoint without bound.
+pub fn prune_snapshots(dir: &str, keep_lsn: u64) -> Result<usize> {
+    let mut keep: Vec<u64> = vec![keep_lsn];
+    let mut others: Vec<u64> = std::fs::read_dir(dir)
+        .map_err(RsError::Io)?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().to_str().map(|n| n.to_string()))
+        .filter_map(|n| {
+            let rest = n.strip_prefix("snapshot.")?;
+            let lsn = rest.strip_suffix(".ckpt")?.parse::<u64>().ok()?;
+            Some(lsn)
+        })
+        .filter(|lsn| *lsn != keep_lsn)
+        .collect();
+    others.sort_unstable();
+    if let Some(newest) = others.pop() {
+        keep.push(newest);
+    }
+    let mut removed = 0usize;
+    for lsn in others {
+        let path = snapshot_path(dir, lsn);
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(RsError::Io(e)),
+        }
+    }
+    if removed > 0 {
+        fsync_dir(dir)?;
+    }
+    Ok(removed)
+}
+
 /// Load snapshot from file. Returns Ok(None) when file does not exist.
 /// Corrupt content returns an error — the caller decides whether to fall
 /// back to full WAL replay.
@@ -556,5 +593,28 @@ mod tests {
         let restored = restore_from_snapshot(&store2, &snap).unwrap();
         assert!(store2.get(&ip).unwrap().is_blocked());
         assert!(restored.ip_expirations.is_empty(), "permanent → no re-arm");
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+
+    /// F-005: snapshots accumulated one per checkpoint; prune keeps the
+    /// committed one plus a single fallback generation.
+    #[test]
+    fn prune_keeps_current_and_one_fallback() {
+        let dir = std::env::temp_dir().join(format!("rs-ckpt-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for lsn in [10u64, 20, 30, 40] {
+            std::fs::write(snapshot_path(dir.to_str().unwrap(), lsn), b"{}").unwrap();
+        }
+        let removed = prune_snapshots(dir.to_str().unwrap(), 40).unwrap();
+        assert_eq!(removed, 2, "keep 40 and newest fallback 30");
+        assert!(std::path::Path::new(&snapshot_path(dir.to_str().unwrap(), 40)).exists());
+        assert!(std::path::Path::new(&snapshot_path(dir.to_str().unwrap(), 30)).exists());
+        assert!(!std::path::Path::new(&snapshot_path(dir.to_str().unwrap(), 10)).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

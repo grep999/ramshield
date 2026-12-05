@@ -6,6 +6,7 @@
 //!   `merge_delta` absorbs one, `is_blocked` answers membership.
 
 use super::hlc::Hlc;
+use crate::transport::MAX_RECOVERY_ENTRIES;
 use dashmap::DashMap;
 use std::net::IpAddr;
 use std::sync::{
@@ -109,6 +110,32 @@ impl AworsetSnapshot {
             }
             if !epoch_keys.insert(*key) {
                 return Err("duplicate mesh tombstone epoch key in checkpoint");
+            }
+        }
+        // F-006: `tombstone_peer_epochs` and `peer_acks` steer GC. Validating
+        // only the global watermark let a malformed snapshot supply a peer
+        // baseline/ack that made a tombstone collectible before the peer had
+        // observed the removal, resurrecting a stale peer's block.
+        let mut peer_epoch_keys = std::collections::HashSet::new();
+        for (key, peers) in &self.tombstone_peer_epochs {
+            let (ip, node_id, incarnation) = *key;
+            if ip.is_unspecified() || node_id == 0 || incarnation.is_nil() {
+                return Err("invalid mesh tombstone peer epoch in checkpoint");
+            }
+            if !peer_epoch_keys.insert(*key) {
+                return Err("duplicate mesh tombstone peer epoch key in checkpoint");
+            }
+            let mut seen = std::collections::HashSet::new();
+            for (peer, _) in peers {
+                if *peer == 0 || !seen.insert(*peer) {
+                    return Err("invalid mesh tombstone peer baseline in checkpoint");
+                }
+            }
+        }
+        let mut ack_peers = std::collections::HashSet::new();
+        for (peer, _, _) in &self.peer_acks {
+            if *peer == 0 || !ack_peers.insert(*peer) {
+                return Err("invalid mesh peer acknowledgment in checkpoint");
             }
         }
         Ok(())
@@ -346,6 +373,19 @@ impl AworsetBlocklist {
         // them and then have this stale block resurrected (RS-REV-003).
         let _mutation_guard = self.mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         if delta.dot.node_id == 0 || delta.dot.incarnation.is_nil() {
+            return false;
+        }
+        // F-009: the recovery protocol caps a full snapshot at
+        // MAX_RECOVERY_ENTRIES combined blocks+unblocks and refuses to send
+        // more (transport::request_full_sync). Without an admission gate the
+        // CRDT could grow past what a peer can ever recover, pinning its
+        // cursor forever. Refuse the insert instead.
+        if self.entries.len() >= MAX_RECOVERY_ENTRIES {
+            tracing::warn!(
+                entries = self.entries.len(),
+                max_entries = MAX_RECOVERY_ENTRIES,
+                "mesh blocklist at recovery capacity; refusing new dot"
+            );
             return false;
         }
         // HLC time and operation identity are separate domains. The dot counter
@@ -2129,5 +2169,35 @@ mod tests {
             1,
             "the earlier removal is stable and must be collected"
         );
+    }
+}
+
+#[cfg(test)]
+mod validate_peer_state_tests {
+    use super::*;
+
+    /// F-006: `peer_acks`/`tombstone_peer_epochs` steer GC and were not
+    /// validated, so a malformed snapshot could make a tombstone collectible
+    /// before the peer observed the removal.
+    #[test]
+    fn validate_rejects_zero_peer_ack() {
+        let snap = AworsetSnapshot {
+            peer_acks: vec![(0, 1, 1)],
+            ..Default::default()
+        };
+        assert!(snap.validate().is_err());
+    }
+
+    #[test]
+    fn validate_accepts_well_formed_peer_state() {
+        let snap = AworsetSnapshot {
+            peer_acks: vec![(7, 2, 9)],
+            tombstone_peer_epochs: vec![(
+                ("198.51.100.1".parse().unwrap(), 7, Uuid::from_u128(1)),
+                vec![(7, 2)],
+            )],
+            ..Default::default()
+        };
+        assert!(snap.validate().is_ok());
     }
 }

@@ -151,13 +151,13 @@ fn xdp_map_for(ip: IpAddr) -> &'static str {
 /// match. A mapped address with `p < 96` spans more than the mapped range and
 /// is NOT an IPv4 network; it stays in the v6 trie unchanged.
 fn canonical_cidr(network: IpNetwork) -> (IpAddr, u8) {
-    if let IpAddr::V6(v6) = network.addr
-        && network.prefix_len >= 96
+    if let IpAddr::V6(v6) = network.addr()
+        && network.prefix_len() >= 96
         && let Some(v4) = v6.to_ipv4_mapped()
     {
-        return (IpAddr::V4(v4), network.prefix_len - 96);
+        return (IpAddr::V4(v4), network.prefix_len() - 96);
     }
-    (network.addr, network.prefix_len)
+    (network.addr(), network.prefix_len())
 }
 
 fn cidr_map_for(network: IpNetwork) -> &'static str {
@@ -365,6 +365,11 @@ pub struct AyaXdpApplier {
     bpf: Option<Ebpf>,
     iface: String,
     flags: XdpMode,
+    /// F-002: resident key count across BLOCKLIST/BLOCKLIST6. Admission is
+    /// refused at capacity BEFORE the insert, because an LRU insert at
+    /// capacity succeeds by evicting a DIFFERENT, still-required block and
+    /// the read-back check only proves the new key is present.
+    resident: usize,
 }
 
 /// Precompute the BPF `AUTONOMOUS_CONFIG` slot. The kernel program does no
@@ -418,6 +423,7 @@ impl AyaXdpApplier {
             bpf: None,
             iface: interface.to_string(),
             flags,
+            resident: 0,
         }
     }
 
@@ -663,7 +669,14 @@ impl XdpApplier for AyaXdpApplier {
         let now_ns = monotonic_now_ns()?;
         let key = BlocklistKey::from_ip(ip);
         let value = blocklist_value(now_ns, ttl_seconds);
-        self.with_map(xdp_map_for(ip), |m| {
+        if self.resident >= blocklist_capacity() {
+            return Err(EnforcementError::Xdp(format!(
+                "blocklist at capacity ({} resident) — refusing insert that would evict an active block",
+                self.resident
+            )));
+        }
+        self.resident += 1;
+        if let Err(e) = self.with_map(xdp_map_for(ip), |m| {
             m.insert(key, value, 0)?;
             // F-06: verify the entry was not silently evicted by LRU.
             // If get returns Err, the map is full and evicted our insert;
@@ -673,11 +686,19 @@ impl XdpApplier for AyaXdpApplier {
                 return Err(err);
             }
             Ok(())
-        })
+        }) {
+            self.resident = self.resident.saturating_sub(1);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn apply_unblock(&mut self, ip: IpAddr, _decision_id: Uuid) -> Result<(), EnforcementError> {
-        self.with_map(xdp_map_for(ip), |m| m.remove(&BlocklistKey::from_ip(ip)))
+        let r = self.with_map(xdp_map_for(ip), |m| m.remove(&BlocklistKey::from_ip(ip)));
+        if r.is_ok() {
+            self.resident = self.resident.saturating_sub(1);
+        }
+        r
     }
 
     fn apply_cidr_block(

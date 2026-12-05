@@ -67,7 +67,7 @@ impl EnforcementService {
                 timestamp_utc: epoch_seconds(),
                 ttl_seconds: 0,
                 reason: "ttl_expired".into(),
-                ip: network.addr,
+                ip: network.addr(),
                 cidr: Some(network),
                 action: EnforceAction::Unblock,
                 evidence_source: ramshield_types::EvidenceSource::LocalSignals,

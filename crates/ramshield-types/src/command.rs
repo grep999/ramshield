@@ -87,6 +87,6 @@ mod tests {
     #[test]
     fn cidr_target_preserves_normalized_network() {
         let cidr = IpNetwork::new("192.0.2.17".parse().unwrap(), 24).unwrap();
-        assert_eq!(cidr.addr.to_string(), "192.0.2.0");
+        assert_eq!(cidr.addr().to_string(), "192.0.2.0");
     }
 }

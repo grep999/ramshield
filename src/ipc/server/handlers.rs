@@ -318,7 +318,7 @@ fn handle_block_cidr(req: Request, ctx: &RequestContext<'_>) -> Response {
                 } else {
                     reason
                 },
-                ip: network.addr,
+                ip: network.addr(),
                 cidr: Some(network),
                 action: EnforceAction::Block,
                 evidence_source: ramshield_types::EvidenceSource::Operator,
@@ -409,7 +409,7 @@ fn handle_unblock_cidr(req: Request, ctx: &RequestContext<'_>) -> Response {
                 timestamp_utc: now_ms() as i64 / 1000,
                 ttl_seconds: 0,
                 reason: "manual_unblock".into(),
-                ip: network.addr,
+                ip: network.addr(),
                 cidr: Some(network),
                 action: EnforceAction::Unblock,
                 evidence_source: ramshield_types::EvidenceSource::Operator,

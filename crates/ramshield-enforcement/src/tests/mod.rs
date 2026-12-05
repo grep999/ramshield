@@ -329,7 +329,7 @@ fn block_cidr_command(network: IpNetwork, ttl: u64) -> EnforceCommand {
         timestamp_utc: 0,
         ttl_seconds: ttl,
         reason: "high_rps".into(),
-        ip: network.addr,
+        ip: network.addr(),
         cidr: Some(network),
         action: EnforceAction::Block,
         evidence_source: ramshield_types::EvidenceSource::LocalSignals,
@@ -345,7 +345,7 @@ fn unblock_cidr_command(network: IpNetwork) -> EnforceCommand {
         timestamp_utc: 0,
         ttl_seconds: 0,
         reason: "manual".into(),
-        ip: network.addr,
+        ip: network.addr(),
         cidr: Some(network),
         action: EnforceAction::Unblock,
         evidence_source: ramshield_types::EvidenceSource::LocalSignals,
@@ -358,7 +358,7 @@ fn unblock_cidr_command(network: IpNetwork) -> EnforceCommand {
 #[tokio::test]
 async fn cidr_block_does_not_block_representative_ip() {
     let net = IpNetwork::new("192.0.2.0".parse().unwrap(), 24).unwrap();
-    let representative = net.addr;
+    let representative = net.addr();
     let mut s = svc(Box::new(RecordingApplier::new()));
 
     s.enforce(block_cidr_command(net, 0)).await.unwrap();
@@ -389,7 +389,7 @@ async fn cidr_block_does_not_block_representative_ip() {
 #[tokio::test]
 async fn cidr_unblock_does_not_remove_explicit_ip_block() {
     let net = IpNetwork::new("192.0.2.0".parse().unwrap(), 24).unwrap();
-    let ip0 = net.addr;
+    let ip0 = net.addr();
     let mut s = svc(Box::new(RecordingApplier::new()));
 
     s.enforce(block_cmd(ip0, 0)).await.unwrap();
@@ -416,7 +416,7 @@ async fn cidr_unblock_does_not_remove_explicit_ip_block() {
 #[tokio::test]
 async fn cidr_unblock_does_not_purge_explicit_ip_ttl() {
     let net = IpNetwork::new("198.51.100.0".parse().unwrap(), 24).unwrap();
-    let ip0 = net.addr;
+    let ip0 = net.addr();
     let mut s = svc(Box::new(RecordingApplier::new()));
 
     s.enforce(block_cmd(ip0, 3600)).await.unwrap();
@@ -436,7 +436,7 @@ async fn cidr_unblock_does_not_purge_explicit_ip_ttl() {
 #[tokio::test]
 async fn detention_domain_independence_matrix() {
     let net = IpNetwork::new("203.0.113.0".parse().unwrap(), 24).unwrap();
-    let ip0 = net.addr;
+    let ip0 = net.addr();
     let mut s = svc(Box::new(RecordingApplier::new()));
 
     // none → not detained
@@ -469,7 +469,7 @@ async fn detention_domain_independence_matrix() {
 #[tokio::test]
 async fn explicit_ip_survives_cidr_unblock_when_cidr_was_first() {
     let net = IpNetwork::new("203.0.113.0".parse().unwrap(), 24).unwrap();
-    let ip0 = net.addr;
+    let ip0 = net.addr();
     let mut s = svc(Box::new(RecordingApplier::new()));
 
     s.enforce(block_cidr_command(net, 0)).await.unwrap();
@@ -489,7 +489,7 @@ async fn explicit_ip_survives_cidr_unblock_when_cidr_was_first() {
 #[tokio::test]
 async fn cidr_only_unblock_clears_detention() {
     let net = IpNetwork::new("203.0.113.0".parse().unwrap(), 24).unwrap();
-    let ip0 = net.addr;
+    let ip0 = net.addr();
     let mut s = svc(Box::new(RecordingApplier::new()));
 
     s.enforce(block_cidr_command(net, 0)).await.unwrap();
@@ -922,7 +922,7 @@ async fn cidr_block_registers_then_unblock_clears_shared_set() {
     let net = IpNetwork::new("198.51.100.0".parse().unwrap(), 24).unwrap();
     let member: IpAddr = "198.51.100.42".parse().unwrap();
 
-    let mut block = block_cmd(net.addr, 600);
+    let mut block = block_cmd(net.addr(), 600);
     block.cidr = Some(net);
     s.enforce(block).await.unwrap();
 
@@ -935,12 +935,12 @@ async fn cidr_block_registers_then_unblock_clears_shared_set() {
     // CIDR block must modify CIDR state only — the representative IP is
     // not an independent target: no IpRecord, no explicit block entry, no
     // IP TTL card for net.addr.
-    assert!(store.get(&net.addr).is_none());
-    assert!(!s.blocked_ips.contains(&net.addr));
-    assert!(!s.expirations.contains_key(&net.addr));
+    assert!(store.get(&net.addr()).is_none());
+    assert!(!s.blocked_ips.contains(&net.addr()));
+    assert!(!s.expirations.contains_key(&net.addr()));
     assert!(s.cidr_expirations.contains_key(&net));
 
-    let mut unblock = unblock_cmd(net.addr);
+    let mut unblock = unblock_cmd(net.addr());
     unblock.cidr = Some(net);
     s.enforce(unblock).await.unwrap();
 
@@ -950,9 +950,9 @@ async fn cidr_block_registers_then_unblock_clears_shared_set() {
     );
     // CIDR unblock clears the CIDR domain only; the representative IP
     // state stays exactly as it was (untouched).
-    assert!(store.get(&net.addr).is_none());
-    assert!(!s.blocked_ips.contains(&net.addr));
-    assert!(!s.expirations.contains_key(&net.addr));
+    assert!(store.get(&net.addr()).is_none());
+    assert!(!s.blocked_ips.contains(&net.addr()));
+    assert!(!s.expirations.contains_key(&net.addr()));
     assert!(!s.cidr_expirations.contains_key(&net));
 }
 

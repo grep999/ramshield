@@ -180,13 +180,13 @@ impl DetectionEngine {
             // The CIDR is one decision. Exact-IP expansion leaves rotating
             // hosts uncovered; the XDP LPM map enforces the complete prefix.
             let now = now_ns();
-            let subnet_tier = self.cgnat_guard.classify_subnet(cidr.addr, uniq, count);
+            let subnet_tier = self.cgnat_guard.classify_subnet(cidr.addr(), uniq, count);
             if subnet_tier == ramshield_cgnat::CGNAT_TIER_BLOCK {
                 // Same admission gate as per-IP blocks: one /24 decision
                 // re-emitted every 500ms tick would otherwise re-do the
                 // whole enforcement path for the prefix. Cooldown =
                 // subnet_burst_ttl/2; rejection still retries next tick.
-                let key = (cidr.addr, BlockReason::SubnetBatch);
+                let key = (cidr.addr(), BlockReason::SubnetBatch);
                 if self.admit_mitigation(key, cfg.detection.subnet_burst_ttl_secs, now) {
                     let cmd = EnforceCommand {
                         decision_id: Uuid::new_v4(),
@@ -196,7 +196,7 @@ impl DetectionEngine {
                         timestamp_utc: (now / 1_000_000_000) as i64,
                         ttl_seconds: cfg.detection.subnet_burst_ttl_secs,
                         reason: "subnet_burst".into(),
-                        ip: cidr.addr,
+                        ip: cidr.addr(),
                         cidr: Some(cidr),
                         action: EnforceAction::Block,
                         evidence_source: ramshield_types::EvidenceSource::LocalSignals,
@@ -226,9 +226,9 @@ impl DetectionEngine {
                 ramshield_cgnat::CGNAT_TIER_BLOCK => self.metrics.inc_cgnat_block(),
                 _ => {} // ponytail: future tiers — no crash, just don't count
             }
-            let shm_key = match cidr.addr {
+            let shm_key = match cidr.addr() {
                 std::net::IpAddr::V4(network) => {
-                    ramshield_cgnat::shm::subnet_key(u32::from(network), cidr.prefix_len)
+                    ramshield_cgnat::shm::subnet_key(u32::from(network), cidr.prefix_len())
                 }
                 std::net::IpAddr::V6(_) => sk as u64,
             };
@@ -276,7 +276,7 @@ impl DetectionEngine {
                 // network address. blocks_subnet was already counted when the
                 // enforcement command was accepted above (no double count).
                 self.metrics
-                    .record_block_ip(&cidr.addr, "subnet_batch", "detection");
+                    .record_block_ip(&cidr.addr(), "subnet_batch", "detection");
                 // Window consumed: this scan acted on the accumulated rate,
                 // roll the window fresh. Only here — resetting on
                 // ALLOW/CHALLENGE would zero total_rps every 500 ms tick and

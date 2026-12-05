@@ -228,9 +228,12 @@ fn validate_ipv4_nlri(buf: &[u8]) -> Result<()> {
 }
 
 fn validate_well_known_flags(attr_type: u8, flags: u8) -> Result<()> {
-    // RFC 4271 §5: well-known attributes have optional=0, transitive=1,
-    // partial=0. Extended length (0x10) is allowed.
-    let well_known = attr_type <= 7;
+    // RFC 4271 §5 / §4.3: the flag pattern is a property of the ATTRIBUTE,
+    // not of a numeric range. MED (4) is optional NON-transitive and
+    // AGGREGATOR (7) is optional transitive, so `attr_type <= 7` rejected
+    // two valid standard attributes and a peer could tear down the session
+    // with a legal UPDATE (F-001).
+    let well_known = matches!(attr_type, 1 | 2 | 3 | 5 | 6);
     if well_known && flags & 0xE0 != 0x40 {
         return Err(BgpError::Session(format!(
             "well-known attribute {attr_type} has invalid flags 0x{flags:02x}"
@@ -601,5 +604,35 @@ mod update_tests {
         assert!(validate_update_body(&update_body(&[], &[0x80, 1, 1, 0])).is_err());
         // Optional transitive COMMUNITIES (type 8) is allowed.
         assert!(validate_update_body(&update_body(&[], &[0xC0, 8, 1, 0])).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod flag_classification_tests {
+    use super::validate_well_known_flags;
+
+    /// F-001: MED (4) is optional non-transitive and AGGREGATOR (7) is
+    /// optional transitive per RFC 4271 §5. The old `attr_type <= 7`
+    /// well-known test rejected both legal flag patterns.
+    #[test]
+    fn med_and_aggregator_flags_are_accepted() {
+        assert!(
+            validate_well_known_flags(4, 0x00).is_ok(),
+            "MED optional non-transitive"
+        );
+        assert!(
+            validate_well_known_flags(7, 0xC0).is_ok(),
+            "AGGREGATOR optional transitive"
+        );
+        assert!(
+            validate_well_known_flags(5, 0x40).is_ok(),
+            "LOCALPREF well-known transitive"
+        );
+    }
+
+    #[test]
+    fn origin_with_wrong_flags_is_still_rejected() {
+        assert!(validate_well_known_flags(1, 0x00).is_err());
+        assert!(validate_well_known_flags(1, 0x80).is_err());
     }
 }
