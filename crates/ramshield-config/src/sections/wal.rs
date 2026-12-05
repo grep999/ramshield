@@ -19,6 +19,13 @@ pub struct WalConfig {
     /// Default false: WAL enabled + open/replay failure = startup failure.
     #[serde(default)]
     pub allow_volatile_fallback: bool,
+    /// Seconds between periodic checkpoints (default 300).
+    #[serde(default = "default_checkpoint_interval_secs")]
+    pub checkpoint_interval_secs: u64,
+}
+
+fn default_checkpoint_interval_secs() -> u64 {
+    300
 }
 
 impl Default for WalConfig {
@@ -31,6 +38,7 @@ impl Default for WalConfig {
             seg_max_bytes: 64 * 1024 * 1024,
             retention_max_bytes: 512 * 1024 * 1024,
             allow_volatile_fallback: false,
+            checkpoint_interval_secs: 300,
         }
     }
 }

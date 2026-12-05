@@ -177,6 +177,25 @@ impl fmt::Display for Corruption {
     }
 }
 
+impl fmt::Display for TailState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Clean => write!(f, "clean"),
+            Self::PartialHeader { offset } => {
+                write!(f, "partial header at offset {offset}")
+            }
+            Self::PartialPayload {
+                offset,
+                expected,
+                available,
+            } => write!(
+                f,
+                "partial payload at offset {offset} (expected {expected}, available {available})"
+            ),
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -194,7 +213,7 @@ impl fmt::Display for Error {
             }
 
             Self::Tail { segment, state } => {
-                write!(f, "tail state in segment {segment}: {state:?}")
+                write!(f, "tail state in segment {segment}: {state}")
             }
 
             Self::Manifest(msg) => write!(f, "manifest error: {msg}"),
@@ -248,5 +267,25 @@ impl std::error::Error for Corruption {}
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Error::from_io(e)
+    }
+}
+
+#[cfg(test)]
+mod tail_state_display_tests {
+    use super::*;
+
+    /// F-38: `TailState` renders through `Display`, not `Debug`.
+    #[test]
+    fn tail_state_display_is_human_readable() {
+        let e = Error::Tail {
+            segment: 3,
+            state: TailState::PartialHeader { offset: 7 },
+        };
+        let rendered = e.to_string();
+        assert!(
+            rendered.contains("partial header at offset 7"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("PartialHeader"), "{rendered}");
     }
 }

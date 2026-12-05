@@ -17,13 +17,16 @@ impl Metrics {
             .fetch_add(rec.blocks as u64, Ordering::Relaxed);
         // ponytail: Arc avoids the full BatchRecord clone (~64 B) on every batch.
         let shared = Arc::new(rec);
-        if let Ok(mut h) = self.batch_history.lock() {
-            if h.len() >= HISTORY {
-                h.pop_front();
-            }
-            h.push_back(Arc::clone(&shared));
-            self.batch_seq.fetch_add(1, Ordering::Release);
+        let Ok(mut h) = self.batch_history.lock() else {
+            // F-58: a poisoned mutex used to drop the record silently.
+            self.history_drops.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if h.len() >= HISTORY {
+            h.pop_front();
         }
+        h.push_back(Arc::clone(&shared));
+        self.batch_seq.fetch_add(1, Ordering::Release);
         if let Ok(mut lb) = self.last_batch.lock() {
             *lb = Some(shared);
         }

@@ -7,7 +7,6 @@ use ramshield_bgp::fsm::{BgpEvent, BgpFsm, BgpState};
 use ramshield_bgp::messages::BgpHeader;
 use ramshield_bgp::{BgpConfig, BgpError, verify_hmac};
 use std::net::IpAddr;
-use std::time::Duration;
 
 /// Verify that a sequence of BGP FSM events produces the expected state transitions.
 /// Simulates a session that establishes, receives a notification (peer error),
@@ -125,45 +124,6 @@ fn header_rejects_malformed() {
         BgpHeader::verify(&buf3),
         Err(BgpError::BadType(99))
     ));
-}
-
-/// Verify that the Schmitt trigger engages after threshold flaps and disengages
-/// after a quiet window.
-#[test]
-fn schmitt_trigger_engage_disengage_cycle() {
-    let mut trigger = ramshield_bgp::controller::SchmittTrigger::new(3, 5);
-
-    // Below threshold — no engage
-    trigger.record_flap();
-    trigger.record_flap();
-    assert!(!trigger.should_engage(), "2 flaps < 3 threshold");
-
-    // Third flap — engage
-    trigger.record_flap();
-    assert!(trigger.should_engage(), "3 flaps >= 3 threshold");
-
-    // Simulate engagement
-    trigger.engaged_at = Some(std::time::Instant::now());
-    trigger.last_flap_at = Some(std::time::Instant::now());
-
-    // Not enough time elapsed — no disengage
-    assert!(
-        !trigger.should_disengage(),
-        "fresh engagement must not disengage"
-    );
-
-    // Simulate time passing: engagement + quiet window
-    trigger.engaged_at = Some(std::time::Instant::now() - Duration::from_secs(10));
-    trigger.last_flap_at = Some(std::time::Instant::now() - Duration::from_secs(10));
-    assert!(
-        trigger.should_disengage(),
-        "past disengage window must disengage"
-    );
-
-    // Reset
-    trigger.reset();
-    assert!(!trigger.should_engage(), "reset must clear flap count");
-    assert!(!trigger.should_disengage(), "reset must clear engagement");
 }
 
 /// Verify BgpConfig debug redacts the shared key.

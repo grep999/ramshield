@@ -105,6 +105,9 @@ pub struct Store {
     /// Reverse index: subnet key -> list of IPs for efficient subnet-based lookups.
     /// Maintained during batch flush to avoid O(store_size) scans.
     subnet_index: Arc<SubnetIndex>,
+    /// F-19: exact key count for the cardinality ceiling (the DashMap len()
+    /// scan cannot be called while holding a shard lock).
+    subnet_index_len: Arc<AtomicUsize>,
     /// P0 index: currently-blocked IPs. Maintained during insert/remove/evict
     /// to make `get_all_blocked_ips` O(B) instead of O(N) on XDP reconcile.
     /// B = number of blocked IPs (typically 50-200), N = total store size (100k+).
@@ -160,6 +163,7 @@ impl Store {
                 ahash::RandomState::new(),
                 32,
             )),
+            subnet_index_len: Arc::new(AtomicUsize::new(0)),
             blocked_set: Arc::new(DashSet::with_hasher_and_shard_amount(
                 ahash::RandomState::new(),
                 32,

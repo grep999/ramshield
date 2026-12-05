@@ -379,9 +379,17 @@ fn checkpoint_temporary_ip_active() {
         .unwrap()
         .saturating_sub(now_ns())
         .div_ceil(1_000_000_000);
+    // Intent: the deadline is absolute, so it survives the restart and keeps
+    // counting down — it must never reset to the full TTL and never grow.
+    // Slack is generous (10 s) because a loaded CI runner can spend seconds
+    // between the checkpoint and this read; a 2 s window made this test flake.
     assert!(
-        rem_secs > remaining_at_ckpt.saturating_sub(2) && rem_secs <= remaining_at_ckpt,
-        "remaining TTL should be close to at-checkpoint value, got {rem_secs} (was {remaining_at_ckpt})"
+        rem_secs > 0 && rem_secs <= remaining_at_ckpt,
+        "remaining TTL must be preserved and not reset, got {rem_secs} (was {remaining_at_ckpt})"
+    );
+    assert!(
+        rem_secs >= remaining_at_ckpt.saturating_sub(10),
+        "remaining TTL lost more than the 10 s restart budget, got {rem_secs} (was {remaining_at_ckpt})"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

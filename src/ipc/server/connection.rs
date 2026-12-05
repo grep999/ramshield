@@ -216,12 +216,23 @@ struct ResolvedIpcAuth {
 fn resolve_live_auth(config: &ConnectionConfig) -> Result<ResolvedIpcAuth, String> {
     let cfg = config.config.load();
     let keys = parse_ipc_keys(&cfg)?;
-    let roles = cfg
+    let roles: HashMap<String, KeyRole> = cfg
         .ipc
         .key_roles
         .iter()
         .map(|key_role| (key_role.key_id.clone(), key_role.role))
         .collect();
+    // A-02: a key with no role entry used to resolve to Telemetry at the
+    // request site. That is fail-closed for mutations but silently grants
+    // telemetry ingest to an unlisted key; reject the config instead so the
+    // operator sees the mistake (connection closes, no frame is accepted).
+    for (key_id, _) in &keys {
+        if !roles.contains_key(key_id) {
+            return Err(format!(
+                "ipc.auth key {key_id} has no [[ipc.key_roles]] entry; every key needs an explicit role"
+            ));
+        }
+    }
     Ok(ResolvedIpcAuth { keys, roles })
 }
 

@@ -8,6 +8,8 @@ impl PeakReservoir {
             vals: Vec::with_capacity(cap),
             cap,
             ticks: 0,
+            // Non-zero seed: xorshift64 with state 0 is stuck at 0.
+            rng: 0x9E37_79B9_7F4A_7C15,
         }
     }
 
@@ -17,8 +19,12 @@ impl PeakReservoir {
             return false;
         }
         if self.vals.len() == self.cap {
-            // evict a random-ish old entry — reservoir sampling lite
-            let idx = (self.ticks as usize) % self.cap;
+            // True reservoir sampling: keep a uniform sample of the stream
+            // seen so far (xorshift64 — deterministic, no dependency).
+            self.rng ^= self.rng << 13;
+            self.rng ^= self.rng >> 7;
+            self.rng ^= self.rng << 17;
+            let idx = (self.rng as usize) % self.cap;
             self.vals[idx] = dev;
             true
         } else {
@@ -173,7 +179,7 @@ impl Forecaster {
                 priors[0], priors[1], priors[2], priors[3]
             );
             debug!(
-                "Bayesian rps={:.1} z={:.2} ΔH={:.2} threat={:.2} cusum={} | {}",
+                "Bayesian rps={:.1} z={:.2} ΔH(1t)={:.2} threat={:.2} cusum={} | {}",
                 rps, z, delta_h, threat, cusum_alarm, priors_str
             );
             decision
@@ -231,12 +237,12 @@ impl Forecaster {
                     // entropy fell, so this is not a legitimate surge
                     // spreading out - it is a narrowing.
                     warn!(
-                        "BAYESIAN H3 ENTROPY-ANOMALY conf={:.2} ΔH={:.2} entropy={:.2} < min_entropy={:.2} rps={:.1} — no block",
+                        "BAYESIAN H3 ENTROPY-ANOMALY conf={:.2} ΔH(1t)={:.2} entropy={:.2} < min_entropy={:.2} rps={:.1} — no block",
                         conf, delta_h, h, self.config.min_entropy, rps
                     );
                 } else {
                     info!(
-                        "BAYESIAN H3 FLASH-CROWD conf={:.2} ΔH={:.2} rps={:.1} — no block",
+                        "BAYESIAN H3 FLASH-CROWD conf={:.2} ΔH(1t)={:.2} rps={:.1} — no block",
                         conf, delta_h, rps
                     );
                 }
@@ -298,7 +304,8 @@ impl Forecaster {
                 action: EnforceAction::Block,
                 evidence_source: ramshield_types::EvidenceSource::LocalSignals,
             };
-            if self.enforcement_tx.try_send(cmd).is_err() {
+            let sent = self.enforcement_tx.try_send(cmd).is_ok();
+            if !sent {
                 // Sampled: queue-full fires per IP in a burst.
                 rejected_q += 1;
                 if rejected_q & 0x3FF == 1 {
@@ -308,11 +315,19 @@ impl Forecaster {
                         "enforcement queue full; forecast block rejected (sampled 1/1024)"
                     );
                 }
+                self.metrics.inc_forecast_block_rejected();
             }
-            self.metrics
-                .record_block_ip(&ip, "forecast_anomaly", "forecasting");
-            self.metrics.blocks_forecast.fetch_add(1, Ordering::Relaxed);
-            n += 1;
+            // F-42: count only commands enforcement actually accepted. The old
+            // code counted every attempt, so channel saturation (the moment an
+            // operator is deciding whether the flood is handled) over-reported
+            // mitigation. Readers: prometheus `blocks_forecast`, dashboard SSE
+            // `forecast_blocks`, engine totals (engine/mod.rs:225).
+            if sent {
+                self.metrics.blocks_forecast.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .record_block_ip(&ip, "forecast_anomaly", "forecasting");
+                n += 1;
+            }
         }
         if n > 0 {
             info!("pre-emptive blocks: {}", n);

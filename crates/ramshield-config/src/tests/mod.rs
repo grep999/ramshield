@@ -581,3 +581,54 @@ fn rust_defaults_match_config_baseline_toml() {
     assert_eq!(parsed.pulse_window_secs, d.pulse_window_secs);
     assert_eq!(parsed.pulse_threshold_samples, d.pulse_threshold_samples);
 }
+
+/// B-5: the nft `conn_limit` set is a fixed 65536 entries
+/// (src/engine/synproxy.rs). A configured total above that silently under-
+/// enforces, so validation must reject it instead.
+#[test]
+fn synproxy_total_connections_cannot_exceed_the_nft_set() {
+    let mut cfg = Config::default();
+    cfg.synproxy.enabled = true;
+    cfg.synproxy.max_connections_total = 65_536;
+    assert!(cfg.validate().is_ok(), "65536 must be accepted");
+    cfg.synproxy.max_connections_total = 65_537;
+    assert!(
+        cfg.validate().is_err(),
+        "a total above the nft set size must be rejected"
+    );
+}
+
+/// B-7/B-8/B-10/B-12: the operational knobs added by the audit have defaults
+/// that validate and reject out-of-range values (so a bad file fails closed
+/// instead of silently running with a nonsense period).
+#[test]
+fn audit_knobs_default_valid_and_reject_out_of_range() {
+    let cfg = Config::default();
+    assert_eq!(cfg.engine.enforcement_tick_ms, 250);
+    assert_eq!(cfg.wal.checkpoint_interval_secs, 300);
+    assert_eq!(cfg.ipc.batch_max, 8_192);
+    assert_eq!(cfg.dashboard.max_tracked_failures, 10_000);
+    assert!(cfg.validate().is_ok());
+
+    let mut bad = Config::default();
+    bad.engine.enforcement_tick_ms = 49;
+    assert!(bad.validate().is_err(), "tick below 50 ms must be rejected");
+    bad.engine.enforcement_tick_ms = 10_001;
+    assert!(bad.validate().is_err(), "tick above 10 s must be rejected");
+
+    let mut bad = Config::default();
+    bad.wal.checkpoint_interval_secs = 9;
+    assert!(bad.validate().is_err());
+    bad.wal.checkpoint_interval_secs = 86_401;
+    assert!(bad.validate().is_err());
+
+    let mut bad = Config::default();
+    bad.ipc.batch_max = 0;
+    assert!(bad.validate().is_err());
+    bad.ipc.batch_max = 65_537;
+    assert!(bad.validate().is_err());
+
+    let mut bad = Config::default();
+    bad.dashboard.max_tracked_failures = 0;
+    assert!(bad.validate().is_err());
+}

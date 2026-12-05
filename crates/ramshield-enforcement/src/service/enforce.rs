@@ -214,24 +214,28 @@ impl EnforcementService {
                 "batched mesh WAL requires unblock mutations".into(),
             ));
         };
-        let dots: Vec<ramshield_storage::wal::MeshDot> = mutations
-            .iter()
-            .map(|mutation| match mutation {
+        // F-12: a non-unblock member is a caller bug — surface it as an error
+        // instead of `unreachable!` (panic = "abort" kills the daemon).
+        let mut dots = Vec::with_capacity(mutations.len());
+        for mutation in mutations {
+            match mutation {
                 PendingMeshMutation::Unblock {
                     node_id,
                     incarnation,
                     counter,
                     ..
-                } => ramshield_storage::wal::MeshDot {
+                } => dots.push(ramshield_storage::wal::MeshDot {
                     node_id: *node_id,
                     incarnation: incarnation.to_string(),
                     counter: *counter,
-                },
+                }),
                 PendingMeshMutation::Block { .. } => {
-                    unreachable!("first mutation is Unblock and the batch is homogeneous")
+                    return Err(EnforcementError::InvalidCommand(
+                        "mesh unblock batch must be homogeneous (first mutation is Unblock)".into(),
+                    ));
                 }
-            })
-            .collect();
+            }
+        }
         let entry = ramshield_storage::wal::WalEntry::MeshUnblockBatch {
             schema_version: 1,
             ip: ip.to_string(),
@@ -300,7 +304,11 @@ impl EnforcementService {
                         reason,
                         since_ns: now_ns,
                     },
-                    self.store.traffic.ram_limit_mb.load(Ordering::Relaxed) * 1024 * 1024,
+                    self.store
+                        .traffic
+                        .ram_limit_mb
+                        .load(Ordering::Relaxed)
+                        .saturating_mul(1024 * 1024),
                 )
                 .then_some(())
                 .ok_or(EnforcementError::Storage(
@@ -361,6 +369,15 @@ impl EnforcementService {
             false
         });
         self.metrics.inc_blocks();
+        // A-01: the BPF maps are LRU. At capacity an insert evicts the coldest
+        // live block without any error, so `xdp_applied` is true while an
+        // older block has silently stopped being enforced. Mark the projection
+        // stale at that point so the next tick reconciles (≤250 ms) instead of
+        // waiting out the 10 s periodic window.
+        #[cfg(feature = "xdp")]
+        if xdp_applied && self.blocked_ips.len() >= crate::xdp::CIDR_LPM_CAPACITY {
+            self.metrics.mark_xdp_projection_stale();
+        }
         xdp_applied
     }
 

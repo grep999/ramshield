@@ -1,6 +1,6 @@
-use super::parse_replay_cap_override;
 use super::sanitize_ttl;
 use super::verify_frame_auth;
+use super::{parse_replay_cap_override, replay_global_cap};
 use ramshield_protocol::auth::{self, ReplayStore};
 use ramshield_types::{EnforceAction, EnforceCommand, IpNetwork};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -23,6 +23,24 @@ fn replay_cap_override_invalid_falls_back_to_256() {
     assert_eq!(parse_replay_cap_override(None), 256);
     assert_eq!(parse_replay_cap_override(Some("nope".into())), 256);
     assert_eq!(parse_replay_cap_override(Some("512".into())), 512);
+}
+
+/// F-16: the GLOBAL replay-marker cap must come from configuration, not a
+/// literal. At capacity the store rejects a fresh nonce, so this value is the
+/// ceiling on authenticated frames per TTL window — an operator has to be able
+/// to raise it without a rebuild.
+#[test]
+fn replay_global_cap_comes_from_config() {
+    let mut cfg = crate::config::Config::default();
+    assert_eq!(replay_global_cap(&cfg), 1024, "default must not change");
+    cfg.ipc.replay_global_cap = Some(4096);
+    assert_eq!(replay_global_cap(&cfg), 4096);
+    cfg.ipc.replay_global_cap = Some(0);
+    assert_eq!(
+        replay_global_cap(&cfg),
+        1,
+        "zero is clamped, never unbounded"
+    );
 }
 
 #[test]

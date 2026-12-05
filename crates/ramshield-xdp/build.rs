@@ -106,7 +106,14 @@ fn try_aya_build(dest: &Path) -> bool {
 
 fn validate_elf(path: &Path) {
     let data = std::fs::read(path).unwrap_or_default();
-    if data.len() < 64 || !data.starts_with(&[0x7f, b'E', b'L', b'F']) {
+    // F-57: magic alone let a truncated/garbage file through. Require a
+    // 64-bit little-endian header with a non-zero section table.
+    let valid = data.len() >= 64
+        && data.starts_with(&[0x7f, b'E', b'L', b'F'])
+        && data[4] == 2
+        && data[5] == 1
+        && u64::from_le_bytes(data[40..48].try_into().unwrap_or([0; 8])) != 0;
+    if !valid {
         panic!(
             "BPF ELF at {} is missing or not a valid ELF ({} bytes)",
             path.display(),

@@ -34,6 +34,9 @@ impl Hlc {
             .as_millis() as u64;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (cur_phys, cur_seq) = *state;
+        // F-23: a remote timestamp beyond the 30 s skew window must not pin the
+        // physical component at u64::MAX forever.
+        let remote_ms = remote_ms.min(wall_ms.saturating_add(30_000));
         let next_phys = wall_ms.max(remote_ms).max(cur_phys);
         let next_seq = if next_phys == cur_phys && next_phys == remote_ms {
             cur_seq.max(remote_seq).saturating_add(1)
@@ -81,9 +84,15 @@ mod tests {
     #[test]
     fn remote_timestamp_wins() {
         let hlc = Hlc::new();
+        // F-23: a remote stamp beyond the 30 s skew window is clamped — it must
+        // not pin the physical component at u64::MAX forever.
         let (phys, seq) = hlc.tick(u64::MAX, 7);
-        assert!(phys >= u64::MAX - 1, "must advance past remote: {phys}");
-        assert!(seq == 0, "remote ms ahead → seq reset, got {seq}");
+        assert!(phys < u64::MAX, "remote stamp must be clamped: {phys}");
+        assert!(
+            phys > 1_600_000_000_000,
+            "physical stays at wall clock: {phys}"
+        );
+        assert!(seq == 0, "clamped remote ahead → seq reset, got {seq}");
         let (_, seq2) = hlc.tick(0, 0);
         assert!(seq2 >= 1, "tie on physical → seq bumps, got {seq2}");
     }

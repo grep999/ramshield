@@ -98,6 +98,9 @@ pub fn load_snapshot(path: &str) -> Result<Option<CheckpointSnapshot>> {
 /// Upper bound on a checkpoint file read into memory at startup. A corrupt or
 /// hostile file larger than this is rejected before it can exhaust RAM; the
 /// caller falls back to full WAL replay, exactly as for any other bad snapshot.
+/// B-11: load-time ceiling for a checkpoint snapshot. Structural, not
+/// operational: it bounds a single read, independent of `wal.retention_max_bytes`
+/// (a snapshot is not a WAL segment). Raise only with the loader.
 pub const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
 
 fn load_snapshot_bounded(path: &str, max_bytes: u64) -> Result<Option<CheckpointSnapshot>> {
@@ -232,7 +235,11 @@ fn classify(expires_at_ns: Option<u64>, now_ns: u64) -> ExpiryVerdict {
 /// dropped here (they must not resurrect as live blocks).
 pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Result<SnapshotRestore> {
     let now_ns = now_unix_ns();
-    let ram_lim = store.get_stats().ram_limit_mb.max(1) * 1024 * 1024;
+    let ram_lim = store
+        .get_stats()
+        .ram_limit_mb
+        .max(1)
+        .saturating_mul(1024 * 1024);
     let mut snapshot_blocked_ips = Vec::new();
     let mut ip_states = Vec::new();
     let mut ip_expirations = Vec::new();

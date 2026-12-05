@@ -21,6 +21,14 @@ use tracing::{info, warn};
 
 use crate::metrics::{BlockRecord, DashboardSnapshot, ModuleStats, SubnetRow};
 
+// F-01: one source for the XDP CIDR capacity. The constant lives in the
+// feature-gated enforcement module, so the no-default-features build (where
+// `ramshield_enforcement::xdp` does not exist) keeps the same literal value.
+#[cfg(feature = "xdp")]
+use ramshield_enforcement::xdp::CIDR_LPM_CAPACITY;
+#[cfg(not(feature = "xdp"))]
+const CIDR_LPM_CAPACITY: usize = 102_400;
+
 /// Single state type so one Router::with_state call satisfies all handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -37,7 +45,7 @@ pub struct AppState {
 /// reached the instance `/metrics` exports - the control-plane abuse
 /// signals were structurally always zero.
 fn app_state(engine: &Arc<Engine>, cfg: &Config) -> (auth::AuthState, AppState) {
-    let auth = auth::AuthState::new(
+    let mut auth = auth::AuthState::new(
         cfg.dashboard.admin_password_hash.clone(),
         cfg.dashboard.session_ttl_secs,
         cfg.dashboard.max_login_attempts,
@@ -49,6 +57,7 @@ fn app_state(engine: &Arc<Engine>, cfg: &Config) -> (auth::AuthState, AppState) 
         engine.metrics.clone(),
         cfg.dashboard.argon2_parallelism,
     );
+    auth.set_max_tracked_failures(cfg.dashboard.max_tracked_failures);
     let app_state = AppState {
         engine: engine.clone(),
         auth: Arc::new(auth.clone()),
@@ -515,7 +524,7 @@ async fn api_stream(
                 "parse_fails_total": state.engine.metrics.xdp_parse_fails.load(std::sync::atomic::Ordering::Relaxed),
                 "apply_failures_total": state.engine.metrics.xdp_apply_failures.load(std::sync::atomic::Ordering::Relaxed),
                 "active": snapshot.xdp_active,
-                "map_capacity": 102400
+                "map_capacity": CIDR_LPM_CAPACITY
             },
             "ipc": {
                 "ingest_total": snapshot.events_ingested,
@@ -524,7 +533,7 @@ async fn api_stream(
                 "shed_total": snapshot.events_shed,
                 "active_connections": 0,
                 "ring_depth": snapshot.channel_depth,
-                "ring_capacity": 64000
+                "ring_capacity": state.engine.channel_capacity()
             },
             "detection": {
                 "promotions_total": snapshot.promotions,

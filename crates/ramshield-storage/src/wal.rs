@@ -226,7 +226,8 @@ impl Wal {
             .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_none()
+            .as_ref()
+            .is_none_or(|w| w.is_poisoned())
     }
 
     /// Append a record. Returns its LSN (1-based).
@@ -473,15 +474,6 @@ impl Wal {
         guard
             .as_ref()
             .and_then(|i| i.recovery_report().first_lsn.map(|l| l.get()))
-    }
-
-    /// Segments pruned since last call. ponytail: RAMWAL owns retention
-    /// metadata and does not expose a pruned counter; RamShield only ever
-    /// triggers deletion via checkpoint + truncate_before, which is a no-op
-    /// between checkpoints — so this reports 0. Add adapter-local accounting
-    /// when a live metric needs it.
-    pub fn take_segments_pruned(&self) -> u64 {
-        0
     }
 }
 

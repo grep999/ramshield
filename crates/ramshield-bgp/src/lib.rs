@@ -7,10 +7,9 @@
 ///
 /// Does NOT import routes, calculate routing tables, or modify kernel FIB.
 /// Maintains a single TCP/179 session and fires pre-formatted byte buffers
-/// when triggered by the Schmitt trigger controller.
+/// when triggered by the operator's RTBH policy.
 pub mod attributes;
 pub mod config;
-pub mod controller;
 pub mod flowspec;
 pub mod fsm;
 pub mod intel;

@@ -214,7 +214,11 @@ impl CardinalityEstimator {
         // Cross-version persistence: if the ahash crate changes its internal hash format
         // between major versions, persisted bitmap indexes would require migration.
         // Within a single long-running process or same-crate-version restarts, stability is guaranteed.
-        let hash = RandomState::with_seeds(0, 0, 0, 0).hash_one(key);
+        // F-61: fixed NON-zero seed. ahash's zero seed is a known-weak key, so
+        // distinct keys can be crafted to collide into few bits and deflate the
+        // Linear-Counting estimate. Changing the seed shifts persisted bitmap
+        // indexes once (estimates are report-only, no enforcement consumes them).
+        let hash = RandomState::with_seeds(0x5DEE_CE66_D1A5_3A0B, 0, 0, 0).hash_one(key);
         let bit = (hash as usize) % self.bit_count;
         let word = bit / 64;
         let mask = 1u64 << (bit % 64);

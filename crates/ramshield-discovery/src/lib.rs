@@ -291,6 +291,20 @@ pub struct ServiceDistributionAssessment {
     pub metrics: Vec<MetricDistributionResult>,
 }
 
+/// F-26/N-5: remove stale temp files left by a crash between write and rename.
+pub(crate) fn sweep_tmp(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|s| s.to_str())) else {
+        return;
+    };
+    let prefix = format!(".{name}.");
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(&prefix) && name.ends_with(".tmp") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub struct Discovery {
     config: DiscoveryConfig,
     state: PersistedState,
@@ -320,6 +334,7 @@ impl Discovery {
     pub fn open(path: impl AsRef<Path>, config: DiscoveryConfig) -> io::Result<Self> {
         config.validate()?;
         let path = path.as_ref().to_path_buf();
+        sweep_tmp(&path);
         let state = if path.exists() {
             let bytes = fs::read(&path)?;
             let state: PersistedState = serde_json::from_slice(&bytes)
@@ -374,18 +389,11 @@ impl Discovery {
     /// Aggregate a normalized observation. No enforcement or detection action is possible here.
     pub fn observe(&mut self, sample: TrafficSample) {
         let hour_utc = sample.timestamp_secs / 3600;
-        let _calendar_slot = hour_utc; // absolute UTC hour; matches assess_service lookup
         let port_limit = self.config.max_ports_per_hour;
         let Some(bucket) = self.bucket_mut(hour_utc) else {
             self.state.too_old = self.state.too_old.saturating_add(1);
             return;
         };
-        let _quality =
-            if bucket.capture_drops > 0 || bucket.ingest_drops > 0 || bucket.malformed > 0 {
-                ObservationQuality::Degraded
-            } else {
-                ObservationQuality::Clean
-            };
         bucket.samples = bucket.samples.saturating_add(1);
         bucket.packets = bucket.packets.saturating_add(sample.packets);
         bucket.bytes = bucket.bytes.saturating_add(sample.bytes);
@@ -627,7 +635,21 @@ impl Discovery {
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("json");
-        tmp.set_extension(format!("{ext}.tmp"));
+        // F-26: unique temp name — a fixed `<path>.<ext>.tmp` lets two
+        // concurrent flushes interleave writes and publish a mixed file.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        tmp.set_file_name(format!(
+            ".{}.{}.{}.tmp",
+            self.path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("discovery"),
+            nanos,
+            ext
+        ));
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -695,6 +717,9 @@ impl Discovery {
             .unwrap_or(0);
         // `hour` is an hour index; convert wall time to hours and allow 1h skew.
         let max_hour = (now_secs / 3600).saturating_add(1);
+        // F-28: distinct future hours inside the 1 h skew window intentionally
+        // collapse into `max_hour` — bounded pollution of one bucket, never the
+        // retention horizon.
         let effective_hour = hour.min(max_hour);
         let retention = self.config.bucket_count() as u64;
         if let Some(newest) = self

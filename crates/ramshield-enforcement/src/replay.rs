@@ -133,7 +133,12 @@ fn replay_wal_into_store_seeded_internal(
         blocked.insert(ip, state);
     }
 
-    let ram_lim = store.traffic.ram_limit_mb.load(Ordering::Relaxed).max(1) * 1024 * 1024;
+    let ram_lim = store
+        .traffic
+        .ram_limit_mb
+        .load(Ordering::Relaxed)
+        .max(1)
+        .saturating_mul(1024 * 1024);
     // Seed reconciliation: snapshot IPs that the tail UNBLOCKED must have their
     // store records (inserted by restore_from_snapshot) removed — the fold's
     // final loop only touches surviving entries, so without this a tail unblock

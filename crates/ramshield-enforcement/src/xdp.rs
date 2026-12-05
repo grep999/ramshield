@@ -103,7 +103,10 @@ fn blocklist_value(now_ns: u64, ttl_seconds: u64) -> u64 {
     if ttl_seconds == 0 {
         return PERMANENT;
     }
-    now_ns.saturating_add(ttl_seconds.saturating_mul(1_000_000_000))
+    now_ns
+        .saturating_add(ttl_seconds.saturating_mul(1_000_000_000))
+        // Never encode PERMANENT by overflow: that would silently over-block.
+        .min(PERMANENT - 1)
 }
 
 /// Current CLOCK_MONOTONIC time in ns — the exact clock BPF reads with
@@ -545,6 +548,11 @@ impl AyaXdpApplier {
 /// Parse a 26-byte EVENTS record into a drop event. Family from slot:
 /// 0 = v4_drop, 1 = v6_drop (see BPF counter module); std::net interprets
 /// the 16-byte key as IPv4 (first 4 bytes; trailing zero pad) or IPv6.
+/// Decode one 26-byte EVENTS record.
+///
+/// F-08: the BPF side writes `to_ne_bytes`, so this little-endian decode is
+/// correct on every bpfel target. A big-endian BPF target would need a
+/// matching `from_ne_bytes` — the invariant is native-endian, not wire-endian.
 pub fn parse_drop_event(rec: &[u8]) -> Option<XdpDropEvent> {
     if rec.len() < 26 {
         return None;
@@ -576,7 +584,35 @@ fn blocklist_capacity() -> usize {
     option_env!("BLOCKLIST_CAP")
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|v| *v > 0)
-        .unwrap_or(102_400)
+        .unwrap_or(CIDR_LPM_CAPACITY)
+}
+
+/// CIDR LPM trie capacity, shared with the BPF object (`BLOCKCIDR` / `BLOCKCIDR6`).
+///
+/// F-01: the dashboard hardcoded `102400`. The kernel map is the authority, so
+/// the number has one source here and the dashboard reads it; a rebuild with a
+/// different trie size can no longer make the reported capacity a lie.
+pub const CIDR_LPM_CAPACITY: usize = 102_400;
+
+#[cfg(test)]
+mod cidr_capacity_tests {
+    use super::CIDR_LPM_CAPACITY;
+
+    /// Drift guard: the userspace constant and the BPF map size must agree.
+    /// If they diverge, userspace approves blocks the trie cannot hold and the
+    /// kernel silently drops them (F-01).
+    #[test]
+    fn cidr_capacity_matches_the_bpf_map_size() {
+        // Two assertions on purpose: the literal pins the BPF source text, the
+        // equality pins the Rust constant to the same number. Either drifting
+        // fails here (F-01).
+        assert_eq!(CIDR_LPM_CAPACITY, 102_400);
+        let bpf = include_str!("../../ramshield-xdp/ramshield-xdp-bpf/src/main.rs");
+        assert!(
+            bpf.contains("with_max_entries(102_400, 0)"),
+            "BPF BLOCKCIDR map size diverged from CIDR_LPM_CAPACITY ({CIDR_LPM_CAPACITY})"
+        );
+    }
 }
 
 #[async_trait::async_trait]
@@ -699,7 +735,10 @@ impl XdpApplier for AyaXdpApplier {
         let now_ns = monotonic_now_ns()?;
         let capacity = blocklist_capacity();
         for (name, expected) in [("BLOCKLIST", v4_keys), ("BLOCKLIST6", v6_keys)] {
-            if expected.len() > capacity {
+            // `>=` not `>`: at exactly capacity a single LRU eviction cannot be
+            // repaired by the missing-key insert below (it would evict another
+            // live key and churn forever). Surface the shortfall instead.
+            if expected.len() >= capacity {
                 return Err(EnforcementError::Xdp(format!(
                     "{name} capacity exceeded: {} blocked IPs > {capacity} map slots — kernel projection incomplete",
                     expected.len()
@@ -905,6 +944,15 @@ mod tests {
         assert_eq!(AyaXdpApplier::new("eth0", "native").flags, XdpMode::Driver);
         assert_eq!(AyaXdpApplier::new("eth0", "drv").flags, XdpMode::Driver);
         assert_eq!(AyaXdpApplier::new("eth0", "skb").flags, XdpMode::Skb);
+    }
+
+    /// F-07: a TTL so large it would encode PERMANENT must saturate to the
+    /// largest finite expiry instead of silently becoming permanent.
+    #[test]
+    fn blocklist_value_huge_ttl_is_not_permanent() {
+        let v = blocklist_value(1_000, u64::MAX);
+        assert_ne!(v, PERMANENT, "overflow must not encode permanent");
+        assert_eq!(v, PERMANENT - 1);
     }
 
     #[test]

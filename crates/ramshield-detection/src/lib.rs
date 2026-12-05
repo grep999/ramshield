@@ -281,9 +281,11 @@ impl DetectionEngine {
     /// via RAMSHIELD_DETECTION__BATCH_CHANNEL_CAPACITY).
     ///
     /// Read from the live bounded channel so it can never drift from the
-    /// allocation. `Engine::set_detection()` asserts this equals the
-    /// startup-configured capacity; returning the compile-time default here
-    /// aborted startup for any valid non-default configuration.
+    /// allocation. `Engine::set_detection()` returns `Err` when this differs
+    /// from the startup-configured capacity (F-06: it used to `assert_eq!`,
+    /// which aborted the daemon under `panic = "abort"`); returning the
+    /// compile-time default here aborted startup for any valid non-default
+    /// configuration.
     pub fn event_channel_capacity(&self) -> usize {
         self.event_tx
             .capacity()

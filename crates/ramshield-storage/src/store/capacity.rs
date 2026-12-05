@@ -25,7 +25,11 @@ impl Store {
     /// deduct or track the reservation. Use `apply_growth_size_only` for
     /// actual byte accounting, or enforce the check + account separately.
     pub fn try_reserve_ram_bytes(&self, additional: usize) -> bool {
-        let limit = self.traffic.ram_limit_mb.load(Ordering::Relaxed) * 1_048_576;
+        let limit = self
+            .traffic
+            .ram_limit_mb
+            .load(Ordering::Relaxed)
+            .saturating_mul(1_048_576);
         let current = self.ram_bytes.load(Ordering::Relaxed);
         current.saturating_add(additional) <= limit
     }

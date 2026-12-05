@@ -216,8 +216,8 @@ pub fn aggregate(events: &[ConnectionEvent]) -> FlushAggs {
         let first_for_ip = entry.count == 0;
         entry.absorb(ev);
         if let Some((sk, net)) = subnet_key(ev.ip) {
-            let e = subnets.entry(sk).or_insert((0, Vec::new()));
-            e.0 += 1;
+            let e = subnets.entry(sk).or_insert((0u32, Vec::new()));
+            e.0 = e.0.saturating_add(1);
             if first_for_ip {
                 e.1.push(ev.ip); // once per distinct IP — bitmap input
             }

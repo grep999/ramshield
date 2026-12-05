@@ -232,6 +232,7 @@ pub struct TrafficCalendar {
 impl TrafficCalendar {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
+        crate::sweep_tmp(&path);
         let state = if path.exists() {
             let state: CalendarState = serde_json::from_slice(&fs::read(&path)?)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -321,6 +322,19 @@ impl TrafficCalendar {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "execution start_time_secs must be nonzero",
+            ));
+        }
+        // F-62: a start time far in the past cannot be a scheduled execution
+        // and would immediately transition to Active. 24 h tolerance covers
+        // clock skew and operator backfill.
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_secs();
+        if execution.start_time_secs.saturating_add(86_400) < now_secs {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "execution start_time_secs is too far in the past",
             ));
         }
         // Bound expected duration and use checked arithmetic to prevent overflow.
@@ -618,8 +632,21 @@ impl TrafficCalendar {
         }
         let bytes = serde_json::to_vec(&self.state)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        // F-60: unique temp name (see Discovery::flush) — a fixed `.tmp` lets
+        // two concurrent flushes interleave and publish a mixed file.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let mut tmp = self.path.clone();
-        tmp.set_extension("tmp");
+        tmp.set_file_name(format!(
+            ".{}.{}.tmp",
+            self.path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("calendar"),
+            nanos
+        ));
         {
             let mut file = fs::OpenOptions::new()
                 .create(true)
@@ -803,6 +830,11 @@ mod tests {
     #[test]
     fn workload_execution_duration_bounds() {
         let p = path();
+        // F-62: start times must be near wall time now; use a near-future start.
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         let mut calendar = TrafficCalendar::open(&p).unwrap();
         let id: String = "test-exec".into();
         // Valid duration accepted
@@ -810,7 +842,7 @@ mod tests {
             id: id.clone(),
             description: "valid".into(),
             state: ExecutionState::Scheduled,
-            start_time_secs: 1_700_000_000,
+            start_time_secs: now_secs + 3_600,
             expected_duration_hours: 100,
             actual_duration_hours: None,
             declared_by: "ops".into(),
@@ -822,7 +854,7 @@ mod tests {
             id: id.clone(),
             description: "zero".into(),
             state: ExecutionState::Scheduled,
-            start_time_secs: 1_700_000_000,
+            start_time_secs: now_secs + 3_600,
             expected_duration_hours: 0,
             actual_duration_hours: None,
             declared_by: "ops".into(),
@@ -834,7 +866,7 @@ mod tests {
             id: id.clone(),
             description: "one-year-plus".into(),
             state: ExecutionState::Scheduled,
-            start_time_secs: 1_700_000_000,
+            start_time_secs: now_secs + 3_600,
             expected_duration_hours: 8761,
             actual_duration_hours: None,
             declared_by: "ops".into(),
@@ -846,7 +878,7 @@ mod tests {
             id: id.clone(),
             description: "exactly-one-year".into(),
             state: ExecutionState::Scheduled,
-            start_time_secs: 1_700_000_000,
+            start_time_secs: now_secs + 3_600,
             expected_duration_hours: 8760,
             actual_duration_hours: None,
             declared_by: "ops".into(),

@@ -52,6 +52,17 @@ pub struct IpcConfig {
     /// widen the exposure past loopback.
     #[serde(default = "default_true")]
     pub require_auth_for_mutations: bool,
+    /// Global ceiling on replay markers held for every key (default 1024).
+    ///
+    /// The store REJECTS a fresh nonce at capacity rather than evicting a live
+    /// marker, so this is the hard ceiling on authenticated frames accepted per
+    /// replay TTL (65 s) across all keys. Raise it when a proxy streams
+    /// telemetry fast enough to hit `ramshield_ipc_auth_rejections_total`.
+    #[serde(default)]
+    pub replay_global_cap: Option<usize>,
+    /// Max commands applied from one IPC batch (default 8192).
+    #[serde(default = "default_batch_max")]
+    pub batch_max: usize,
 }
 
 /// IPC key roles (P2 authorization).
@@ -69,6 +80,10 @@ pub enum KeyRole {
 pub struct KeyRoleConfig {
     pub key_id: String,
     pub role: KeyRole,
+}
+
+fn default_batch_max() -> usize {
+    8_192
 }
 
 fn default_max_connection_bytes() -> Option<usize> {
@@ -92,16 +107,21 @@ impl Default for IpcConfig {
         Self {
             tcp_addr: "127.0.0.1:7890".into(),
             max_connections: 1024,
-            max_connection_bytes: None,
-            read_timeout_ms: None,
-            write_timeout_ms: None,
-            connection_idle_timeout_ms: None,
-            max_line_length: None,
+            // F-56: match the serde defaults so an empty `[ipc]` section and
+            // `IpcConfig::default()` mean the same thing (the server
+            // substitutes these same constants when the Option is None).
+            max_connection_bytes: Some(1_048_576),
+            read_timeout_ms: Some(5000),
+            write_timeout_ms: Some(5000),
+            connection_idle_timeout_ms: Some(30_000),
+            max_line_length: Some(1_048_576),
             auth_keys: Vec::new(),
             key_roles: Vec::new(),
             require_auth: false,
             behind_tls_proxy: false,
             require_auth_for_mutations: true,
+            replay_global_cap: None,
+            batch_max: 8_192,
         }
     }
 }

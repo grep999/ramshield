@@ -1,6 +1,6 @@
 # RamShield Production-Essential Audit Backlog
 
-**Target branch:** `master` · **Rows last assessed at:** `2c225d57` · **Current master HEAD:** `b6d9e4d4` (confirmed with `git rev-parse HEAD`)
+**Target branch:** `master` · **Rows last assessed at:** `2c225d57` · **Current master HEAD at assessment:** `b6d9e4d4` · **Current tip:** `cbe6c459`
 
 **Status note:** the row assessments below were rebuilt against `2c225d57`
 (2026-11-08). Many commits have landed since, including the BGP wire-hardening
@@ -210,3 +210,43 @@ Done. Kept here so the tables above answer one question only: **what is still to
 | I-010 | XDP map reconcile iterator churn | CLOSED (`2868250`) — the reconcile plans first and deletes afterwards from a bounded staged vector, `ENOENT` is handled explicitly, and `reconcile_enumeration_terminates_with_a_stale_key` covers the stale-key enumeration termination. This is exactly what the row asked for. |
 
 | I-021 | Container build-cache behavior | NOT APPLICABLE (evidence) — the described layer-cache hazard is not present in the current `Containerfile`: the dependency inputs are copied in an earlier layer than the sources (`COPY Cargo.toml Cargo.lock ./` and `COPY crates ./crates` before `COPY src ./src`), and the build layer additionally busts on touched `.rs` files. The row's "prove the problem before patching" precondition is met in the opposite direction, so there is nothing to patch. |
+
+## Audit 2026-12-05 — IDs F-36..F-41 / F-49..F-55 (never recorded, now assessed at `cbe6c459`)
+
+| ID | Finding | Status / closure criterion |
+|---|---|---|
+| F-36 | `crates/ramshield-forecasting/src/models.rs:38` — seasonal slot index `(tick + period) % period` == `tick % period`, i.e. the just-updated slot; the comment claiming it reads the *next* slot is false, so the forecast is biased and z-scores collapse on regular cycles. | CLOSED (batch 4, tree cbe6c459+patches) — index is `(tick + 1) % period`; existing `hw_forecast_uses_future_seasonal_slot` now exercises the fixed path. |
+| F-37 | `crates/ramshield-bgp/src/controller.rs` — `SchmittTrigger` has no production caller (only `tests/bgp_fault_injection.rs:134`); `engage_threshold` is fed `engage_secs` but compared against a flap *count* (unit mismatch); `disengage_timer` is written, never read. | CLOSED (batch 4) — module deleted (`lib.rs`, `controller.rs`, integration test block); no production caller existed. |
+| F-38 | `crates/ramwal/src/error.rs:197` — `Error::Tail` renders `TailState` with `{:?}`; `TailState` has no `Display`. | CLOSED (batch 4) — `impl Display for TailState` + `{state}`; test `tail_state_display_is_human_readable`. |
+| F-39 | `crates/ramshield-config/src/sections/bgp.rs` — `BgpSection` has no serde defaults, so a partial `[bgp]` block fails to parse. | REJECTED — explicit parse is correct (`enabled = false` default; a partial block must not silently enable a speaker). No patch. |
+| F-40 | `crates/ramwal/src/testkit.rs:44` — `FailingReader::read` calls `stream_position()` per read. | REJECTED — test-only scaffolding, one syscall per read is the intended fault boundary. No patch. |
+| F-41 | `crates/ramwal/src/bin/cli.rs:8` — empty dir argument reaches `verify_dir("")`. | REJECTED — produces `status: FAILED` + exit 1; usage line already states the contract. No patch. |
+| F-49 | `crates/ramshield-config/src/sections/forecasting.rs` — no serde defaults; partial `[forecasting]` fails. | REJECTED — AGENTS.md requires every config variant to carry complete forecasting fields. No patch. |
+| F-50 | `controller.rs:21` `disengage_timer` write-only field. | FOLDED INTO F-37 (same file, same fix). |
+| F-51 | `crates/ramwal/src/error.rs:127-133` — `From<io::Error>` maps `StorageFull` to `DiskFull`, dropping the OS message. | REJECTED (INFO) — `Display` already reports "disk full"; the OS detail is not needed to act. No patch. |
+| F-52 | `crates/ramwal/src/bin/cli.rs:18,50,56` — write errors ignored with `.ok()`. | REJECTED — deliberate EPIPE tolerance for a report CLI. No patch. |
+| F-53 | `crates/ramshield-config/src/sections/mod.rs` — re-export list. | REJECTED — clean, no defect. |
+| F-54 | `crates/ramwal/src/testkit.rs` — `pub` but `#[doc(hidden)]`. | REJECTED — deliberate: fixture constructors are not consumer API (docs/FORMAT.md is). No patch. |
+| F-55 | `crates/ramshield-forecasting/src/models.rs:106` `shannon_entropy(counts, total)` — `total != sum(counts)` yields silently wrong bits. | CLOSED (batch 4) — `debug_assert_eq!(total, sum(counts))`; `total == 0` path already covered. |
+
+## Pending audit tasks — line-by-line pass (opened 2026-12-05, tree afa8ff8b)
+
+Rule: a file is COMPLETE only when every implementation line was read. Resume at the named line; do not restart.
+
+| ID | Target | Next line | Status |
+|---|---|---|---|
+| P-01 | `crates/ramshield-mesh/src/transport.rs` (3209) — production 1-1975 read | 1976 (tests) | COMPLETE (prod) |
+| P-02 | `crates/ramshield-mesh/src/aworset.rs` (2133) — merge/GC/restore read | 1 | PARTIAL — 240-880 read; 1-239, 630-699 unread |
+| P-03 | `crates/ramshield-cgnat/src/shm.rs` (760) — seqlock writer read | 405 | COMPLETE (prod) |
+| P-04 | `src/dashboard/mod.rs` (1379) — production 1-750 read; 751+ is `mod tests` | 751 (tests) | COMPLETE (prod) |
+| P-05 | `crates/ramshield-bgp/src/session.rs` (750) — read/write/OPEN/HMAC/keepalive read | 620 (tests) | COMPLETE (prod) |
+| P-06 | `crates/ramshield-bgp/src/{attributes,flowspec,rtbh,fsm,messages}.rs` — encoders/decoders/FSM read | 230 (fsm tail) | COMPLETE (prod) |
+| P-07 | `crates/ramshield-discovery/src/lib.rs` (1817) — production 1-755 read; 757+ tests | 757 (tests) | COMPLETE (prod) |
+| P-08 | `crates/ramshield-discovery/src/{window,ingest}.rs` read; calendar/metric/stats partial | metric.rs:1 | PARTIAL |
+| P-09 | `crates/ramshield-metrics/src/{prometheus,xdp_health,system,cache,history,counters}.rs` | — | COMPLETE (prod) |
+| P-10 | `src/engine/mod.rs` (485) + `src/{cli,doctor}.rs` read; other engine tails partial | boot.rs:1 | PARTIAL |
+| P-11 | `crates/ramshield-storage/src/store/{capacity,write}.rs` + `wal.rs` adapter read; access/subnets partial | subnets.rs:1 | PARTIAL |
+| P-12 | `crates/ramshield-protocol/src/message.rs` + `auth/replay_store.rs` read | message.rs:121 | PARTIAL |
+| P-13 | tests/benches/fuzz: `tests/`, `crates/*/tests/`, `benches/`, fuzz targets | 1 | NOT STARTED — assert-as-buggy-behaviour check |
+| P-14 | eBPF runtime load + map-full (A-01 repro) | — | BLOCKED — needs root (uid 1000) |
+| P-15 | live mesh convergence (2-node loopback) | — | BLOCKED — needs cluster; `CARGO_TARGET_DIR=/home/m/.cache/ramshield-mesh-venv cargo test -p ramshield-mesh` = 85+4+4 PASS |

@@ -8,6 +8,7 @@
 
 use memmap2::{MmapMut, MmapOptions};
 use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
@@ -106,6 +107,14 @@ mod abi_asserts {
         assert_eq!(offset % 8, 0, "challenge_seed_hi must be 8-byte aligned");
     }
 }
+/// F-35: one round of SplitMix64 — stdlib-only, no dependency.
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 pub struct ShmTableManager {
     _file: std::fs::File,
     mmap: MmapMut,
@@ -221,6 +230,35 @@ impl ShmTableManager {
 
         // SAFETY: File is at least the mapped size. The mapping is shared with read-only proxies.
         let mmap = unsafe { MmapOptions::new().map_mut(&file)? };
+        let mut mmap = mmap;
+
+        // F-34: ABI trailer. A leftover file from an older slot layout must
+        // not be mapped as the current one (phantom rules with far-future
+        // expiries). The trailer lives past the last slot, so slot indexing
+        // (masked by SHM_TABLE_CAPACITY) never reaches it and the C reader is
+        // unaffected. Missing/mismatched trailer => zero the table and stamp
+        // it; WAL replay repopulates.
+        const TRAILER_MAGIC: u64 = 0x5241_4D53_484D_0002; // "RAMSHM" + ABI 2
+        let trailer_off = total_size;
+        let file_len = file.metadata()?.len();
+        let valid = file_len >= (trailer_off + 8) as u64 && {
+            let mut buf = [0u8; 8];
+            let mut f = file.try_clone()?;
+            f.seek(SeekFrom::Start(trailer_off as u64))?;
+            f.read_exact(&mut buf)?;
+            u64::from_le_bytes(buf) == TRAILER_MAGIC
+        };
+        if !valid {
+            // SAFETY: mmap is exactly total_size bytes and exclusively held
+            // here; zeroing it yields all-empty slots (seq 0 is even/stable,
+            // client_hash 0 is the empty sentinel).
+            unsafe { std::ptr::write_bytes(mmap.as_mut_ptr(), 0, total_size) };
+            file.set_len((trailer_off + 8) as u64)?;
+            let mut f = file.try_clone()?;
+            f.seek(SeekFrom::Start(trailer_off as u64))?;
+            f.write_all(&TRAILER_MAGIC.to_le_bytes())?;
+            f.sync_all()?;
+        }
 
         Ok(Self {
             _file: file,
@@ -342,10 +380,14 @@ impl ShmTableManager {
         // Phase 5: write full payload while seq is odd.
         // Readers observing even seq will never see a partial update.
         let flags = if is_shared { FLAG_SHARED_INFRA } else { 0 };
-        // Challenge seed: zeros until a real generator is wired. Written under
-        // the odd-seq window so readers never observe a torn seed.
-        slot.challenge_seed_lo.store(0, Ordering::Relaxed);
-        slot.challenge_seed_hi.store(0, Ordering::Relaxed);
+        // F-35: the tier-1 challenge seed. Derived from the rule identity and
+        // the current 10 s epoch so a reader can issue a stable challenge
+        // without a per-packet RNG. Written under the odd-seq window, so a
+        // reader never sees a torn seed.
+        let seed = splitmix64(client_hash ^ (now_ms / 10_000));
+        slot.challenge_seed_lo.store(seed, Ordering::Relaxed);
+        slot.challenge_seed_hi
+            .store(seed.rotate_left(32), Ordering::Relaxed);
         slot.client_hash.store(client_hash, Ordering::Relaxed);
         slot.tier.store(tier, Ordering::Relaxed);
         slot.max_rps.store(max_rps, Ordering::Relaxed);
@@ -654,6 +696,35 @@ mod path_safety {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// F-34: a leftover file from an older ABI (no trailer) must be zeroed,
+    /// not mapped as the current layout — otherwise garbage slots with
+    /// far-future expiries become phantom blocks.
+    #[test]
+    fn legacy_file_without_trailer_is_zeroed() {
+        let path = std::env::temp_dir().join(format!(
+            "ramshield-shm-legacy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let total = SHM_TABLE_CAPACITY * std::mem::size_of::<ShmRuleEntry>();
+        std::fs::write(&path, vec![0xFFu8; total + 4096]).unwrap();
+        let mgr = ShmTableManager::open_or_create(&path).unwrap();
+        assert_eq!(
+            mgr.get_slot(0).client_hash.load(Ordering::Acquire),
+            0,
+            "legacy garbage must not survive as a rule"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            (total + 8) as u64,
+            "trailer must be stamped"
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     /// The C slot-key hash and the Rust one must agree.

@@ -459,13 +459,20 @@ impl Engine {
 
     /// F9: Boot-time invariant — DetectionEngine channel capacity must match
     /// Engine's cached capacity. Fails closed at boot if they diverge.
-    pub fn set_detection(&self, det: Arc<crate::detection::DetectionEngine>) {
+    ///
+    /// Returns `Err` instead of asserting: the release profile is
+    /// `panic = "abort"`, so an `assert_eq!` here would kill the daemon with no
+    /// message (F-06).
+    pub fn set_detection(&self, det: Arc<crate::detection::DetectionEngine>) -> Result<(), String> {
         let det_cap = det.event_channel_capacity();
-        assert_eq!(
-            det_cap, self.effective_channel_capacity,
-            "FATAL: DetectionEngine allocated capacity does not match Engine startup capacity"
-        );
+        if det_cap != self.effective_channel_capacity {
+            return Err(format!(
+                "DetectionEngine allocated capacity {det_cap} does not match Engine startup capacity {}",
+                self.effective_channel_capacity
+            ));
+        }
         *self.detection.lock().unwrap_or_else(|e| e.into_inner()) = Some(det);
+        Ok(())
     }
 }
 

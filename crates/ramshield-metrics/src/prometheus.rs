@@ -214,7 +214,13 @@ impl Metrics {
         out.push_str(&emit!(
             "ramshield_blocks_forecast",
             self.blocks_forecast.load(Ordering::Relaxed),
-            "Blocks from forecasting.",
+            "Forecast blocks accepted by the enforcement channel.",
+            "counter"
+        ));
+        out.push_str(&emit!(
+            "ramshield_forecast_blocks_rejected_total",
+            self.forecast_blocks_rejected_total.load(Ordering::Relaxed),
+            "Forecast blocks the enforcement channel rejected (full or closed); accepted blocks are in ramshield_blocks_forecast.",
             "counter"
         ));
         out.push_str(&emit!(
@@ -566,6 +572,14 @@ impl Metrics {
             .lock()
             .map(|s| s.clone())
             .unwrap_or_default();
+        // F-59: the message is operator-supplied text in an exposition HELP
+        // line. Strip newlines so it cannot inject extra series, and clamp it
+        // to the documented 128 chars.
+        let bgp_err: String = bgp_err
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .take(128)
+            .collect();
         out.push_str(&format!(
             "# HELP ramshield_bgp_last_error BGP speaker: last error (1 if set): {bgp_err}\n# TYPE ramshield_bgp_last_error gauge\nramshield_bgp_last_error {}\n",
             if bgp_err.is_empty() { 0 } else { 1 }
