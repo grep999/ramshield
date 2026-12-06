@@ -137,7 +137,8 @@ The stable-ID catalogue is [INVARIANTS_CATALOG.md](INVARIANTS_CATALOG.md). It co
 ### Confirmed violations requiring remediation
 
 - `DET-008`, `CGN-001`, `CGN-003`: the current IPv6 SHM key family-marker XOR does not mathematically guarantee a disjoint IPv4/IPv6 key namespace. The existing tests do not establish cross-family separation.
-- `ENF-016`, `ENF-017`, `XDP-006`, `XDP-008`: reconciliation converts map-enumeration failure to zero occupancy using `.unwrap_or(0)`, conflating observation failure with an empty map and corrupting the counter truth contract.\n- `OPS-031`: `scripts/verify_feature_pack.sh` references missing `src/engine/waf.rs` and asserts `ProtectKernelTunables=false` while the checked-in systemd unit sets it to `true`.
+- `ENF-016`, `ENF-017`, `XDP-006`, `XDP-008`: reconciliation converts map-enumeration failure to zero occupancy using `.unwrap_or(0)`, conflating observation failure with an empty map and corrupting the counter truth contract.
+- `OPS-031`: `scripts/verify_feature_pack.sh` references missing `src/engine/waf.rs` and asserts `ProtectKernelTunables=false` while the checked-in systemd unit sets it to `true`.
 
 These are source findings, not inherited carry-forward hypotheses. The catalogue currently records nine confirmed findings affecting 15 invariant IDs: two runtime/code findings and seven operational/supply-chain/verification-gate findings. They are marked `VIOLATED` in the canonical catalogue. Other catalogue entries remain `UNVERIFIED` until reviewed individually on the exact code baseline.
 
