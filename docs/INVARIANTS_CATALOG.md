@@ -17,7 +17,7 @@
 | `UNVERIFIED` | Requirement is stated, but source/test evidence is incomplete or has not been revalidated on this baseline. |
 | `NOT_APPLICABLE` | The property does not apply to the explicitly identified build/runtime configuration; explain why. |
 
-**Default status for this first catalogue:** `UNVERIFIED`, except for the two confirmed violations in §4. Do not promote an entry based on documentation presence, a successful build, or an unrelated test.
+**Default status for this first catalogue:** `UNVERIFIED`, except for the 13 invariant IDs explicitly marked `VIOLATED` by the eight confirmed findings in §4. Do not promote an entry based on documentation presence, a successful build, or an unrelated test.
 
 ## 2. System-wide invariants
 
@@ -427,7 +427,7 @@ These operational requirements extend the 22 existing module/runtime/system spec
 | OPS-005 | Rollback installer | Rollback uses the same artifact-authenticity policy as forward installation; a checksum downloaded from the same origin is not treated as an independent signature. | VIOLATED — `rollback_drill.sh` verifies only the downloaded checksum sidecar. |
 | OPS-006 | Container images | All builder, runtime, init and sidecar images are pinned by immutable digest or an equivalently enforced immutable provenance reference; mutable tags alone are insufficient. | VIOLATED — Docker/Containerfile and Kubernetes init/container images use tags rather than immutable digests. |
 | OPS-007 | CI supply chain | Third-party GitHub Actions are pinned to immutable commit SHAs or controlled through an equivalent centrally enforced policy. | VIOLATED — release workflow references actions by movable version tags (for example `@v4`, `@v2`, `@v3.8.1`). |
-| OPS-008 | Build toolchain | Rust toolchain, cross-linkers, BPF toolchain and downloaded build tools have explicit versions and verified provenance/integrity. | UNVERIFIED |
+| OPS-008 | Build toolchain | Rust toolchain, cross-linkers, BPF toolchain and downloaded build tools have explicit versions and verified provenance/integrity. | VIOLATED — release workflow downloads bpf-linker over HTTPS without verifying a checksum/signature. |
 | OPS-009 | Feature graph | Default, full, xdp, mesh and bgp feature combinations have documented capability boundaries; release claims match the exact compiled feature set and actual runtime wiring. | UNVERIFIED |
 | OPS-010 | Release build | Release binaries are built from the tagged source with locked dependencies and the same feature set that the installer/runtime contract expects. | UNVERIFIED |
 | OPS-011 | Release provenance | Every published binary has an SBOM and build provenance tied to the exact source revision and build workflow. | UNVERIFIED |
@@ -448,7 +448,7 @@ These operational requirements extend the 22 existing module/runtime/system spec
 | OPS-026 | CI coverage | Required CI executes formatting, lint, workspace tests, feature matrix, BPF build/verifier, ABI checks and relevant integration gates on the exact candidate SHA. | UNVERIFIED |
 | OPS-027 | Gate semantics | A skipped, cancelled, unavailable or non-applicable gate is not silently treated as a passing gate; release promotion requires explicit successful evidence. | UNVERIFIED |
 | OPS-028 | Config deployment | Every shipped config is parsed and validated by the exact target binary/version; unknown/security-sensitive fields cannot silently fall back to defaults. | UNVERIFIED |
-| OPS-029 | Release sidecars | Checksums, signatures, certificates, SBOM and provenance are published atomically and refer to the same exact release artifacts. | UNVERIFIED |
+| OPS-029 | Release sidecars | Checksums, signatures, certificates, SBOM and provenance are published atomically and refer to the same exact release artifacts. | VIOLATED — the separately published baseline config has no matching signature/digest sidecar. |
 | OPS-030 | Package consistency | Debian/package metadata, service unit, config paths, binary paths, user/group ownership and upgrade scripts agree with the release version and installation layout. | UNVERIFIED |
 
 ## 4. Confirmed findings on the code baseline
