@@ -760,6 +760,8 @@ mod invariant_tests {
         #[derive(Debug, serde::Deserialize)]
         struct Holder {
             #[serde(with = "map_as_vec")]
+            #[allow(dead_code)]
+            // deserialization-only fixture; the field is never read
             m: BTreeMap<String, u64>,
         }
         let dup = r#"{"m":[["a",1],["a",2]]}"#;

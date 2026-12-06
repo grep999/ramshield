@@ -254,8 +254,6 @@ mod sign_tests {
     /// F-027: a collapse (negative z) must not look like a spike (positive z).
     #[test]
     fn negative_z_is_not_scored_as_a_spike() {
-        let mut up = HypothesisTracker::new();
-        let mut down = HypothesisTracker::new();
         // Directional branches: +6 must score H1 as a spike, -6 must not.
         let up_ll = log_likelihood_h1(6.0, 0.0, 0.0, false);
         let down_ll = log_likelihood_h1(-6.0, 0.0, 0.0, false);

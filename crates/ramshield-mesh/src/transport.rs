@@ -3302,7 +3302,7 @@ mod recovery_cap_tests {
     fn snapshot_cap_reserves_the_completion_frame() {
         let max_snapshot = recovery_snapshot_cap();
         assert_eq!(max_snapshot, MAX_RECOVERY_ENTRIES);
-        assert!(max_snapshot / MAX_SYNC_FRAME_ENTRIES + 1 <= MAX_REPLAY_CACHE);
+        assert!(max_snapshot / MAX_SYNC_FRAME_ENTRIES < MAX_REPLAY_CACHE);
     }
 
     /// F-038: one peer's declared frame count must not reserve the global
