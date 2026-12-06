@@ -6,7 +6,11 @@
 
 This index is the entry point for the invariant specification. The documents define intended contracts and boundaries; they do not by themselves prove that the current implementation satisfies those contracts. Every claim must be classified and traced to source and tests as described in [INVARIANTS_CURRENT_STATE.md](INVARIANTS_CURRENT_STATE.md).
 
-## Canonical catalogue\n\n- [Canonical invariant catalogue](INVARIANTS_CATALOG.md) — stable IDs for 265 module-local statements, 30 operational/deployment/release statements, 12 system-wide groups, 15 cross-module contracts, initial statuses and known findings.\n\n## System-wide contract
+## Canonical catalogue
+
+- [Canonical invariant catalogue](INVARIANTS_CATALOG.md) — stable IDs for 271 module-local statements, 31 operational/deployment/release statements, 12 system-wide groups, 15 cross-module contracts, initial statuses and known findings.
+
+## System-wide contract
 
 | Area | Document | Responsibility |
 |---|---|---|
