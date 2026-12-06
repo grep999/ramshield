@@ -186,24 +186,39 @@ pub fn validate_update_body(body: &[u8]) -> Result<()> {
             got: body.len(),
         });
     }
+    // RS-AUD-013: RFC 4271 §4.3 order is withdrawn-length | withdrawn NLRI |
+    // attribute-length | attributes | announced NLRI. The attribute length
+    // lives AFTER the withdrawn bytes, not at fixed offset 2.
     let withdrawn_len = u16::from_be_bytes([body[0], body[1]]) as usize;
-    let attr_len = u16::from_be_bytes([body[2], body[3]]) as usize;
-    let expected = 4usize
+    let w_end = 2usize
         .checked_add(withdrawn_len)
+        .ok_or_else(|| BgpError::Session("UPDATE length overflow".into()))?;
+    if body.len() < w_end + 2 {
+        return Err(BgpError::TooShort {
+            expected: w_end + 2,
+            got: body.len(),
+        });
+    }
+    let attr_len = u16::from_be_bytes([body[w_end], body[w_end + 1]]) as usize;
+    let a_end = w_end
+        .checked_add(2)
         .and_then(|n| n.checked_add(attr_len))
         .ok_or_else(|| BgpError::Session("UPDATE length overflow".into()))?;
-    if body.len() != expected {
+    if body.len() < a_end {
         return Err(BgpError::TooShort {
-            expected,
+            expected: a_end,
             got: body.len(),
         });
     }
 
-    let withdrawn = &body[4..4 + withdrawn_len];
+    let withdrawn = &body[2..w_end];
     validate_ipv4_nlri(withdrawn)?;
 
-    let attrs = &body[4 + withdrawn_len..];
+    let attrs = &body[w_end + 2..a_end];
     validate_path_attrs(attrs)?;
+
+    // Announced NLRI follows the attributes and is optional.
+    validate_ipv4_nlri(&body[a_end..])?;
     Ok(())
 }
 
@@ -527,13 +542,25 @@ mod open_tests {
 mod update_tests {
     use super::*;
 
+    // RS-AUD-013: RFC 4271 §4.3 wire order — withdrawn length, withdrawn
+    // NLRI, attribute length, attributes, then announced NLRI.
     fn update_body(withdrawn: &[u8], attrs: &[u8]) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(&(withdrawn.len() as u16).to_be_bytes());
-        body.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
         body.extend_from_slice(withdrawn);
+        body.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
         body.extend_from_slice(attrs);
         body
+    }
+
+    /// A standards-compliant UPDATE carrying announced NLRI after the path
+    /// attributes must validate (the old fixed-offset parser rejected it).
+    #[test]
+    fn valid_update_with_announced_nlri_passes() {
+        let mut body = update_body(&[], &[0x40, 1, 1, 0]);
+        body.push(24); // announced /24
+        body.extend_from_slice(&[10, 0, 0]);
+        assert!(validate_update_body(&body).is_ok());
     }
 
     #[test]
@@ -554,8 +581,10 @@ mod update_tests {
 
     #[test]
     fn update_body_length_mismatch_is_rejected() {
+        // RS-AUD-013: a trailing announced-NLRI byte 0x00 is a valid default
+        // route, so the mismatch must be an impossible prefix length instead.
         let mut body = update_body(&[24, 10, 0, 0], &[0x40, 1, 1, 0]);
-        body.push(0);
+        body.push(33); // > 32 → invalid announced prefix length
         assert!(validate_update_body(&body).is_err());
     }
 

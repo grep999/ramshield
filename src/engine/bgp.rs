@@ -163,6 +163,19 @@ async fn session_loop(
     announced: &mut HashSet<Ipv4Addr>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
+    // F-024 / RS-AUD-014: the keepalive ticker is created ONCE for the
+    // established session, outside the message loop. Recreating it per
+    // iteration let a peer sending frequent messages starve outbound
+    // KEEPALIVEs indefinitely.
+    let keepalive = session.negotiated_keepalive();
+    let mut ticker = if keepalive == 0 {
+        None
+    } else {
+        let mut t = tokio::time::interval(std::time::Duration::from_secs(keepalive as u64));
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        t.tick().await; // consume the immediate first tick
+        Some(t)
+    };
     loop {
         if *shutdown.borrow() {
             let _ = session.send_notification(6, 0).await; // Cease
@@ -171,18 +184,8 @@ async fn session_loop(
         if section.announce_blocks {
             reconcile(session, cfg, store, metrics, announced).await?;
         }
-        // F-024: send KEEPALIVE on the NEGOTIATED timer, not once per inbound
-        // message. A zero negotiated keepalive disables periodic sends
+        // A zero negotiated keepalive disables periodic sends
         // (RFC 4271 §4.2/§6.2) instead of substituting a 90 s read timeout.
-        let keepalive = session.negotiated_keepalive();
-        let mut ticker = if keepalive == 0 {
-            None
-        } else {
-            let mut t = tokio::time::interval(std::time::Duration::from_secs(keepalive as u64));
-            t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            t.tick().await; // consume the immediate first tick
-            Some(t)
-        };
         // Only `read_message` borrows the session inside the select; the handlers
         // touch no session state, so the mutable borrows never overlap.
         let mut stop = false;

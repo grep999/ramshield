@@ -30,6 +30,8 @@ pub struct BgpSession {
     connected: bool,
     /// Negotiated hold time (seconds), set by send_open
     hold_time: u16,
+    /// RS-AUD-019: true once OPEN has been sent (hold time is then final).
+    open_sent: bool,
     /// Explicit keepalive override from config; falls back to hold/3
     keepalive_override: Option<u16>,
     /// Reconnect attempt ceiling from config (default 10)
@@ -54,6 +56,7 @@ impl BgpSession {
             peer_router_id: 0,
             connected: false,
             hold_time: 0,
+            open_sent: false,
             keepalive_override: None,
             max_reconnect_attempts: 10,
             write_timeout: WRITE_TIMEOUT,
@@ -134,6 +137,9 @@ impl BgpSession {
             ));
         }
         self.hold_time = hold_time;
+        // RS-AUD-019: OPEN sent — a negotiated hold time of 0 now means
+        // "hold timer disabled", not "pre-OPEN unknown".
+        self.open_sent = true;
         // Capability: Multiprotocol Extensions, AFI 1 (IPv4), SAFI 133
         // (FlowSpec). Encoded as a type-2 optional parameter.
         let mut cap = Vec::with_capacity(4 + 2);
@@ -329,13 +335,20 @@ impl BgpSession {
 
     /// Read a BGP message from the stream
     pub async fn read_message(&mut self) -> Result<crate::messages::BgpMessage> {
-        // Hold timer is 0 until OPEN is sent; use a conservative 90s default
-        // so a stalled peer cannot block the reader indefinitely.
-        let timeout_dur = tokio::time::Duration::from_secs(if self.hold_time == 0 {
-            90
+        // RS-AUD-019: a negotiated hold time of zero DISABLES the BGP hold
+        // timer (RFC 4271 §4.2) — an idle compliant peer must not be dropped.
+        // The session loop's `select!` still watches shutdown, so a pending
+        // read is cancellable. Before OPEN (hold_time still 0) a bounded
+        // default keeps a stalled peer from blocking the reader forever.
+        let timeout_dur = if self.hold_time == 0 && self.open_sent {
+            None
         } else {
-            self.hold_time.max(1)
-        } as u64);
+            Some(tokio::time::Duration::from_secs(if self.hold_time == 0 {
+                90
+            } else {
+                self.hold_time.max(1)
+            } as u64))
+        };
         // F-32: one bounded (≤4096) buffer per PDU, off the packet hot path.
         let mut raw_buf = Vec::with_capacity(4096);
         let mut header_buf = [0u8; 19];
@@ -343,10 +356,7 @@ impl BgpSession {
             .stream
             .as_mut()
             .ok_or(BgpError::Session("not connected".into()))?;
-        tokio::time::timeout(timeout_dur, stream.read_exact(&mut header_buf))
-            .await
-            .map_err(|_| BgpError::Session("read timeout".into()))?
-            .map_err(BgpError::Io)?;
+        read_exact_bounded(stream, &mut header_buf, timeout_dur).await?;
         raw_buf.extend_from_slice(&header_buf);
 
         // Header verified in isolation; the full PDU must now be present.
@@ -355,10 +365,7 @@ impl BgpSession {
         let body_len = hdr.length as usize - 19;
         if body_len > 0 {
             let mut body = vec![0u8; body_len];
-            tokio::time::timeout(timeout_dur, stream.read_exact(&mut body))
-                .await
-                .map_err(|_| BgpError::Session("read timeout".into()))?
-                .map_err(BgpError::Io)?;
+            read_exact_bounded(stream, &mut body, timeout_dur).await?;
             raw_buf.extend_from_slice(&body);
         }
         // Reject a truncated PDU: every byte the header announced must be
@@ -372,10 +379,7 @@ impl BgpSession {
 
         if let Some(key) = self.hmac_key.as_ref() {
             let mut tag = [0u8; 32];
-            tokio::time::timeout(timeout_dur, stream.read_exact(&mut tag))
-                .await
-                .map_err(|_| BgpError::Session("read timeout".into()))?
-                .map_err(BgpError::Io)?;
+            read_exact_bounded(stream, &mut tag, timeout_dur).await?;
             crate::verify_hmac(&raw_buf, key, &tag)?;
         }
 
@@ -746,5 +750,49 @@ mod remediation_tests {
             ..BgpConfig::default()
         };
         assert_eq!(BgpSession::from_config(&cfg).router_id, 0);
+    }
+}
+
+/// RS-AUD-019: read exactly `buf`, bounded only when a timeout is supplied.
+/// A negotiated hold time of zero means the hold timer is disabled, so the
+/// read must be unbounded (the session loop's `select!` keeps it cancellable).
+async fn read_exact_bounded<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: &mut [u8],
+    timeout_dur: Option<Duration>,
+) -> Result<()> {
+    match timeout_dur {
+        Some(d) => tokio::time::timeout(d, stream.read_exact(buf))
+            .await
+            .map_err(|_| BgpError::Session("read timeout".into()))?
+            .map_err(BgpError::Io)
+            .map(|_| ()),
+        None => stream
+            .read_exact(buf)
+            .await
+            .map_err(BgpError::Io)
+            .map(|_| ()),
+    }
+}
+
+#[cfg(test)]
+mod read_timeout_tests {
+    use super::*;
+
+    /// RS-AUD-019: an unbounded read (hold time zero) completes normally and
+    /// a bounded read still times out — the disabled-hold path must neither
+    /// hang forever nor invent a 90 s timeout.
+    #[tokio::test]
+    async fn unbounded_read_completes_and_bounded_read_times_out() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::io::duplex(64);
+        let mut buf = [0u8; 4];
+        server.write_all(&[1, 2, 3, 4]).await.unwrap();
+        read_exact_bounded(&mut client, &mut buf, None)
+            .await
+            .unwrap();
+        assert_eq!(buf, [1, 2, 3, 4]);
+        let r = read_exact_bounded(&mut client, &mut buf, Some(Duration::from_millis(20))).await;
+        assert!(r.is_err(), "bounded read with no data must time out");
     }
 }
