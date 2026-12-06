@@ -101,6 +101,28 @@ fn reservoir_negative_deviations_ignored_but_count_ticks() {
 }
 
 #[test]
+fn reservoir_draw_range_is_candidate_count_not_all_ticks() {
+    // Cause: the Algorithm R draw was taken modulo all observations (ticks),
+    // not the candidate (positive-peak) count. Effect: non-positive samples
+    // widened the range and under-sampled candidates. With the fix, `cap`
+    // candidates separated by non-positive observations all land in the
+    // reservoir (each draw index < cap).
+    let mut pk = PeakReservoir::new(3);
+    pk.push(-1.0);
+    pk.push(5.0);
+    pk.push(-1.0);
+    pk.push(-1.0);
+    pk.push(10.0);
+    pk.push(-1.0);
+    pk.push(15.0);
+    assert_eq!(
+        pk.vals.len(),
+        3,
+        "all candidates admitted; draw over candidates"
+    );
+}
+
+#[test]
 fn all_zero_window_skipped() {
     let store = Arc::new(Store::new(4));
     let cfg = ForecastingConfig::default();

@@ -8,6 +8,7 @@ impl PeakReservoir {
             vals: Vec::with_capacity(cap),
             cap,
             ticks: 0,
+            seen: 0,
             // Non-zero seed: xorshift64 with state 0 is stuck at 0.
             rng: 0x9E37_79B9_7F4A_7C15,
         }
@@ -18,13 +19,16 @@ impl PeakReservoir {
         if dev <= 0.0 {
             return false;
         }
-        // F-026: true reservoir sampling — the replace index is drawn over
-        // ALL observations seen, so early samples are not progressively
-        // discarded at a fixed rate.
+        // F-026: true reservoir sampling (Algorithm R). The draw range is the
+        // count of CANDIDATE peaks seen so far (`seen`), not all observations
+        // (`ticks`, which advances on every sample for the warmup clock) —
+        // counting non-positive ticks would widen the range and under-sample
+        // candidates, biasing the reservoir toward recent residuals.
+        self.seen += 1;
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
-        let idx = (self.rng as usize) % self.ticks as usize;
+        let idx = (self.rng as usize) % self.seen as usize;
         if idx < self.cap {
             if self.vals.len() == self.cap {
                 self.vals[idx] = dev;

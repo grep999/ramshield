@@ -161,6 +161,8 @@ struct PeakReservoir {
     vals: Vec<f64>,
     cap: usize,
     ticks: u64,
+    /// Candidate (positive-deviation) count — the Algorithm R draw range.
+    seen: u64,
     /// xorshift64 state for reservoir sampling (F-43).
     rng: u64,
 }
