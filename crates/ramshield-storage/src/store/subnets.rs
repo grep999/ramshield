@@ -119,19 +119,26 @@ impl Store {
     /// ~55 innocent hosts. O(members) per call — acceptable: gates run on
     /// flush cadence, subnets are small.
     pub fn subnet_member_count_windowed(&self, key: SubnetKey, window_ns: u64, now_ns: u64) -> u64 {
-        self.subnet_index.get(&key).map_or(0, |ips| {
-            ips.iter()
-                .filter(|ip| {
-                    self.inner.get(*ip).is_some_and(|v| {
-                        let ls = match &v.value().value {
-                            Value::IpRecord(rec) => rec.last_seen_ns,
-                            _ => 0,
-                        };
-                        now_ns.saturating_sub(ls) <= window_ns
-                    })
+        // B2-16: snapshot the member IPs and RELEASE the index guard before
+        // touching `inner`. Holding the index read lock while taking an inner
+        // shard lock inverts the remove/evict order (inner shard -> index
+        // write) and can deadlock. The snapshot is a bounded copy per call.
+        let members: Vec<IpAddr> = match self.subnet_index.get(&key) {
+            Some(ips) => ips.iter().copied().collect(),
+            None => return 0,
+        };
+        members
+            .iter()
+            .filter(|ip| {
+                self.inner.get(*ip).is_some_and(|v| {
+                    let ls = match &v.value().value {
+                        Value::IpRecord(rec) => rec.last_seen_ns,
+                        _ => 0,
+                    };
+                    now_ns.saturating_sub(ls) <= window_ns
                 })
-                .count() as u64
-        })
+            })
+            .count() as u64
     }
 
     /// Update the reverse index for subnet lookups. Call after inserting/updating an IP record.

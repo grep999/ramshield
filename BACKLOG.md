@@ -270,12 +270,12 @@ Rule: a file is COMPLETE only when every implementation line was read. Resume at
 | B2-13 webhook I/O no timeout | `src/engine/upstream.rs` post_webhook | — | FIXED (F-026 timeout 5s) |
 | B2-14 RTBH unnegotiated MP-BGP AFI | `crates/ramshield-bgp/src/rtbh.rs` announce_rtbh; session send_open | — | CLOSED (announce uses legacy NLRI field; test) |
 | B2-15 k8s node-guard WAL volume not writable | `deploy/k8s/daemonset.yaml` hostPath /var/lib/ramshield; Containerfile.node-guard chown | — | CLOSED (initContainer chowns hostPath to 65532; k8s test) |
-| B2-16 storage reverse-index lock-order inversion | `storage/store/subnets.rs` subnet_member_count_windowed vs remove/evict_batch | subnets.rs:109 | OPEN (High; daemon-runtime downgraded — remove() only at startup replay) — snapshot members, release index guard before inner lookup |
+| B2-16 storage reverse-index lock-order inversion | `storage/store/subnets.rs` subnet_member_count_windowed vs remove/evict_batch | — | CLOSED (snapshot members, release index guard before inner; daemon-runtime was already safe) |
 | B2-17 discovery replay not idempotent across restarts | `crates/ramshield-discovery/src/lib.rs` record_completed_window; recorded_windows runtime-only | — | CLOSED (ledger persisted in PersistedState; test) |
 | B2-18 FlowSpec encoder accepts unencodable operand widths | `crates/ramshield-bgp/src/flowspec.rs` FlowOperator::operand_len/encode; FlowSpecNLRI::encode | — | CLOSED (F-040 rejects widths ∉ {1,2,4,8} in FlowSpecNLRI::encode) |
 | B2-19 XDP reconcile loses finite TTL for mapped IPv6 | `crates/ramshield-enforcement/src/xdp.rs` reconcile canonical key→plain v4 TTL lookup | — | CLOSED (canonicalize expected_ttl keys; xdp gate) |
 | B2-20 forecasting consumes stale samples during idle | `forecasting/src/forecaster.rs` tick_hw; storage record_flush only on non-empty flush | — | OPEN (Medium) — publish zero-rate/freshness on idle windows |
-| B2-21 forecasting bypasses mitigation admission | `forecasting/src/forecaster.rs` preemptive_block; enforcement admit_mitigation | — | OPEN (High) — route forecast blocks through admission/dedup |
+| B2-21 forecasting bypasses mitigation admission | `forecasting/src/forecaster.rs` preemptive_block; enforcement admit_mitigation | — | CLOSED (F-017 forecast_cooldown_allows per-IP admission, 4096 bound) |
 | B2-22 subnet detection consumes evidence when no block accepted | `crates/ramshield-detection/src/subnet_scan.rs` reset_subnet_window outside accept branch | — | CLOSED (reset+history gated on accepted; test) |
 | B2-23 startup mistakes pruned WAL for complete history | `ramwal` retention vs `storage` oldest_lsn; `engine/boot.rs` boot_pipeline | — | CLOSED (open() refreshes first_lsn after retention; test) |
 | B2-24 expired WAL re-block resurrects older snapshot block | `storage` recovery final fold; snapshot-seeded Store record not cleaned | — | CLOSED (expired final-fold entry removes seed record; test) |
