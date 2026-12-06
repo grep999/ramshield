@@ -690,11 +690,13 @@ impl XdpApplier for AyaXdpApplier {
             .with_map(xdp_map_for(ip), |m| Ok(m.get(&key, 0).is_ok()))
             .unwrap_or(false);
         // RS-AUD-034: per-family resident count — each map enforces its own capacity.
-        let resident_counter = match canonical_ip(ip) {
-            IpAddr::V4(_) => &mut self.resident_v4,
-            IpAddr::V6(_) => &mut self.resident_v6,
-        };
-        admit_resident(resident_counter, existed, blocklist_capacity())?;
+        {
+            let resident_counter = match canonical_ip(ip) {
+                IpAddr::V4(_) => &mut self.resident_v4,
+                IpAddr::V6(_) => &mut self.resident_v6,
+            };
+            admit_resident(resident_counter, existed, blocklist_capacity())?;
+        }
         if let Err(e) = self.with_map(xdp_map_for(ip), |m| {
             m.insert(key, value, 0)?;
             // F-06: verify the entry was not silently evicted by LRU.
@@ -706,6 +708,10 @@ impl XdpApplier for AyaXdpApplier {
             }
             Ok(())
         }) {
+            let resident_counter = match canonical_ip(ip) {
+                IpAddr::V4(_) => &mut self.resident_v4,
+                IpAddr::V6(_) => &mut self.resident_v6,
+            };
             release_resident(resident_counter, existed);
             return Err(e);
         }
