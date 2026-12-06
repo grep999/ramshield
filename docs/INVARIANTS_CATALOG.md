@@ -553,7 +553,27 @@ A conformance review must populate the following fields for every ID; do not mar
 9. The baseline SHA must be updated whenever the catalogue is revalidated against a new source head.
 10. The catalogue is not complete with respect to implementation until all 271 module-local statements, 31 operational statements and 12 system-wide groups have evidence records and explicit statuses.
 
-## 8. Reference documents
+## 8. Remaining source-inventory coverage gaps
+
+The recursive source tree at code baseline `33839b48feadeef663062736a1200b0a6c149851` contains 596 tracked blobs, including 169 Rust source files (production code, tests and benchmarks), 87 files under `scripts/`, and 16 GitHub Actions workflow files. The catalogue above consolidates all current module-local invariant statements and adds operational requirements from selected high-impact deployment/release files; it does **not** claim that every one of those source files has been individually audited.
+
+The following inventory work remains before the invariant register can be called source-exhaustive:
+
+| Surface | Observed inventory | Coverage still required |
+|---|---:|---|
+| Rust source | 169 `.rs` files | Trace every public API, state owner, mutation path, unsafe boundary, serialization path and failure transition to an invariant ID. Tests/benches must be classified separately from production code. |
+| Operational scripts | 87 files under `scripts/` | Classify every script as production installer, upgrade/rollback, verification gate, smoke test, benchmark, developer utility or obsolete; record side effects, bounds, cleanup and evidence semantics. |
+| GitHub Actions | 16 workflow files | Map every workflow to a gate, trigger, branch/tag scope, permissions, action pinning, required/optional semantics and exact-SHA evidence. Only `ci.yml` and `release.yml` received detailed inspection in this pass. |
+| Ansible | Playbooks, vars and role task trees | Review every role for idempotence, privilege escalation, target scoping, destructive operations, secret handling, check-mode behavior and rollback. Only the top-level playbook and selected deploy/protect tasks were inspected. |
+| Kubernetes | 9 manifests under `deploy/k8s/` | Review all namespace, ConfigMap, Deployment, DaemonSet, RBAC, NetworkPolicy, PVC and disruption-budget contracts, including hostPath, capabilities, probes, resource bounds and rollout/rollback behavior. |
+| Configuration variants | `config.baseline.toml`, `config.dev.toml`, `config.stress.toml`, `config-min.toml`, `config-xdp.toml` | Establish field parity, explicit intended differences, exact-binary validation, secret placeholder rules and production-safe defaults for every variant. |
+| Packaging/container | Debian packaging, Dockerfile, Containerfiles, systemd units | Verify package lifecycle, image provenance/digests, runtime filesystem, user/capabilities, service lifecycle and consistency with installer-generated units. |
+| External adapters | ExaBGP, nftables/SYNPROXY, sysctl, Prometheus/alerts | Verify external command contracts, privilege boundaries, idempotent reconciliation, failure rollback, health semantics and version compatibility. |
+
+Until these gaps are closed, the correct claim is: **the written invariant specification has been consolidated into a stable catalogue; the repository-wide source-derived invariant inventory and implementation conformance audit remain in progress.**
+
+## 9. Reference documents
+
 
 - [Invariant index](INVARIANTS_INDEX.md)
 - [System-wide invariants](GENERAL_ABOVE_MODULE_INVARIANTS.md)
