@@ -412,6 +412,45 @@ Every row is an individual normative requirement. The ID is permanent; changing 
 | ENT-009 | 9 | Never log secrets. | UNVERIFIED |
 | ENT-010 | 10 | Entrypoint never mutates Store/XDP. | UNVERIFIED |
 
+### 3.22 Operations, deployment, release and supply chain
+
+**Scope inspected:** `scripts/install.sh`, `scripts/install_simple.sh`, `scripts/upgrade_qualification.sh`, `scripts/rollback_drill.sh`, `scripts/verify_release.sh`, `scripts/verify_feature_pack.sh`, `.github/workflows/release.yml`, `Cargo.toml`, `docker/Dockerfile`, `Containerfile`, `deploy/systemd/ramshield.service`, `deploy/k8s/daemonset.yaml`, `deploy/k8s/rbac.yaml`, `deploy/k8s/networkpolicy.yaml`, and `deploy/k8s/configmap-node.yaml`.
+
+These operational requirements extend the 22 existing module/runtime/system specifications. They are assigned here because the repository contains deployment, release and automation code that can invalidate otherwise-correct runtime guarantees.
+
+| ID | Source area | Normative statement | Initial status |
+|---|---|---|---|
+| OPS-001 | Release identity | A production release has one canonical semantic version shared by Cargo, tags, Debian metadata, container tags, manifests and installer artifact names. | UNVERIFIED |
+| OPS-002 | Release artifacts | Production binary archives are checksum-verified and cryptographically signed against an expected workflow identity before installation. | UNVERIFIED |
+| OPS-003 | Baseline configuration | A security-sensitive baseline config distributed separately from signed binaries is independently authenticated by signature or a pinned digest bound to the release. | VIOLATED — release workflow publishes the config asset without signing it; primary installer explicitly notes it is outside archive checksum/Sigstore verification. |
+| OPS-004 | Quick-start installer | Every installer path requires an explicitly pinned release and verifies artifact checksum/signature before extracting or installing; no implicit latest-release install is allowed for privileged production installation. | VIOLATED — `install_simple.sh` resolves latest release (with fallback) and downloads the archive without checksum or signature verification. |
+| OPS-005 | Rollback installer | Rollback uses the same artifact-authenticity policy as forward installation; a checksum downloaded from the same origin is not treated as an independent signature. | VIOLATED — `rollback_drill.sh` verifies only the downloaded checksum sidecar. |
+| OPS-006 | Container images | All builder, runtime, init and sidecar images are pinned by immutable digest or an equivalently enforced immutable provenance reference; mutable tags alone are insufficient. | VIOLATED — Docker/Containerfile and Kubernetes init/container images use tags rather than immutable digests. |
+| OPS-007 | CI supply chain | Third-party GitHub Actions are pinned to immutable commit SHAs or controlled through an equivalent centrally enforced policy. | VIOLATED — release workflow references actions by movable version tags (for example `@v4`, `@v2`, `@v3.8.1`). |
+| OPS-008 | Build toolchain | Rust toolchain, cross-linkers, BPF toolchain and downloaded build tools have explicit versions and verified provenance/integrity. | UNVERIFIED |
+| OPS-009 | Feature graph | Default, full, xdp, mesh and bgp feature combinations have documented capability boundaries; release claims match the exact compiled feature set and actual runtime wiring. | UNVERIFIED |
+| OPS-010 | Release build | Release binaries are built from the tagged source with locked dependencies and the same feature set that the installer/runtime contract expects. | UNVERIFIED |
+| OPS-011 | Release provenance | Every published binary has an SBOM and build provenance tied to the exact source revision and build workflow. | UNVERIFIED |
+| OPS-012 | Systemd privilege | The service runs as a dedicated non-root identity with only the capabilities and filesystem write paths required by enabled features. | UNVERIFIED |
+| OPS-013 | Capability parity | Installer-generated systemd units, checked-in systemd units, Docker runtime guidance and Kubernetes security contexts grant compatible, least-privilege capabilities for the selected deployment mode. | UNVERIFIED |
+| OPS-014 | WAL persistence | Production deployment mounts WAL/checkpoint storage persistently with correct ownership, permissions and crash-durability semantics; ephemeral storage is never silently presented as durable. | UNVERIFIED |
+| OPS-015 | Secret delivery | IPC keys, dashboard credentials and other secrets are delivered through protected secret mechanisms, not ConfigMaps, image layers, command arguments or logs. | UNVERIFIED |
+| OPS-016 | Kubernetes control plane | Privileged IPC is restricted to explicitly authorized in-cluster clients; dashboard exposure is separately controlled and documented. | UNVERIFIED |
+| OPS-017 | Kubernetes readiness | Liveness and readiness probes reflect actual daemon lifecycle and protection readiness, not merely process existence or a listener bound before recovery. | UNVERIFIED |
+| OPS-018 | Host-path ownership | Any privileged initContainer that changes hostPath ownership is restricted to the exact RamShield state directory, bounded in work, and cannot traverse unrelated host data. | UNVERIFIED |
+| OPS-019 | Ansible idempotence | Re-running deployment/qualification playbooks converges to the same intended state without duplicate rules, destructive resets or hidden host-wide side effects. | UNVERIFIED |
+| OPS-020 | Deployment parity | ConfigMaps, systemd units, container entrypoints, Ansible variables and installer-generated configuration agree on ports, paths, feature modes, resource limits and security prerequisites. | UNVERIFIED |
+| OPS-021 | Installer transaction | Installer stages and validates artifacts before replacing a live binary; failure preserves the previous working binary/config/state or has a documented rollback path. | UNVERIFIED |
+| OPS-022 | Temporary paths | Installer/daemon use of temporary directories is compatible with systemd `PrivateTmp`; authoritative WAL or recovery data never depends on a private ephemeral /tmp path. | UNVERIFIED |
+| OPS-023 | Installer secret hygiene | Generated credentials are high-entropy, unique, written with restrictive permissions and never emitted to logs, process arguments or CI output. | UNVERIFIED |
+| OPS-024 | Script safety | Operational scripts validate arguments, quote paths, bound network/process waits, scope destructive operations, preserve failure evidence and clean up only resources they created. | UNVERIFIED |
+| OPS-025 | Upgrade/rollback compatibility | Qualification demonstrates old-to-new and new-to-old recovery against real persisted WAL/snapshot state, including schema/ABI migration and failure interruption. | UNVERIFIED |
+| OPS-026 | CI coverage | Required CI executes formatting, lint, workspace tests, feature matrix, BPF build/verifier, ABI checks and relevant integration gates on the exact candidate SHA. | UNVERIFIED |
+| OPS-027 | Gate semantics | A skipped, cancelled, unavailable or non-applicable gate is not silently treated as a passing gate; release promotion requires explicit successful evidence. | UNVERIFIED |
+| OPS-028 | Config deployment | Every shipped config is parsed and validated by the exact target binary/version; unknown/security-sensitive fields cannot silently fall back to defaults. | UNVERIFIED |
+| OPS-029 | Release sidecars | Checksums, signatures, certificates, SBOM and provenance are published atomically and refer to the same exact release artifacts. | UNVERIFIED |
+| OPS-030 | Package consistency | Debian/package metadata, service unit, config paths, binary paths, user/group ownership and upgrade scripts agree with the release version and installation layout. | UNVERIFIED |
+
 ## 4. Confirmed findings on the code baseline
 
 These are source findings already identified during review of the exact code baseline `33839b48feadeef663062736a1200b0a6c149851`. They are intentionally narrow; this is not a claim that the rest of the catalogue has been verified.
@@ -493,7 +532,7 @@ A conformance review must populate the following fields for every ID; do not mar
 7. A branch-wide audit must enumerate all changed source/config/build/BPF/deployment files and all call paths affected by each changed invariant.
 8. Tests are evidence only for the behavior they actually assert; helper tests do not establish production caller semantics.
 9. The baseline SHA must be updated whenever the catalogue is revalidated against a new source head.
-10. The catalogue is not complete with respect to implementation until all 265 local statements and 12 system-wide groups have evidence records and explicit statuses.
+10. The catalogue is not complete with respect to implementation until all 265 module-local statements, 30 operational statements and 12 system-wide groups have evidence records and explicit statuses.
 
 ## 8. Reference documents
 
