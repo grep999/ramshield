@@ -265,7 +265,18 @@ Rule: a file is COMPLETE only when every implementation line was read. Resume at
 | B2-8 mesh full-sync digest vs recovery frames | `crates/ramshield-mesh/src/transport.rs` canonical_snapshot_digest/complete_recovery | — | CLOSED (F-037 digest projects blocks+unblocks only) |
 | B2-9 mapped addr affects IP blocks | `crates/ramshield-enforcement/src/xdp.rs` + storage | — | CLOSED (canonical_ip at enforce_inner entry; test) |
 | B2-10 IPv6 subnet index exhaustion blind spot | `storage/store/subnets.rs` update_subnet_index; MAX_SUBNET_INDEX_KEYS | — | CLOSED (ceiling refusal counted in subnet_index_ceiling_hits; test) |
-| B2-11 forecaster flush count as RPS | `forecasting/src/forecaster.rs` tick_hw:106; storage record_flush | forecaster.rs:106 | OPEN — events_last_second is the batch count (detection rate contract, see empty_flushes_do_not_distort_rate_window); fix RPS derivation in forecaster, not record_flush |
+| B2-11 forecaster flush count as RPS | — | — | RETRACTED by reporter (flush_batch passes rate = total_events×1e9/window_ns) |
 | B2-12 SYN meters no expiry | `src/engine/synproxy.rs` render_ruleset | — | CLOSED (meters get timeout 60s; fixture updated) |
 | B2-13 webhook I/O no timeout | `src/engine/upstream.rs` post_webhook | — | FIXED (F-026 timeout 5s) |
 | B2-14 RTBH unnegotiated MP-BGP AFI | `crates/ramshield-bgp/src/rtbh.rs` announce_rtbh; session send_open | — | CLOSED (announce uses legacy NLRI field; test) |
+| B2-15 k8s node-guard WAL volume not writable | `deploy/k8s/daemonset.yaml` hostPath /var/lib/ramshield; Containerfile.node-guard chown | — | OPEN (Critical, deployment) — provision host dir UID/GID 65532 or fsGroup/initContainer |
+| B2-16 storage reverse-index lock-order inversion | `storage/store/subnets.rs` subnet_member_count_windowed vs remove/evict_batch | subnets.rs:109 | OPEN (High; daemon-runtime downgraded — remove() only at startup replay) — snapshot members, release index guard before inner lookup |
+| B2-17 discovery replay not idempotent across restarts | `crates/ramshield-discovery/src/lib.rs` record_completed_window; recorded_windows runtime-only | — | OPEN (High) — persist training watermark with profiles |
+| B2-18 FlowSpec encoder accepts unencodable operand widths | `crates/ramshield-bgp/src/flowspec.rs` FlowOperator::operand_len/encode; FlowSpecNLRI::encode | — | OPEN (High) — reject widths ∉ {1,2,4,8} before encode |
+| B2-19 XDP reconcile loses finite TTL for mapped IPv6 | `crates/ramshield-enforcement/src/xdp.rs` reconcile canonical key→plain v4 TTL lookup | — | OPEN (Medium) — canonicalize TTL map keys with same fn |
+| B2-20 forecasting consumes stale samples during idle | `forecasting/src/forecaster.rs` tick_hw; storage record_flush only on non-empty flush | — | OPEN (Medium) — publish zero-rate/freshness on idle windows |
+| B2-21 forecasting bypasses mitigation admission | `forecasting/src/forecaster.rs` preemptive_block; enforcement admit_mitigation | — | OPEN (High) — route forecast blocks through admission/dedup |
+| B2-22 subnet detection consumes evidence when no block accepted | `crates/ramshield-detection/src/subnet_scan.rs` reset_subnet_window outside accept branch | — | OPEN (High) — reset only after accepted enforcement |
+| B2-23 startup mistakes pruned WAL for complete history | `ramwal` retention vs `storage` oldest_lsn; `engine/boot.rs` boot_pipeline | — | OPEN (Critical) — recompute oldest retained LSN after retention |
+| B2-24 expired WAL re-block resurrects older snapshot block | `storage` recovery final fold; snapshot-seeded Store record not cleaned | — | OPEN (Critical) — expired final-fold entries remove snapshot record |
+| B2-25 IP block journalled before fallible capacity check | `enforcement/service/enforce.rs` enforce_inner WAL append before commit_block_state | — | OPEN (High) — preflight Store mutation before WAL, or abort protocol |
