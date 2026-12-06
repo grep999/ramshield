@@ -220,6 +220,12 @@ pub struct IpRecord {
     /// Last completed 1-second bucket timestamp (ns).
     #[serde(default)]
     pub last_bucket_ns: u64,
+    /// RS-AUD-001: timestamp of the previous flush for THIS ip, advanced on
+    /// every flush. The bucket accumulator must integrate over the interval
+    /// since the preceding flush, not since the bucket start (which only
+    /// advances on accept and makes sub-second flushes overlap).
+    #[serde(default)]
+    pub last_flush_ns: u64,
     /// Adaptive sample count (full u64 — storage keeps legacy u8 sample_count).
     #[serde(default)]
     pub adaptive_sample_count: u64,

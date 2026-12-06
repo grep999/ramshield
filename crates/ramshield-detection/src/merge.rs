@@ -53,6 +53,7 @@ impl DetectionEngine {
                 block_state: BlockState::Clean,
                 variance: 0.1,
                 last_bucket_ns: 0,
+                last_flush_ns: 0,
                 adaptive_sample_count: 0,
                 recovery_count: 0,
                 bucket_accum_pps: 0.0,
@@ -94,7 +95,10 @@ impl DetectionEngine {
                 // instead of summing sub-second rates. Four 250 ms flushes at
                 // 100 RPS used to reach the tracker as 400 RPS.
                 rec.bucket_accum_pps =
-                    accumulate_bucket(rec.bucket_accum_pps, inst_rps, rec.last_bucket_ns, now);
+                    accumulate_bucket(rec.bucket_accum_pps, inst_rps, rec.last_flush_ns, now);
+                // RS-AUD-001: advance the per-flush clock on EVERY flush, not
+                // only on bucket accept, so the next interval is non-overlapping.
+                rec.last_flush_ns = now;
                 let bucket_ready = rec.last_bucket_ns == 0
                     || now.saturating_sub(rec.last_bucket_ns) >= 1_000_000_000;
 

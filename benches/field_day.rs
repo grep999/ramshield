@@ -424,6 +424,7 @@ fn storage_get_all_blocked_ips_10k(n: usize) -> f64 {
             },
             variance: 0.1,
             last_bucket_ns: 0,
+            last_flush_ns: 0,
             adaptive_sample_count: 0,
             recovery_count: 0,
             bucket_accum_pps: 0.0,

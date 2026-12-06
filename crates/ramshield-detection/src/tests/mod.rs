@@ -2094,4 +2094,51 @@ fn pre_aggs_flush_clock_is_monotonic() {
     assert!(eng.pre_aggs_needs_flush_due_to_timeout(0));
 }
 
+/// RS-AUD-001: sub-second flushes must integrate over non-overlapping
+/// intervals. The seed flush is consumed by the tracker (first sample is
+/// bucket-ready); the 3 x 250 ms flushes at 100 RPS then accumulate to 75,
+/// not 150 (the old code re-added inst_rps x time-since-bucket-start on
+/// every flush: 25+50+75).
+#[test]
+fn subsecond_flushes_accumulate_nonoverlapping_intervals() {
+    let cfg = Config::default().into_handle();
+    let store = Arc::new(Store::new(16));
+    let metrics = Arc::new(Metrics::new());
+    let (etx, _erx) = mpsc::channel(64);
+    let eng = DetectionEngine::try_new(
+        store.clone(),
+        cfg,
+        etx,
+        metrics,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("detection try_new");
+    let det = Config::default().detection;
+    let ip: IpAddr = "203.0.113.5".parse().unwrap();
+    let t0 = 5_000_000_000_000u64;
+    for i in 0..4u64 {
+        let a = IpAgg {
+            count: 25, // 25 events / 250 ms = 100 RPS
+            ..IpAgg::default()
+        };
+        eng.merge_record(
+            ip,
+            &a,
+            &det,
+            512 << 20,
+            t0 + i * 250_000_000,
+            None,
+            250_000_000,
+        );
+    }
+    let accum = match store.get(&ip).unwrap() {
+        Value::IpRecord(r) => r.bucket_accum_pps,
+        _ => panic!("expected IpRecord"),
+    };
+    assert!(
+        (accum - 75.0).abs() < 1.0,
+        "sub-second flushes must not overlap: accum={accum}"
+    );
+}
+
 mod macro_replay;
