@@ -534,7 +534,7 @@ A conformance review must populate the following fields for every ID; do not mar
 
 ## 7. Completeness and maintenance rules
 
-1. The 22 invariant-bearing documents remain the domain-level specifications; this catalogue is their stable-ID and single-register layer.
+1. The 23 invariant-bearing documents remain the domain-level specifications; this catalogue is their stable-ID and single-register layer.
 2. Current inventory contains **265 module-local invariant statements**, **12 system-wide invariant groups**, and **15 cross-module transition contracts**.
 3. Every new invariant receives a never-reused ID and is added to both this catalogue and its owning module document.
 4. Splitting an invariant creates child IDs and marks the parent as superseded; deleting/weakening an invariant requires an explicit rationale and compatibility review.
