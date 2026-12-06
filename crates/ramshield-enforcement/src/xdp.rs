@@ -734,6 +734,15 @@ impl XdpApplier for AyaXdpApplier {
         expected_ttl: &std::collections::HashMap<IpAddr, Option<u64>>,
         expected_cidr_ttl: &std::collections::HashMap<IpNetwork, Option<u64>>,
     ) -> Result<ReconciliationState, EnforcementError> {
+        // B2-19: the dataplane keys are canonical (a mapped ::ffff:a.b.c.d is
+        // stored as plain v4), but expected_ttl is keyed by the ORIGINAL IpAddr
+        // the enforcement actor saw — which may still be mapped. Canonicalize
+        // the TTL keys with the same function so a finite-TTL mapped block is
+        // not re-inserted as PERMANENT (0) after a reconcile.
+        let expected_ttl: std::collections::HashMap<IpAddr, Option<u64>> = expected_ttl
+            .iter()
+            .map(|(k, v)| (canonical_ip(*k), *v))
+            .collect();
         // IPv6 plan Task 3: the two maps are reconciled independently — each
         // drains its stale keys against its family's expected set only. The
         // old single-map sweep would have deleted every live v6 key when the
