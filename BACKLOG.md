@@ -262,10 +262,10 @@ Rule: a file is COMPLETE only when every implementation line was read. Resume at
 | B2-5 legacy baseline defeats adaptive freeze | `crates/ramshield-detection/src/merge.rs` merge_record:~200 | merge.rs:200 | OPEN — gate legacy update on adaptive_blocked |
 | B2-6 mitigation clock domain | — | — | RETRACTED by reporter |
 | B2-7 mesh gc_tombstones bypasses barrier | `crates/ramshield-mesh/src/aworset.rs` gc_tombstones; maintenance | — | CLOSED (gc takes snapshot_barrier.read + mutation_lock; test) |
-| B2-8 mesh full-sync digest vs recovery frames | `crates/ramshield-mesh/src/transport.rs` canonical_snapshot_digest/complete_recovery | transport.rs digest | OPEN — align wire/digest/reconstruction |
+| B2-8 mesh full-sync digest vs recovery frames | `crates/ramshield-mesh/src/transport.rs` canonical_snapshot_digest/complete_recovery | — | CLOSED (F-037 digest projects blocks+unblocks only) |
 | B2-9 mapped addr affects IP blocks | `crates/ramshield-enforcement/src/xdp.rs` + storage | xdp.rs canonical | OPEN — same canonicalization for IpAddr keys |
 | B2-10 IPv6 subnet index exhaustion blind spot | `storage/store/subnets.rs` update_subnet_index; MAX_SUBNET_INDEX_KEYS | subnets.rs:138 | OPEN — aging/eviction or fail-safe |
 | B2-11 forecaster flush count as RPS | `forecasting/src/forecaster.rs` tick_hw:106; storage record_flush | forecaster.rs:106 | OPEN — derive rate from elapsed window |
 | B2-12 SYN meters no expiry | `src/engine/synproxy.rs` render_ruleset | synproxy.rs render | OPEN — add meter timeout + capacity |
 | B2-13 webhook I/O no timeout | `src/engine/upstream.rs` post_webhook | — | FIXED (F-026 timeout 5s) |
-| B2-14 RTBH unnegotiated MP-BGP AFI | `crates/ramshield-bgp/src/rtbh.rs` announce_rtbh; session send_open | rtbh.rs:52 | OPEN — legacy NLRI field or negotiate AFI1/SAFI1 |
+| B2-14 RTBH unnegotiated MP-BGP AFI | `crates/ramshield-bgp/src/rtbh.rs` announce_rtbh; session send_open | — | CLOSED (announce uses legacy NLRI field; test) |

@@ -2,7 +2,7 @@ use crate::Result;
 use crate::attributes::communities::{BLACKHOLE, NO_EXPORT};
 use crate::attributes::encode_community;
 use crate::attributes::{
-    MpReachNlri, PathAttr, PathAttrFlags, PathAttrType, as_path_attr, encode_attrs, origin_attr,
+    PathAttr, PathAttrFlags, PathAttrType, as_path_attr, encode_attrs, origin_attr,
 };
 
 /// RFC 7999 Blackhole Community
@@ -70,33 +70,18 @@ pub fn announce_rtbh(ip: &str, local_asn: u16, peer_asn: u16) -> Result<Vec<u8>>
         attr_type: PathAttrType::Community,
         value: [bh.as_slice(), ne.as_slice()].concat(),
     };
-    // RFC 7999: RTBH uses IPv4 unicast SAFI (1) with a /32 prefix.
-    // NLRI encoding: prefix_len(1) | prefix_bytes(ceil(prefix_len/8))
-    let mp_reach = MpReachNlri {
-        afi: 1,                       // IPv4
-        safi: 1,                      // RFC 7999 RTBH uses IPv4 unicast SAFI
-        next_hop: vec![192, 0, 2, 1], // RFC 7999 §3 discard next-hop
-        nlri: {
-            let mut nlri = vec![32u8]; // /32 prefix length
-            nlri.extend_from_slice(&v4.octets());
-            nlri
-        },
-    }
-    .try_encode()?;
-    let mp_reach_attr = PathAttr {
-        flags: PathAttrFlags {
-            optional: true,
-            transitive: false, // RFC 4760 §3: MP_REACH_NLRI is optional non-transitive
-            partial: false,
-            extended_len: false,
-        },
-        attr_type: PathAttrType::MpReachNlri,
-        value: mp_reach,
-    };
-
-    let path_attrs = encode_attrs(&[origin, as_path, communities_attr, mp_reach_attr])?;
-    // marker(16) + length(2) + type(1) + withdrawn_len(2) + attr_len(2) + attrs
-    let total = 23usize + path_attrs.len();
+    // B2-14: RTBH is IPv4 unicast (AFI 1 / SAFI 1), the default address
+    // family — it MUST travel in the legacy UPDATE NLRI field, not
+    // MP_REACH_NLRI. send_open() advertises only AFI 1 / SAFI 133 (FlowSpec),
+    // so a conforming peer would reject/ignore an MP_REACH for an
+    // unadvertised SAFI. The withdraw path already uses the legacy Withdrawn
+    // Routes field; announce now mirrors it (legacy NLRI field).
+    let path_attrs = encode_attrs(&[origin, as_path, communities_attr])?;
+    let mut nlri = Vec::with_capacity(5);
+    nlri.push(32u8); // /32 prefix length
+    nlri.extend_from_slice(&v4.octets());
+    // marker(16) + length(2) + type(1) + withdrawn_len(2) + attr_len(2) + attrs + nlri
+    let total = 23usize + path_attrs.len() + nlri.len();
     let length = u16::try_from(total)
         .map_err(|_| crate::BgpError::Session(format!("RTBH UPDATE too large: {total}")))?;
     if length > 4096 {
@@ -111,6 +96,7 @@ pub fn announce_rtbh(ip: &str, local_asn: u16, peer_asn: u16) -> Result<Vec<u8>>
     buf.extend_from_slice(&0u16.to_be_bytes()); // withdrawn routes
     buf.extend_from_slice(&crate::len_u16(path_attrs.len(), "RTBH path attributes")?.to_be_bytes());
     buf.extend_from_slice(&path_attrs);
+    buf.extend_from_slice(&nlri); // legacy NLRI field
     Ok(buf)
 }
 
@@ -189,5 +175,21 @@ mod tests {
     fn announce_and_withdraw_reject_ipv6() {
         assert!(announce_rtbh("2001:db8::1", 1, 2).is_err());
         assert!(withdraw_rtbh("2001:db8::1", 1, 2).is_err());
+    }
+
+    #[test]
+    fn announce_rtbh_uses_legacy_nlri_field() {
+        // B2-14: RTBH is IPv4 unicast (default AFI 1 / SAFI 1) and must NOT
+        // be wrapped in MP_REACH_NLRI (send_open advertises only SAFI 133).
+        let buf = announce_rtbh("192.0.2.1", 65001, 65002).unwrap();
+        assert_eq!(buf[18], 2, "UPDATE type");
+        assert_eq!(buf[19..21], (0u16).to_be_bytes(), "withdrawn routes len 0");
+        let attr_len = u16::from_be_bytes([buf[21], buf[22]]) as usize;
+        assert_eq!(attr_len, buf.len() - 23 - 5, "attr_len covers attrs only");
+        assert_eq!(
+            &buf[buf.len() - 5..],
+            &[32, 192, 0, 2, 1],
+            "legacy NLRI /32"
+        );
     }
 }

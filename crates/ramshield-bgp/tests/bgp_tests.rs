@@ -186,7 +186,8 @@ fn test_rtbh_announce() {
     let withdrawn = u16::from_be_bytes([update[19], update[20]]);
     assert_eq!(withdrawn, 0, "no withdrawn routes");
     let attr_len = u16::from_be_bytes([update[21], update[22]]) as usize;
-    assert_eq!(attr_len, update.len() - 23, "path attr length matches");
+    // B2-14: legacy NLRI field carries the /32 after the path attributes.
+    assert_eq!(attr_len, update.len() - 23 - 5, "path attr length matches");
     let mut offset = 23;
     let end = 23 + attr_len;
     let mut codes = Vec::new();
@@ -198,10 +199,10 @@ fn test_rtbh_announce() {
     assert_eq!(offset, end, "attributes end exactly at total length");
     assert!(codes.contains(&1), "ORIGIN is well-known mandatory");
     assert!(codes.contains(&2), "AS_PATH is well-known mandatory");
-    // /32 prefix present in MP_REACH_NLRI
-    assert!(update.windows(4).any(|w| w == [198, 51, 100, 1]));
-    // RFC 7999 discard next-hop, not the unspecified 0.0.0.0.
-    assert!(update.windows(4).any(|w| w == [192, 0, 2, 1]));
+    // /32 prefix in the legacy NLRI field (not MP_REACH).
+    assert_eq!(&update[end..], &[32, 198, 51, 100, 1], "legacy NLRI /32");
+    // No MP_REACH (type 14) attribute — RTBH is IPv4 unicast default AFI.
+    assert!(!codes.contains(&14), "no MP_REACH for RTBH");
     // IPv6 rejected
     assert!(announce_rtbh("2001:db8::1", 65001, 65002).is_err());
 }
