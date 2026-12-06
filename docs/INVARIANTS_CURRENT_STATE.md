@@ -125,3 +125,21 @@ The invariant system is complete only when:
 6. Every `VIOLATED` invariant has a finding and remediation reference.
 7. Every `UNVERIFIED` invariant has a concrete verification task.
 8. Build features and production runtime wiring are distinguished from workspace crate presence.
+
+
+## 8. Canonical catalogue and branch-specific findings (2026-12-06)
+
+The stable-ID catalogue is [INVARIANTS_CATALOG.md](INVARIANTS_CATALOG.md). It consolidates the 22 invariant-bearing domain documents into 265 module-local statements, 12 system-wide invariant groups and 15 cross-module transition contracts. The catalogue assigns stable IDs and sets an initial status per invariant; the original module documents remain the normative domain specifications.
+
+**Important baseline distinction:** this catalogue branch was created from `audit/report-2026-12-06` at report commit `deba9cbf31582ead2f4b68c407af813c752be731`. The report commit adds documentation only; the Rust/BPF code under review is based on `33839b48feadeef663062736a1200b0a6c149851`. This is a feature/audit branch, not a claim that `master` has moved from `9969832673f633d451640f2b3c989dd7cb3026a4`.
+
+### Confirmed violations requiring remediation
+
+- `DET-008`, `CGN-001`, `CGN-003`: the current IPv6 SHM key family-marker XOR does not mathematically guarantee a disjoint IPv4/IPv6 key namespace. The existing tests do not establish cross-family separation.
+- `ENF-016`, `ENF-017`, `XDP-006`, `XDP-008`: reconciliation converts map-enumeration failure to zero occupancy using `.unwrap_or(0)`, conflating observation failure with an empty map and corrupting the counter truth contract.
+
+These are source findings, not inherited carry-forward hypotheses. They are marked `VIOLATED` in the canonical catalogue. Other catalogue entries remain `UNVERIFIED` until reviewed individually on the exact code baseline.
+
+### Catalogue verification boundary
+
+The catalogue is an exhaustive consolidation of the currently written invariant statements, not yet an exhaustive source audit. The 265 local statements and 12 system groups still require individual source, call-path, failure-mode and test evidence. The 15 flow contracts require integration-level proof. No workspace-wide conformance or zero-violation claim is made.
