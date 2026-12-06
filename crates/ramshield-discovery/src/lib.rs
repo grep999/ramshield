@@ -232,6 +232,10 @@ struct PersistedState {
     accepted: u64,
     too_old: u64,
     service_profiles: Option<Vec<u8>>, // serialized MetricProfileStore
+    /// B2-17: persisted dedup ledger so a completed window replayed after a
+    /// restart is not trained twice. Older on-disk states default to empty.
+    #[serde(default)]
+    recorded_windows: Option<Vec<u8>>, // serialized BTreeMap<u64, BTreeSet<(ServiceId, TrafficDirection)>>
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -362,6 +366,7 @@ impl Discovery {
                 accepted: 0,
                 too_old: 0,
                 service_profiles: None,
+                recorded_windows: None,
             }
         };
         // Rehydrate service profiles stored on disk (if any).
@@ -376,7 +381,15 @@ impl Discovery {
                 None => BTreeMap::new(),
             };
         let recorded_windows: BTreeMap<u64, BTreeSet<(ServiceId, TrafficDirection)>> =
-            BTreeMap::new();
+            match &state.recorded_windows {
+                Some(bytes) => serde_json::from_slice(bytes).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("corrupt recorded windows: {e}"),
+                    )
+                })?,
+                None => BTreeMap::new(),
+            };
         Ok(Self {
             config,
             state,
@@ -625,6 +638,11 @@ impl Discovery {
         let mut state = self.state.clone();
         state.service_profiles = Some(
             serde_json::to_vec(&self.service_profiles)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+        );
+        // B2-17: persist the dedup ledger alongside the profiles.
+        state.recorded_windows = Some(
+            serde_json::to_vec(&self.recorded_windows)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
         );
         let bytes = serde_json::to_vec(&state)
@@ -1584,7 +1602,7 @@ mod tests {
     }
 
     #[test]
-    fn recorded_windows_reopens_with_empty_runtime_dedup() {
+    fn recorded_windows_reopen_persisted_dedup() {
         let p = path();
         let config = DiscoveryConfig::default();
         {
@@ -1593,13 +1611,17 @@ mod tests {
             d.flush().unwrap();
             assert_eq!(total_recorded(&d), 1);
         }
-        // Reopen: runtime-only idempotency state must be empty...
+        // B2-17: the dedup ledger persists, so a replayed window is not
+        // trained twice after a restart.
         let d2 = Discovery::open(&p, config).unwrap();
-        assert_eq!(total_recorded(&d2), 0);
-        // ...but the persisted profile state must survive.
+        assert_eq!(
+            total_recorded(&d2),
+            1,
+            "dedup ledger must survive reopen (B2-17)"
+        );
         assert!(
             assessment_count(&d2, 1, TrafficDirection::Ingress, 100) > 0,
-            "profile must persist across reopen even though dedup state resets"
+            "profile must persist across reopen"
         );
         let _ = fs::remove_file(p);
     }
@@ -1615,6 +1637,7 @@ mod tests {
             accepted: 0,
             too_old: 0,
             service_profiles: None,
+            recorded_windows: None,
         })
         .unwrap();
         std::fs::write(&path, &state).unwrap();
