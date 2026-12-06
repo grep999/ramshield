@@ -191,6 +191,10 @@ impl Store {
                         )
                         .is_err()
                     {
+                        // B2-10: surface the blind spot (full index refuses new
+                        // subnets) instead of dropping the key silently.
+                        self.subnet_index_ceiling_hits
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         return;
                     }
                     v.insert(std::collections::HashSet::with_hasher(
@@ -266,6 +270,40 @@ mod window_tests {
                 .subnet_table_counter()
                 .load(std::sync::atomic::Ordering::Relaxed),
             Store::MAX_SUBNET_TABLE_KEYS
+        );
+    }
+
+    /// B2-10: reaching the subnet-index cardinality ceiling refuses new keys
+    /// (fail-safe) but must surface the blind spot, not drop it silently.
+    #[test]
+    fn subnet_index_ceiling_is_surfaced_not_silent() {
+        let store = Store::new(4);
+        for i in 0..Store::MAX_SUBNET_INDEX_KEYS as u128 {
+            store.update_subnet_index(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0001u32)),
+                Some(i + 1),
+                false,
+            );
+        }
+        assert_eq!(
+            store
+                .subnet_index_len
+                .load(std::sync::atomic::Ordering::Relaxed),
+            Store::MAX_SUBNET_INDEX_KEYS,
+            "index must be full at the ceiling"
+        );
+        // One more distinct key is refused and counted.
+        store.update_subnet_index(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0002u32)),
+            Some(Store::MAX_SUBNET_INDEX_KEYS as u128 + 1),
+            false,
+        );
+        assert_eq!(
+            store
+                .subnet_index_ceiling_hits
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the refused key must be counted, not dropped silently"
         );
     }
 }

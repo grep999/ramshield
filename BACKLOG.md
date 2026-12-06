@@ -264,7 +264,7 @@ Rule: a file is COMPLETE only when every implementation line was read. Resume at
 | B2-7 mesh gc_tombstones bypasses barrier | `crates/ramshield-mesh/src/aworset.rs` gc_tombstones; maintenance | — | CLOSED (gc takes snapshot_barrier.read + mutation_lock; test) |
 | B2-8 mesh full-sync digest vs recovery frames | `crates/ramshield-mesh/src/transport.rs` canonical_snapshot_digest/complete_recovery | — | CLOSED (F-037 digest projects blocks+unblocks only) |
 | B2-9 mapped addr affects IP blocks | `crates/ramshield-enforcement/src/xdp.rs` + storage | — | CLOSED (canonical_ip at enforce_inner entry; test) |
-| B2-10 IPv6 subnet index exhaustion blind spot | `storage/store/subnets.rs` update_subnet_index; MAX_SUBNET_INDEX_KEYS | subnets.rs:138 | OPEN — aging/eviction or fail-safe |
+| B2-10 IPv6 subnet index exhaustion blind spot | `storage/store/subnets.rs` update_subnet_index; MAX_SUBNET_INDEX_KEYS | — | CLOSED (ceiling refusal counted in subnet_index_ceiling_hits; test) |
 | B2-11 forecaster flush count as RPS | `forecasting/src/forecaster.rs` tick_hw:106; storage record_flush | forecaster.rs:106 | OPEN — events_last_second is the batch count (detection rate contract, see empty_flushes_do_not_distort_rate_window); fix RPS derivation in forecaster, not record_flush |
 | B2-12 SYN meters no expiry | `src/engine/synproxy.rs` render_ruleset | — | CLOSED (meters get timeout 60s; fixture updated) |
 | B2-13 webhook I/O no timeout | `src/engine/upstream.rs` post_webhook | — | FIXED (F-026 timeout 5s) |

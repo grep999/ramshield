@@ -108,6 +108,11 @@ pub struct Store {
     /// F-19: exact key count for the cardinality ceiling (the DashMap len()
     /// scan cannot be called while holding a shard lock).
     subnet_index_len: Arc<AtomicUsize>,
+    /// B2-10: count of subnet-index insertions refused because the cardinality
+    /// ceiling was reached. The refusal is the fail-safe (detection keeps
+    /// running), but a full index is a blind spot for new subnets — surface it
+    /// instead of dropping the key silently.
+    pub subnet_index_ceiling_hits: Arc<AtomicU64>,
     /// Hard admission ceiling for the subnet aggregate table (F-021).
     subnet_table_len: Arc<AtomicUsize>,
     /// P0 index: currently-blocked IPs. Maintained during insert/remove/evict
@@ -171,6 +176,7 @@ impl Store {
                 32,
             )),
             subnet_index_len: Arc::new(AtomicUsize::new(0)),
+            subnet_index_ceiling_hits: Arc::new(AtomicU64::new(0)),
             subnet_table_len: Arc::new(AtomicUsize::new(0)),
             blocked_set: Arc::new(DashSet::with_hasher_and_shard_amount(
                 ahash::RandomState::new(),
