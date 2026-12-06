@@ -412,7 +412,7 @@ Every row is an individual normative requirement. The ID is permanent; changing 
 | ENT-009 | 9 | Never log secrets. | UNVERIFIED |
 | ENT-010 | 10 | Entrypoint never mutates Store/XDP. | UNVERIFIED |
 
-### 3.23 Operations, deployment, release and supply chain
+### 3.22 Operations, deployment, release and supply chain
 
 **Scope inspected:** `scripts/install.sh`, `scripts/install_simple.sh`, `scripts/upgrade_qualification.sh`, `scripts/rollback_drill.sh`, `scripts/verify_release.sh`, `scripts/verify_feature_pack.sh`, `.github/workflows/release.yml`, `Cargo.toml`, `docker/Dockerfile`, `Containerfile`, `deploy/systemd/ramshield.service`, `deploy/k8s/daemonset.yaml`, `deploy/k8s/rbac.yaml`, `deploy/k8s/networkpolicy.yaml`, and `deploy/k8s/configmap-node.yaml`.
 
@@ -451,7 +451,7 @@ These operational requirements extend the 22 existing module/runtime/system spec
 | OPS-029 | Release sidecars | Checksums, signatures, certificates, SBOM and provenance are published atomically and refer to the same exact release artifacts. | VIOLATED — the separately published baseline config has no matching signature/digest sidecar. |
 | OPS-030 | Package consistency | Debian/package metadata, service unit, config paths, binary paths, user/group ownership and upgrade scripts agree with the release version and installation layout. | UNVERIFIED |\n| OPS-031 | Verification scripts | Every committed structural/qualification gate references paths and contracts present on the same baseline; a stale path or contradictory assertion must fail CI review before the script is treated as evidence. | VIOLATED — `verify_feature_pack.sh` references missing `src/engine/waf.rs` and requires `ProtectKernelTunables=false` while the checked-in service sets it to true. |
 
-### 3.22 Root library facade — `src/INVARIANTS.md`
+### 3.23 Root library facade — `src/INVARIANTS.md`
 
 | ID | Source invariant | Normative statement | Initial status |
 |---|---:|---|---|
@@ -470,6 +470,13 @@ These are source findings already identified during review of the exact code bas
 |---|---|---|---|
 | F-INV-001 — cross-family SHM key collision | DET-008, CGN-001, CGN-003 | The IPv6 key path XORs a family marker into the upper 64-bit prefix and then feeds the result to the same 64-bit mixing function as IPv4. An IPv6 prefix can contain the corresponding XORed IPv4 packed value, producing identical mixer input. The tests establish IPv6-side injectivity/nonzero output, not disjointness between families. | Use an identity representation with a proven disjoint namespace or compare full family+prefix identity after hashing. Add adversarial cross-family collision vectors and C/Rust parity tests. |
 | F-INV-002 — XDP occupancy observation error is treated as empty | ENF-016, ENF-017, XDP-006, XDP-008 | Reconciliation assigns map-enumeration results using `.unwrap_or(0)`. An enumeration error is therefore converted to zero residents, violating the contract that map error is not absence and allowing counters to diverge from actual occupancy. | Propagate/retain an explicit unknown/error state; do not overwrite last-known-good counters with zero on failed enumeration. Add injected map-enumeration failure tests. |
+| F-INV-003 — unauthenticated quick-start installation | OPS-004 | `scripts/install_simple.sh` resolves the latest release (or a hard-coded fallback) and downloads the archive without checksum/signature verification before installing it. | Require an explicit version and verify the same signed release archive/identity as the primary installer before extraction. |
+| F-INV-004 — unsigned baseline configuration asset | OPS-003, OPS-029 | `scripts/install.sh` verifies the archive signature but downloads `config.baseline.toml` as a separate asset over HTTPS only; its own comment acknowledges it is outside the archive checksum/Sigstore check. `.github/workflows/release.yml` publishes that config asset without a signature sidecar. | Sign the config asset or bind its digest into a signed release manifest; installer verifies before use. |
+| F-INV-005 — rollback authenticity weaker than forward install | OPS-005 | `scripts/rollback_drill.sh` downloads a checksum sidecar and validates bytes, but does not verify a release signature/provenance. | Reuse the primary installer's Sigstore identity verification for rollback artifacts. |
+| F-INV-006 — mutable container base/init images | OPS-006 | `docker/Dockerfile`, `Containerfile` and `deploy/k8s/daemonset.yaml` refer to base/init/runtime images by tags, not immutable digests. | Pin digests and update them through a controlled dependency process with provenance checks. |
+| F-INV-007 — CI actions are not immutable-pinned | OPS-007 | `.github/workflows/release.yml` uses third-party actions by version tags rather than full commit SHAs. | Pin each action to a reviewed full commit SHA and document update provenance. |
+| F-INV-008 — unverified BPF linker download | OPS-008 | `.github/workflows/release.yml` downloads the bpf-linker release archive over HTTPS and extracts it without validating a published checksum or signature. | Pin the exact artifact digest or verify a signed release attestation before installing the linker. |
+| F-INV-009 — stale feature-pack verification gate | OPS-031 | `scripts/verify_feature_pack.sh` checks for `src/engine/waf.rs`, which is absent from the complete recursive tree at the reviewed SHA, and requires `ProtectKernelTunables=false` while `deploy/systemd/ramshield.service` declares `ProtectKernelTunables=true`. The structural gate therefore fails against this baseline before its later checks. | Update the gate to the actual source layout and intended systemd contract; execute it in CI on the exact candidate SHA. |
 
 ### Previously reported carry-forward findings
 
