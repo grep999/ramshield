@@ -354,11 +354,12 @@ pub struct AyaXdpApplier {
     bpf: Option<Ebpf>,
     iface: String,
     flags: XdpMode,
-    /// F-002: resident key count across BLOCKLIST/BLOCKLIST6. Admission is
-    /// refused at capacity BEFORE the insert, because an LRU insert at
+    /// F-002 (RS-AUD-034): per-family resident key count across BLOCKLIST/BLOCKLIST6.
+    /// Admission is refused at capacity BEFORE the insert, because an LRU insert at
     /// capacity succeeds by evicting a DIFFERENT, still-required block and
     /// the read-back check only proves the new key is present.
-    resident: usize,
+    resident_v4: usize,
+    resident_v6: usize,
 }
 
 /// Precompute the BPF `AUTONOMOUS_CONFIG` slot. The kernel program does no
@@ -412,7 +413,8 @@ impl AyaXdpApplier {
             bpf: None,
             iface: interface.to_string(),
             flags,
-            resident: 0,
+            resident_v4: 0,
+            resident_v6: 0,
         }
     }
 
@@ -687,7 +689,12 @@ impl XdpApplier for AyaXdpApplier {
         let existed = self
             .with_map(xdp_map_for(ip), |m| Ok(m.get(&key, 0).is_ok()))
             .unwrap_or(false);
-        admit_resident(&mut self.resident, existed, blocklist_capacity())?;
+        // RS-AUD-034: per-family resident count — each map enforces its own capacity.
+        let resident_counter = match canonical_ip(ip) {
+            IpAddr::V4(_) => &mut self.resident_v4,
+            IpAddr::V6(_) => &mut self.resident_v6,
+        };
+        admit_resident(resident_counter, existed, blocklist_capacity())?;
         if let Err(e) = self.with_map(xdp_map_for(ip), |m| {
             m.insert(key, value, 0)?;
             // F-06: verify the entry was not silently evicted by LRU.
@@ -699,16 +706,21 @@ impl XdpApplier for AyaXdpApplier {
             }
             Ok(())
         }) {
-            release_resident(&mut self.resident, existed);
+            release_resident(resident_counter, existed);
             return Err(e);
         }
         Ok(())
     }
 
     fn apply_unblock(&mut self, ip: IpAddr, _decision_id: Uuid) -> Result<(), EnforcementError> {
-        let r = self.with_map(xdp_map_for(ip), |m| m.remove(&BlocklistKey::from_ip(ip)));
+        let key = BlocklistKey::from_ip(ip);
+        let r = self.with_map(xdp_map_for(ip), |m| m.remove(&key));
         if r.is_ok() {
-            self.resident = self.resident.saturating_sub(1);
+            // RS-AUD-034: per-family release — decrement the matching family counter.
+            match canonical_ip(ip) {
+                IpAddr::V4(_) => self.resident_v4 = self.resident_v4.saturating_sub(1),
+                IpAddr::V6(_) => self.resident_v6 = self.resident_v6.saturating_sub(1),
+            }
         }
         r
     }

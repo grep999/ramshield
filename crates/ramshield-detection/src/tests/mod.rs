@@ -1991,7 +1991,7 @@ fn threat_samples_are_collected_when_forecasting_enabled() {
     );
 
     // Verify the queue is sorted by threat score descending.
-    let samples: Vec<(IpAddr, f32)> = eng.store.traffic.drain_threat_sample();
+    let samples: Vec<(IpAddr, f32)> = eng.store.traffic.drain_threat_sample(2_000_000_000);
     for w in samples.windows(2) {
         assert!(w[0].1 >= w[1].1, "threat samples must be sorted descending");
     }
@@ -2037,7 +2037,7 @@ fn threat_sample_gate_tracks_worker_lifecycle_not_hot_config() {
     eng.flush_events(&events);
 
     // Drain the queue so the next observation is isolated.
-    let sample_len_1 = eng.store.traffic.drain_threat_sample().len();
+    let sample_len_1 = eng.store.traffic.drain_threat_sample(2_000_000_000).len();
 
     // The engine's startup decision was forecasting enabled, so sample
     // collection was active. Now toggle the mutable config field off — but

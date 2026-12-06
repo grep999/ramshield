@@ -163,17 +163,30 @@ pub(crate) fn scan_segment<R: Read + Seek>(
         // (retention), never a middle record. `first_lsn` distinguishes the
         // two: the first retained record may be > 1, every later one must be
         // exactly prev + 1.
-        if let Some(prev) = *prev_lsn
-            && hdr.lsn.get() != prev.get().saturating_add(1)
-        {
-            return Err(Error::Corruption {
-                segment: segment_id,
-                offset: last_valid,
-                reason: Corruption::LsnViolation {
-                    previous: prev,
-                    current: hdr.lsn,
-                },
-            });
+        if let Some(prev) = *prev_lsn {
+            let next_lsn = prev.get().checked_add(1);
+            if let Some(nls) = next_lsn {
+                if hdr.lsn.get() != nls {
+                    return Err(Error::Corruption {
+                        segment: segment_id,
+                        offset: last_valid,
+                        reason: Corruption::LsnViolation {
+                            previous: prev,
+                            current: hdr.lsn,
+                        },
+                    });
+                }
+            } else {
+                // Overflow: prev was max value, so this is a wrap-around
+                return Err(Error::Corruption {
+                    segment: segment_id,
+                    offset: last_valid,
+                    reason: Corruption::LsnViolation {
+                        previous: prev,
+                        current: hdr.lsn,
+                    },
+                });
+            }
         }
         *prev_lsn = Some(hdr.lsn);
 
@@ -396,17 +409,17 @@ pub fn scan_dir(dir: &str, repair: bool) -> Result<RecoveryReport, Error> {
         // F-007: a missing MIDDLE segment leaves a monotonic-but-gapped
         // history the record check alone cannot see. Only the oldest
         // retained index may be > 1 (prefix retention).
-        if let Some(prev_idx) = prev_seg_idx
-            && segment_id != prev_idx.saturating_add(1)
-        {
-            return Err(Error::Corruption {
-                segment: segment_id,
-                offset: 0,
-                reason: Corruption::SegmentGap {
-                    previous: prev_idx,
-                    current: segment_id,
-                },
-            });
+        if let Some(prev_idx) = prev_seg_idx {
+            if segment_id != prev_idx + 1 {
+                return Err(Error::Corruption {
+                    segment: segment_id,
+                    offset: 0,
+                    reason: Corruption::SegmentGap {
+                        previous: prev_idx,
+                        current: segment_id,
+                    },
+                });
+            }
         }
         prev_seg_idx = Some(segment_id);
         let orig_len = std::fs::metadata(seg).map_err(Error::from_io)?.len();

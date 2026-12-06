@@ -18,7 +18,9 @@ pub struct FlowRule<'a> {
 }
 
 /// Map an explicit FlowSpec rule to an NLRI. The decision/intent must match
-/// and the intent must be unexpired.
+/// and the intent must be unexpired. The intent's authorized prefix and ports
+/// must also match the rule; this prevents reusing an intent for a different
+/// or broader FlowSpec rule.
 pub fn to_flowspec(
     rule: &FlowRule<'_>,
     decision: &Decision,
@@ -31,6 +33,23 @@ pub fn to_flowspec(
     }
     if !intent.matches_evidence(decision, evidence_hash) {
         return Err(BgpError::Session("FlowSpec intent mismatch".into()));
+    }
+    // RS-AUD-026: the intent's authorized prefix and ports must match the rule.
+    if let Some(ref intent_prefix) = intent.target_prefix {
+        if rule.dest_prefix != *intent_prefix {
+            return Err(BgpError::Session(format!(
+                "FlowSpec dest_prefix {:?} does not match authorized {:?}",
+                rule.dest_prefix, intent_prefix
+            )));
+        }
+    }
+    if let Some(ref intent_ports) = intent.target_ports {
+        if rule.ports != intent_ports.as_slice() {
+            return Err(BgpError::Session(format!(
+                "FlowSpec ports {:?} does not match authorized {:?}",
+                rule.ports, intent_ports
+            )));
+        }
     }
     let Some(action) = &decision.action else {
         return Ok(None);

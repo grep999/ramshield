@@ -599,7 +599,21 @@ impl EnforcementService {
 
                     // Merge only after WAL durability so recovery can
                     // reconstruct the local node's CRDT history.
-                    mesh.merge_delta(&pending_ban_delta);
+                    let merge_success = mesh.merge_delta(&pending_ban_delta);
+                    if !merge_success {
+                        // Merge failure is fatal to the durable application contract.
+                        // We must not produce an accepted ACK or cursor advance.
+                        // The WAL record remains, but the CRDT state is invalid.
+                        // Recovery will see the inconsistency and repair via replay.
+                        return EnforceResult {
+                            decision_id: cmd.decision_id,
+                            committed: false,
+                            applied: false,
+                            wal_lsn: wal_lsn,
+                            xdp_applied: false,
+                            error: Some("CRDT merge failed".into()),
+                        };
+                    }
                     // Broadcast is fire-and-forget; the spawned future does not
                     // capture the barrier guard, which stays held until the
                     // Store mutation below has completed.
@@ -663,17 +677,28 @@ impl EnforcementService {
                     expires_at_ms,
                     tier,
                 } => {
-                    mesh.merge_delta(&ramshield_mesh::aworset::ClusterBlockDelta {
-                        ip: *ip,
-                        dot: ramshield_mesh::aworset::ClusterDot {
-                            node_id: *node_id,
-                            incarnation: *incarnation,
-                            counter: *counter,
-                        },
-                        created_at_ms: *created_at_ms,
-                        expires_at_ms: expires_at_ms.unwrap_or(u64::MAX),
-                        tier: *tier,
-                    });
+                    let merge_success =
+                        mesh.merge_delta(&ramshield_mesh::aworset::ClusterBlockDelta {
+                            ip: *ip,
+                            dot: ramshield_mesh::aworset::ClusterDot {
+                                node_id: *node_id,
+                                incarnation: *incarnation,
+                                counter: *counter,
+                            },
+                            created_at_ms: *created_at_ms,
+                            expires_at_ms: expires_at_ms.unwrap_or(u64::MAX),
+                            tier: *tier,
+                        });
+                    if !merge_success {
+                        return EnforceResult {
+                            decision_id: cmd.decision_id,
+                            committed: false,
+                            applied: false,
+                            wal_lsn,
+                            xdp_applied: false,
+                            error: Some("CRDT merge failed".into()),
+                        };
+                    }
                 }
                 PendingMeshMutation::Unblock {
                     ip,
@@ -681,14 +706,25 @@ impl EnforcementService {
                     incarnation,
                     counter,
                 } => {
-                    mesh.merge_unblock_delta(&ramshield_mesh::aworset::ClusterUnblockDelta {
-                        ip: *ip,
-                        dot: ramshield_mesh::aworset::ClusterDot {
-                            node_id: *node_id,
-                            incarnation: *incarnation,
-                            counter: *counter,
-                        },
-                    });
+                    let merge_success =
+                        mesh.merge_unblock_delta(&ramshield_mesh::aworset::ClusterUnblockDelta {
+                            ip: *ip,
+                            dot: ramshield_mesh::aworset::ClusterDot {
+                                node_id: *node_id,
+                                incarnation: *incarnation,
+                                counter: *counter,
+                            },
+                        });
+                    if !merge_success {
+                        return EnforceResult {
+                            decision_id: cmd.decision_id,
+                            committed: false,
+                            applied: false,
+                            wal_lsn,
+                            xdp_applied: false,
+                            error: Some("CRDT merge failed".into()),
+                        };
+                    }
                 }
             }
         }

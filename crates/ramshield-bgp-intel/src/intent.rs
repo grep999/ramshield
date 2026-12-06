@@ -16,6 +16,9 @@ pub struct Intent {
     /// Immutable prefix resolved when the intent was authorized. The adapter
     /// refuses to resolve a mutable node index to a different prefix.
     pub target_prefix: Option<String>,
+    /// Immutable ports fingerprint resolved when the intent was authorized.
+    /// The adapter refuses to emit a FlowSpec rule with different ports.
+    pub target_ports: Option<Vec<u16>>,
     pub expires_at: u64,
 }
 
@@ -58,6 +61,7 @@ impl Intent {
             entropy: decision.entropy,
             evidence_hash: evidence_hash.to_string(),
             target_prefix: None,
+            target_ports: None,
             expires_at,
         })
     }
@@ -67,6 +71,13 @@ impl Intent {
     /// no longer matches.
     pub fn bind_target_prefix(&mut self, prefix: impl Into<String>) {
         self.target_prefix = Some(prefix.into());
+    }
+
+    /// Bind the intent to the immutable ports fingerprint that was authorized
+    /// at decision time. The BGP adapter refuses a FlowSpec rule with
+    /// different ports.
+    pub fn bind_target_ports(&mut self, ports: &[u16]) {
+        self.target_ports = Some(ports.to_vec());
     }
 
     pub fn is_expired(&self, now: u64) -> bool {

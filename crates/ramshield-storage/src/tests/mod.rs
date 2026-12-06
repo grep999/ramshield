@@ -1460,7 +1460,7 @@ fn threat_sample_drain_empties_queue() {
             0.9,
         ),
     ]);
-    let drained = counters.drain_threat_sample();
+    let drained = counters.drain_threat_sample(2_000_000_000);
     assert_eq!(drained.len(), 2);
     assert_eq!(counters.threat_sample.len(), 0);
 }

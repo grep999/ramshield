@@ -98,7 +98,8 @@ fn flowspec_explicit_rule_emits_nlri() {
         confidence: 1.0,
         entropy: 0.0,
     };
-    let i = intent(&d, "203.0.113.1/32", 60, 0);
+    let mut i = intent(&d, "203.0.113.1/32", 60, 0);
+    i.bind_target_prefix("198.51.100.0/24");
     let rule = FlowRule {
         dest_prefix: "198.51.100.0/24",
         ports: &[53],

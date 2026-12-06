@@ -152,7 +152,7 @@ impl Forecaster {
         // Draining here AND again inside preemptive_block meant the second
         // drain always saw an empty queue — forecast-driven blocking was
         // dead code. The sample lives for the whole tick now.
-        let threat_sample = self.store.traffic.drain_threat_sample();
+        let threat_sample = self.store.traffic.drain_threat_sample(2_000_000_000);
         let threat = {
             let sample = &threat_sample;
             if sample.is_empty() {
@@ -331,9 +331,17 @@ impl Forecaster {
                 continue;
             }
             if cooldown.len() >= 4096 && !cooldown.contains_key(&ip) {
-                cooldown.clear();
+                // RS-AUD-022: prune expired cooldowns first instead of clearing
+                // all live state; then evict oldest entry to stay bounded.
+                cooldown.retain(|_, t| now_ms.saturating_sub(*t) < FORECAST_BLOCK_TTL_SECS * 1000);
+                if cooldown.len() >= 4096 {
+                    // Extract oldest key first, then drop iterator before removing.
+                    let oldest_key = cooldown.iter().min_by_key(|&(_, &t)| t).map(|(k, _)| *k);
+                    if let Some(key) = oldest_key {
+                        cooldown.remove(&key);
+                    }
+                }
             }
-            cooldown.insert(ip, now_ms);
             let cmd = EnforceCommand {
                 decision_id: Uuid::new_v4(),
                 policy_version: 1,
@@ -362,6 +370,14 @@ impl Forecaster {
                     );
                 }
                 self.metrics.inc_forecast_block_rejected();
+            } else {
+                self.metrics.blocks_forecast.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .record_block_ip(&ip, "forecast_anomaly", "forecasting");
+                n += 1;
+                // RS-AUD-021: insert cooldown only after successful queue admission.
+                // If the queue is full, don't suppress retries for the full TTL.
+                cooldown.insert(ip, now_ms);
             }
             // F-42: count only commands enforcement actually accepted. The old
             // code counted every attempt, so channel saturation (the moment an

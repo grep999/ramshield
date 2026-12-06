@@ -17,7 +17,7 @@ pub struct TrafficCounters {
     /// High-threat IPs from latest flush (bounded sample for preemptive block).
     /// Fixed-capacity MPMC queue. The capacity is enforced by the queue itself,
     /// not by a racy `len()` check performed by concurrent producers.
-    pub threat_sample: ArrayQueue<(IpAddr, f32)>,
+    pub threat_sample: ArrayQueue<(IpAddr, f32, u64)>,
     /// Monotonic count of samples evicted or rejected at queue capacity.
     pub threat_samples_dropped: AtomicU64,
     /// RAM limit in MB from config.
@@ -106,11 +106,17 @@ impl TrafficCounters {
         }
     }
 
-    /// Push multiple threat samples into the queue.
+    /// Push multiple threat samples into the queue with timestamps.
     pub fn push_threat_samples(&self, samples: Vec<(IpAddr, f32)>) {
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
         for item in samples {
             // F-018: no racy len() precheck — push() is the authority.
-            match self.threat_sample.push(item) {
+            // Attach a wall-clock timestamp so the forecaster can detect stale samples.
+            let item_with_ts = (item.0, item.1, now_ns);
+            match self.threat_sample.push(item_with_ts) {
                 Ok(()) => {}
                 Err(_) => {
                     self.threat_samples_dropped.fetch_add(1, Ordering::Relaxed);
@@ -119,11 +125,23 @@ impl TrafficCounters {
             }
         }
     }
-    /// Atomically drain the threat sample queue.
-    pub fn drain_threat_sample(&self) -> Vec<(IpAddr, f32)> {
+    /// Atomically drain the threat sample queue, discarding any samples older
+    /// than the freshness horizon so that idle periods do not carry stale
+    /// threat evidence into the next active tick.
+    ///
+    /// The freshness horizon is defined per-call by `max_age_ns`; callers
+    /// should use `tick_hw`'s idle threshold or a suitable timeout.
+    pub fn drain_threat_sample(&self, max_age_ns: u64) -> Vec<(IpAddr, f32)> {
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
         let mut sample = Vec::with_capacity(self.threat_sample.len());
         while let Some(item) = self.threat_sample.pop() {
-            sample.push(item);
+            let (ip, threat, ts) = item;
+            if now_ns.saturating_sub(ts) <= max_age_ns {
+                sample.push((ip, threat));
+            }
         }
         sample
     }

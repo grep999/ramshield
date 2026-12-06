@@ -385,7 +385,15 @@ impl AworsetBlocklist {
         // more (transport::request_full_sync). Without an admission gate the
         // CRDT could grow past what a peer can ever recover, pinning its
         // cursor forever. Refuse the insert instead.
-        if self.entries.len() >= MAX_RECOVERY_ENTRIES {
+        // HLC time and operation identity are separate domains. The dot counter
+        // must not be interpreted as the HLC's 32-bit logical component.
+        self.hlc.tick(delta.created_at_ms, 0);
+        let key = (delta.ip, delta.dot.node_id, delta.dot.incarnation);
+        // RS-AUD-016: the recovery cap applies to NEW keys only. A monotonic
+        // update to an existing (ip, node, incarnation) key does not grow the
+        // snapshot, so it must be admitted at capacity (record_ban() uses this
+        // path too).
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_RECOVERY_ENTRIES {
             tracing::warn!(
                 entries = self.entries.len(),
                 max_entries = MAX_RECOVERY_ENTRIES,
@@ -393,10 +401,22 @@ impl AworsetBlocklist {
             );
             return false;
         }
-        // HLC time and operation identity are separate domains. The dot counter
-        // must not be interpreted as the HLC's 32-bit logical component.
-        self.hlc.tick(delta.created_at_ms, 0);
-        let key = (delta.ip, delta.dot.node_id, delta.dot.incarnation);
+        // RS-AUD-020: the recovery cap also applies to NEW tombstones only.
+        // A monotonic update to an existing tombstone does not grow the
+        // snapshot, so it must be admitted at capacity. The combined count of
+        // entries + tombstones is checked against MAX_RECOVERY_ENTRIES because
+        // the full-recovery protocol counts them together.
+        if !self.tombstones.contains_key(&key)
+            && self.entries.len() + self.tombstones.len() >= MAX_RECOVERY_ENTRIES
+        {
+            tracing::warn!(
+                entries = self.entries.len(),
+                tombstones = self.tombstones.len(),
+                max_entries = MAX_RECOVERY_ENTRIES,
+                "mesh tomblist at recovery capacity; refusing new tombstone"
+            );
+            return false;
+        }
         if self
             .tombstones
             .get(&key)
@@ -785,8 +805,11 @@ impl AworsetBlocklist {
         if acked_lsn > epoch.last_acknowledged_lsn {
             epoch.last_acknowledged_lsn = acked_lsn;
             epoch.epoch = epoch.epoch.saturating_add(1);
-            // Tombstones from this peer become safe to GC after their epoch
-            epoch.tombstone_expiry_epoch = epoch.epoch + 1;
+            // RS-AUD-017: `epoch + 1` overflowed (panic=abort) when a restored
+            // snapshot carried a terminal epoch. The expiry epoch is a
+            // strictly-greater marker, so saturating at the terminal value is
+            // safe: no tombstone is ever collected early.
+            epoch.tombstone_expiry_epoch = epoch.epoch.saturating_add(1);
         }
     }
 

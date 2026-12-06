@@ -307,9 +307,24 @@ impl DetectionEngine {
 }
 
 /// F-015: fold a 128-bit subnet key into a non-zero 64-bit SHM key.
+/// For IPv6 /64 prefixes, the lower 64 bits are zero, so the prefix is in the upper 64 bits.
+/// Use the same splitmix64 finalizer as the IPv4 path (ramshield_cgnat::shm::subnet_key)
+/// for collision resistance. RS-AUD-005: the old rotate-left+OR1 was non-injective.
 pub(crate) fn shm_subnet_key(sk: u128) -> u64 {
-    let k = (sk as u64) ^ ((sk >> 64) as u64);
-    k.rotate_left(17) | 1
+    // Extract the 64-bit prefix (upper 64 bits for IPv6 /64, or full value for IPv4).
+    let prefix = (sk >> 64) as u64;
+    // Apply splitmix64 finalizer (same as crates/ramshield-cgnat/src/shm.rs:subnet_key).
+    let mut h = prefix;
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    // Ensure non-zero (0 is the empty-slot sentinel).
+    if h == 0 {
+        h = 1;
+    }
+    h
 }
 
 #[cfg(test)]
@@ -322,5 +337,23 @@ mod shm_key_tests {
         assert_ne!(shm_subnet_key(sk), 0);
         assert_ne!(shm_subnet_key(0), 0);
         assert_ne!(shm_subnet_key(1), 0);
+    }
+    /// RS-AUD-005: regression test for IPv6 subnet key injectivity.
+    /// The old implementation (`rotate_left(17) | 1`) caused distinct /64 prefixes
+    /// to collide (e.g. 2001:db8::/64 and 2001:8db8::/64). The new
+    /// splitmix64 finalizer preserves injectivity.
+    #[test]
+    fn v6_subnet_key_injective() {
+        // 2001:db8::/64  → prefix = 0x2001_0db8 in upper 64 bits
+        let sk1: u128 = 0x2001_0db8_0000_0000_0000_0000_0000_0000;
+        // 2001:8db8::/64 → prefix = 0x2001_8db8 in upper 64 bits
+        let sk2: u128 = 0x2001_8db8_0000_0000_0000_0000_0000_0000;
+        let k1 = shm_subnet_key(sk1);
+        let k2 = shm_subnet_key(sk2);
+        // They must be distinct; the old code folded them to the same value.
+        assert_ne!(k1, k2, "IPv6 /64 prefixes must map to distinct SHM keys");
+        // Both must be non-zero (0 is the SHM empty-slot sentinel).
+        assert_ne!(k1, 0);
+        assert_ne!(k2, 0);
     }
 }

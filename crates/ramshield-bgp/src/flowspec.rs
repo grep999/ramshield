@@ -350,6 +350,10 @@ impl FlowSpecNLRI {
                 return Err(BgpError::ComponentOrdering);
             }
         }
+        // RS-AUD-024: reject NLRI with zero components (empty rule).
+        if self.components.is_empty() {
+            return Err(BgpError::Session("FlowSpec NLRI has zero components".into()));
+        }
 
         let mut components = Vec::new();
         for comp in &self.components {
@@ -481,6 +485,13 @@ impl FlowSpecNLRI {
             });
         }
         let value = &buf[header_len..end];
+
+        // RS-AUD-024: reject zero-length NLRI (empty rule).
+        if value.is_empty() {
+            return Err(BgpError::Session(
+                "FlowSpec NLRI has zero length".into(),
+            ));
+        }
 
         let mut components = Vec::new();
         let mut offset = 0;

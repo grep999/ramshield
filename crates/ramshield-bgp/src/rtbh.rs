@@ -2,8 +2,9 @@ use crate::Result;
 use crate::attributes::communities::{BLACKHOLE, NO_EXPORT};
 use crate::attributes::encode_community;
 use crate::attributes::{
-    PathAttr, PathAttrFlags, PathAttrType, as_path_attr, encode_attrs, origin_attr,
+    PathAttr, PathAttrFlags, PathAttrType, as_path_attr, encode_attrs, encode_next_hop, origin_attr,
 };
+use std::net::IpAddr;
 
 /// RFC 7999 Blackhole Community
 ///
@@ -60,6 +61,16 @@ pub fn announce_rtbh(ip: &str, local_asn: u16, peer_asn: u16) -> Result<Vec<u8>>
 
     let origin = origin_attr();
     let as_path = as_path_attr(local_asn, peer_asn);
+    let next_hop = PathAttr {
+        flags: PathAttrFlags {
+            optional: false,
+            transitive: true,
+            partial: false,
+            extended_len: false,
+        },
+        attr_type: PathAttrType::NextHop,
+        value: encode_next_hop(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+    };
     let communities_attr = PathAttr {
         flags: PathAttrFlags {
             optional: true,
@@ -76,7 +87,9 @@ pub fn announce_rtbh(ip: &str, local_asn: u16, peer_asn: u16) -> Result<Vec<u8>>
     // so a conforming peer would reject/ignore an MP_REACH for an
     // unadvertised SAFI. The withdraw path already uses the legacy Withdrawn
     // Routes field; announce now mirrors it (legacy NLRI field).
-    let path_attrs = encode_attrs(&[origin, as_path, communities_attr])?;
+    // RS-AUD-018: NEXT_HOP is a mandatory well-known attribute for eBGP
+    // UPDATEs; RTBH announce must carry it (0.0.0.0 per RFC 7999).
+    let path_attrs = encode_attrs(&[origin, as_path, next_hop, communities_attr])?;
     let mut nlri = Vec::with_capacity(5);
     nlri.push(32u8); // /32 prefix length
     nlri.extend_from_slice(&v4.octets());
