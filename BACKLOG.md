@@ -266,6 +266,6 @@ Rule: a file is COMPLETE only when every implementation line was read. Resume at
 | B2-9 mapped addr affects IP blocks | `crates/ramshield-enforcement/src/xdp.rs` + storage | xdp.rs canonical | OPEN — same canonicalization for IpAddr keys |
 | B2-10 IPv6 subnet index exhaustion blind spot | `storage/store/subnets.rs` update_subnet_index; MAX_SUBNET_INDEX_KEYS | subnets.rs:138 | OPEN — aging/eviction or fail-safe |
 | B2-11 forecaster flush count as RPS | `forecasting/src/forecaster.rs` tick_hw:106; storage record_flush | forecaster.rs:106 | OPEN — derive rate from elapsed window |
-| B2-12 SYN meters no expiry | `src/engine/synproxy.rs` render_ruleset | synproxy.rs render | OPEN — add meter timeout + capacity |
+| B2-12 SYN meters no expiry | `src/engine/synproxy.rs` render_ruleset | — | CLOSED (meters get timeout 60s; fixture updated) |
 | B2-13 webhook I/O no timeout | `src/engine/upstream.rs` post_webhook | — | FIXED (F-026 timeout 5s) |
 | B2-14 RTBH unnegotiated MP-BGP AFI | `crates/ramshield-bgp/src/rtbh.rs` announce_rtbh; session send_open | — | CLOSED (announce uses legacy NLRI field; test) |

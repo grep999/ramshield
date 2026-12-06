@@ -34,8 +34,8 @@ fn render_ruleset(
     set conn_limit6 {{ type ipv6_addr; size 65536; flags dynamic; }}
     chain preraw {{
         type filter hook prerouting priority raw; policy accept;
-        iifname "{interface}" meta nfproto ipv4 tcp flags syn tcp dport {{ {ports} }} meter syn_rate4 {{ ip saddr limit rate over {new_rate}/second burst {burst} packets }} drop
-        iifname "{interface}" meta nfproto ipv6 tcp flags syn tcp dport {{ {ports} }} meter syn_rate6 {{ ip6 saddr limit rate over {new_rate}/second burst {burst} packets }} drop
+        iifname "{interface}" meta nfproto ipv4 tcp flags syn tcp dport {{ {ports} }} meter syn_rate4 {{ ip saddr timeout 60s limit rate over {new_rate}/second burst {burst} packets }} drop
+        iifname "{interface}" meta nfproto ipv6 tcp flags syn tcp dport {{ {ports} }} meter syn_rate6 {{ ip6 saddr timeout 60s limit rate over {new_rate}/second burst {burst} packets }} drop
         iifname "{interface}" tcp flags syn tcp dport {{ {ports} }} limit rate over {total_rate}/second burst {total_burst} packets drop
         iifname "{interface}" tcp flags syn tcp dport {{ {ports} }} notrack
     }}
@@ -435,7 +435,7 @@ mod tests {
             assert!(rules.contains("ct count over 16384 drop"));
             assert!(rules.contains("add @conn_limit4 { ip saddr ct count over 128 } drop"));
             assert!(rules.contains(
-                "meter syn_rate4 { ip saddr limit rate over 50/second burst 100 packets } drop"
+                "meter syn_rate4 { ip saddr timeout 60s limit rate over 50/second burst 100 packets } drop"
             ));
             assert!(rules.contains("tcp flags syn tcp dport { 22, 443 } notrack"));
         }
