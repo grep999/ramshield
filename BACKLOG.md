@@ -277,6 +277,6 @@ Rule: a file is COMPLETE only when every implementation line was read. Resume at
 | B2-20 forecasting consumes stale samples during idle | `forecasting/src/forecaster.rs` tick_hw; storage record_flush only on non-empty flush | — | OPEN (Medium) — publish zero-rate/freshness on idle windows |
 | B2-21 forecasting bypasses mitigation admission | `forecasting/src/forecaster.rs` preemptive_block; enforcement admit_mitigation | — | OPEN (High) — route forecast blocks through admission/dedup |
 | B2-22 subnet detection consumes evidence when no block accepted | `crates/ramshield-detection/src/subnet_scan.rs` reset_subnet_window outside accept branch | — | OPEN (High) — reset only after accepted enforcement |
-| B2-23 startup mistakes pruned WAL for complete history | `ramwal` retention vs `storage` oldest_lsn; `engine/boot.rs` boot_pipeline | — | OPEN (Critical) — recompute oldest retained LSN after retention |
+| B2-23 startup mistakes pruned WAL for complete history | `ramwal` retention vs `storage` oldest_lsn; `engine/boot.rs` boot_pipeline | — | CLOSED (open() refreshes first_lsn after retention; test) |
 | B2-24 expired WAL re-block resurrects older snapshot block | `storage` recovery final fold; snapshot-seeded Store record not cleaned | — | OPEN (Critical) — expired final-fold entries remove snapshot record |
 | B2-25 IP block journalled before fallible capacity check | `enforcement/service/enforce.rs` enforce_inner WAL append before commit_block_state | — | OPEN (High) — preflight Store mutation before WAL, or abort protocol |

@@ -1147,6 +1147,39 @@ fn retention_with_checkpoint_deletes_older_segments() {
     clean(&d);
 }
 
+/// B2-23: after retention prunes a prefix, the reopened WAL's recovery
+/// report must reflect the pruned oldest LSN (>1), not the pre-retention 1 —
+/// the boot pruned-history check reads first_lsn via oldest_lsn().
+#[test]
+fn retention_reopen_reports_pruned_first_lsn() {
+    let d = test_dir();
+    let mut cfg = ramwal::Config::new(&d);
+    cfg.seg_max_bytes = 200;
+    cfg.retention_max_bytes = 300;
+    cfg.durability = ramwal::Durability::SyncEach;
+
+    {
+        let wal = ramwal::Wal::open(cfg.clone()).unwrap();
+        for i in 0..40 {
+            wal.append(format!("payload-{i}").as_bytes()).unwrap();
+        }
+        wal.checkpoint(wal.current_lsn()).unwrap();
+    }
+
+    let wal = ramwal::Wal::open(cfg).unwrap();
+    let first = wal
+        .recovery_report()
+        .first_lsn
+        .expect("retained history has a first record");
+    assert!(
+        first.get() > 1,
+        "retention pruned the prefix; first_lsn must be > 1, got {}",
+        first.get()
+    );
+
+    clean(&d);
+}
+
 /// The active segment is never deleted, even when it alone exceeds the target.
 #[test]
 fn retention_never_deletes_active_segment() {

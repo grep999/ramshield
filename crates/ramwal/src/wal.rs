@@ -184,7 +184,7 @@ impl Wal {
         let path = seg_path(&dir, recovery.append_position.segment.get());
         let file = Arc::new(open_segment(&path).map_err(Error::from_io)?);
 
-        let wal = Self {
+        let mut wal = Self {
             inner: Arc::new(Mutex::new(Inner {
                 writer: BufWriter::with_capacity(config.buffer_capacity, Arc::clone(&file)),
                 file,
@@ -213,6 +213,13 @@ impl Wal {
 
         if wal.retention_max > 0 {
             wal.run_retention(ckpt_lsn)?;
+            // B2-23: retention may have pruned the oldest segments. Refresh
+            // first_lsn from the live directory so the boot pruned-history
+            // check (oldest_lsn) sees what is actually on disk. Take only
+            // first_lsn — a fresh scan would reset `repaired`/append metadata
+            // that the original open() established.
+            let fresh = recover(&wal.base_dir)?;
+            wal.recovery.report.first_lsn = fresh.report.first_lsn;
         }
 
         Ok(wal)
