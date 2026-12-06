@@ -154,6 +154,11 @@ fn replay_wal_into_store_seeded_internal(
         if let Some(deadline) = deadline_ns
             && deadline <= now_ns
         {
+            // B2-24: the entry is in `blocked` (a tail re-block), so the seed
+            // reconciliation above did NOT remove its snapshot-seeded Store
+            // record. Drop it here — otherwise the old snapshot record survives
+            // with no restored expiration and reinstalls as a permanent block.
+            store.remove(&ip);
             continue;
         }
         let rec = match store.get(&ip) {
@@ -495,10 +500,12 @@ pub fn replay_wal_cidrs_seeded(
 
 #[cfg(test)]
 mod mesh_wal_replay_tests {
-    use super::{MeshReplayBlock, MeshReplaySeed, replay_mesh_state};
+    use super::{MeshReplayBlock, MeshReplaySeed, replay_mesh_state, replay_wal_into_store_seeded};
     use ramshield_storage::wal::{MeshMutationAction, Wal, WalEntry};
-    use ramshield_types::Durability;
+    use ramshield_storage::{BlockState, IpRecord, Store, Value};
+    use ramshield_types::{BlockReason, Durability};
     use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
 
     fn event(
         ip: IpAddr,
@@ -604,6 +611,91 @@ mod mesh_wal_replay_tests {
             !active.contains_key(&ip),
             "the IP becomes clear only after both active origin dots are removed"
         );
+        drop(wal);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// B2-24: a tail re-block whose TTL already expired must not resurrect the
+    /// snapshot-seeded Store record as a permanent block.
+    #[test]
+    fn expired_tail_reblock_does_not_resurrect_snapshot_block() {
+        let dir = std::env::temp_dir().join(format!(
+            "ramshield-expired-reblock-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dir_string = dir.to_string_lossy().into_owned();
+        let wal = Wal::open(&dir_string, false, Durability::Fsync, 1 << 20, 1 << 24).unwrap();
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        // Tail re-block with a 1s TTL that expired 10s ago.
+        wal.append(&WalEntry::BlockIp {
+            ip: ip.to_string(),
+            reason: "tail".into(),
+            ttl_secs: Some(1),
+            ts_ns: now_ns - 10_000_000_000,
+        })
+        .unwrap();
+        wal.sync().unwrap();
+
+        let store = Arc::new(Store::new(4));
+        // Snapshot-seeded record (restore_from_snapshot would have inserted it).
+        store
+            .insert(
+                ip,
+                Value::IpRecord(IpRecord {
+                    ip,
+                    request_count: 0,
+                    ewma_rps: 0.0,
+                    cusum_s: 0.0,
+                    baseline_rps: 0.0,
+                    prev_sample_hot: false,
+                    sample_count: 0,
+                    relative_breach_streak: 0,
+                    pulse_samples_in_window: 0,
+                    pulse_window_start_ns: 0,
+                    first_seen_ns: now_ns,
+                    last_seen_ns: now_ns,
+                    bytes_in: 0,
+                    status_dist: [0; 5],
+                    proto_fingerprint: 0,
+                    threat_score: 0.0,
+                    block_state: BlockState::Blocked {
+                        reason: BlockReason::ManualBlock,
+                        since_ns: now_ns,
+                    },
+                    variance: 0.1,
+                    last_bucket_ns: 0,
+                    adaptive_sample_count: 0,
+                    recovery_count: 0,
+                    bucket_accum_pps: 0.0,
+                    detector_mode: 0,
+                }),
+                None,
+                512,
+            )
+            .unwrap();
+
+        let seed = std::collections::HashMap::from([(
+            ip,
+            (
+                "manual".to_string(),
+                now_ns,
+                now_ns + 24 * 60 * 60 * 1_000_000_000,
+            ),
+        )]);
+        replay_wal_into_store_seeded(&store, &wal, 0, seed).unwrap();
+
+        match store.get(&ip) {
+            None => {}
+            Some(Value::IpRecord(r)) => assert!(
+                !matches!(r.block_state, BlockState::Blocked { .. }),
+                "expired re-block must not leave a permanent snapshot block"
+            ),
+            _ => panic!("unexpected record"),
+        }
         drop(wal);
         let _ = std::fs::remove_dir_all(dir);
     }
