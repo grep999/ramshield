@@ -15,10 +15,13 @@ pub(crate) struct SegmentReport {
     pub last_lsn: Option<Lsn>,
 }
 
-/// Maximum records retained in RecoveryReport to bound memory during WAL recovery.
-/// LSN/offset state continues to be tracked beyond this cap; only the record
-/// payload vector is truncated.
-const MAX_RECOVERY_RECORDS: usize = 10_000;
+/// Maximum records a recovery scan materializes.
+///
+/// The writer may retain up to `retention_max_bytes` (default 512 MiB); at the
+/// 24-byte minimum record that is ~22.4 M records, so the old 10 k ceiling made
+/// a valid WAL unrecoverable on restart. This bound now matches what the writer
+/// is permitted to produce; memory is bounded by retention, not by this count.
+const MAX_RECOVERY_RECORDS: usize = 25_000_000;
 
 /// Outcome of a full recovery scan — what happened, not where to write.
 pub struct RecoveryReport {

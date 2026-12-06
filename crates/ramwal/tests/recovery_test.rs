@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::os::unix::fs::OpenOptionsExt;
 
 use ramwal::lsn::Lsn;
-use ramwal::recovery::{recover_dir, repair_segment_tail};
+use ramwal::recovery::{recover, recover_dir, repair_segment_tail};
 use ramwal::testkit::seg_path;
 use ramwal::testkit::{HEADER_SIZE, RecordHeader, encode_payload};
 use ramwal::{Error, Wal};
@@ -104,6 +104,24 @@ fn wal_cfg(d: &str) -> ramwal::config::Config {
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────
+
+#[test]
+fn open_and_replay_accept_beyond_the_old_record_cap() {
+    // Cause: recovery capped a scan at 10 k records while the writer could
+    // retain far more (512 MiB / 24 B min record). Effect: a valid WAL the
+    // writer produced was unrecoverable on restart. The cap now matches what
+    // the writer is permitted to produce.
+    let d = test_dir();
+    let records: Vec<(&[u8], u64)> = (1..=10_001u64).map(|i| (b"x".as_slice(), i)).collect();
+    write_segment(&d, 1, &records);
+
+    let recovery = recover(&d).expect("open must accept a 10k+ record log");
+    assert_eq!(recovery.report.last_lsn.map_or(0, Lsn::get), 10_001);
+    assert_eq!(recovery.report.records.len(), 10_001);
+
+    let report = recover_dir(&d).expect("replay must accept the same log");
+    assert_eq!(report.records.len(), 10_001);
+}
 
 #[test]
 fn clean_single_segment() {
