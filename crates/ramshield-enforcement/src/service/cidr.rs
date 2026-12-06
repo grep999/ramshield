@@ -24,7 +24,7 @@ impl EnforcementService {
     }
 
     pub fn remove_restored_cidr(&mut self, network: IpNetwork) {
-        self.store.active_cidrs.remove(&network);
+        self.store.remove_active_cidr(&network);
         self.cidr_expirations.remove(&network);
         if let Some(shared) = &self.checkpoint_shared {
             shared.remove_cidr_expiration(&network);
@@ -39,7 +39,7 @@ impl EnforcementService {
             // Authoritative state lives in userspace (active_cidrs) regardless
             // of the XDP projection result. XDP failure must not destroy the
             // durable security decision — reconciliation retries later.
-            self.store.active_cidrs.insert(network, ());
+            self.store.insert_active_cidr(network);
             let at = Instant::now() + Duration::from_secs(remaining_secs);
             if remaining_secs > 0 {
                 self.cidr_expirations.insert(network, at);

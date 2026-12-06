@@ -264,7 +264,7 @@ impl EnforcementService {
         // detention domains released independently.
         if let Some(network) = cmd.cidr {
             // CIDR detention is its own state domain.
-            self.store.active_cidrs.insert(network, ());
+            self.store.insert_active_cidr(network);
 
             if cmd.ttl_seconds > 0 {
                 // TTL is clamped at every entry point (IPC boundary,
@@ -682,7 +682,7 @@ impl EnforcementService {
                     if let Some(shared) = &self.checkpoint_shared {
                         shared.remove_cidr_expiration(&network);
                     }
-                    self.store.active_cidrs.remove(&network);
+                    self.store.remove_active_cidr(&network);
                 } else {
                     self.store.unblock_ip(&cmd.ip);
                     self.blocked_ips.remove(&cmd.ip);

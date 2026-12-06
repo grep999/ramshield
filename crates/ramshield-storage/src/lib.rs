@@ -113,6 +113,12 @@ pub struct Store {
     /// running), but a full index is a blind spot for new subnets — surface it
     /// instead of dropping the key silently.
     pub subnet_index_ceiling_hits: Arc<AtomicU64>,
+    /// B2-1: hard admission ceiling for active CIDR blocks. Without it a flood
+    /// of distinct prefixes grows `active_cidrs` without bound (memory DoS).
+    pub active_cidrs_len: Arc<AtomicUsize>,
+    /// B2-1: count of CIDR admissions refused at the ceiling (surfaced, not
+    /// silent — a full table is a blind spot for new prefixes).
+    pub active_cidrs_ceiling_hits: Arc<AtomicU64>,
     /// Hard admission ceiling for the subnet aggregate table (F-021).
     subnet_table_len: Arc<AtomicUsize>,
     /// P0 index: currently-blocked IPs. Maintained during insert/remove/evict
@@ -159,6 +165,47 @@ impl Store {
         &self.subnet_table_len
     }
 
+    /// B2-1: admit an active CIDR block under a hard ceiling. Returns false
+    /// (and counts the refusal) when the table is full — the caller keeps
+    /// enforcing other prefixes; a full table is surfaced, not silent.
+    pub fn insert_active_cidr(&self, network: IpNetwork) -> bool {
+        use dashmap::mapref::entry::Entry;
+        match self.active_cidrs.entry(network) {
+            Entry::Occupied(_) => true,
+            Entry::Vacant(v) => {
+                if self
+                    .active_cidrs_len
+                    .try_update(
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                        |n| (n < Self::MAX_ACTIVE_CIDRS).then_some(n + 1),
+                    )
+                    .is_err()
+                {
+                    self.active_cidrs_ceiling_hits
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return false;
+                }
+                v.insert(());
+                true
+            }
+        }
+    }
+
+    /// B2-1: drop an active CIDR block, keeping the ceiling counter in step.
+    pub fn remove_active_cidr(&self, network: &IpNetwork) {
+        if self.active_cidrs.remove(network).is_some() {
+            let _ = self.active_cidrs_len.try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| Some(n.saturating_sub(1)),
+            );
+        }
+    }
+
+    /// B2-1: hard ceiling on concurrently active CIDR blocks.
+    pub const MAX_ACTIVE_CIDRS: usize = 65_536;
+
     pub fn new(shard_count: usize) -> Self {
         let shards = shard_count.next_power_of_two();
         tracing::debug!("Store::new - Initializing store with {} shards", shards);
@@ -177,6 +224,8 @@ impl Store {
             )),
             subnet_index_len: Arc::new(AtomicUsize::new(0)),
             subnet_index_ceiling_hits: Arc::new(AtomicU64::new(0)),
+            active_cidrs_len: Arc::new(AtomicUsize::new(0)),
+            active_cidrs_ceiling_hits: Arc::new(AtomicU64::new(0)),
             subnet_table_len: Arc::new(AtomicUsize::new(0)),
             blocked_set: Arc::new(DashSet::with_hasher_and_shard_amount(
                 ahash::RandomState::new(),

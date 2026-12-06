@@ -1498,3 +1498,27 @@ fn store_insert_enforces_ram_limit() {
         "capacity should be enforced on fresh insert"
     );
 }
+
+/// B2-1: active_cidrs is bounded by MAX_ACTIVE_CIDRS; the refusal is counted.
+#[test]
+fn active_cidr_ceiling_is_bounded_and_counted() {
+    let store = Store::new(4);
+    for i in 0..Store::MAX_ACTIVE_CIDRS {
+        let ip = std::net::Ipv4Addr::from((i as u32) << 8);
+        let net = IpNetwork::new(ip.into(), 24).unwrap();
+        assert!(store.insert_active_cidr(net), "admit below ceiling");
+    }
+    let extra = IpNetwork::new(std::net::Ipv4Addr::from(0x0a00_0001u32).into(), 24).unwrap();
+    assert!(!store.insert_active_cidr(extra), "refuse at ceiling");
+    assert_eq!(
+        store
+            .active_cidrs_ceiling_hits
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "the refused CIDR must be counted"
+    );
+    // Removal frees a slot and keeps the counter in step.
+    let freed = IpNetwork::new(std::net::Ipv4Addr::from(0u32).into(), 24).unwrap();
+    store.remove_active_cidr(&freed);
+    assert!(store.insert_active_cidr(extra), "admit after removal");
+}
