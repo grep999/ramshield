@@ -469,7 +469,18 @@ impl EnforcementService {
         // cannot fit must not leave a durable WAL record with no store mutation
         // (the commit below would fail after the append). Coarse check — the
         // precise one still runs at commit; this closes the common case.
-        if cmd.cidr.is_none() && self.store.block_capacity_exceeded() {
+        // Mesh mutations are exempt: their CRDT dot MUST commit even when the
+        // Store projection fails (projection is retried), so a capacity
+        // failure must not short-circuit the durable CRDT write.
+        let skip_capacity_preflight = {
+            #[cfg(feature = "mesh")]
+            let local_mesh =
+                cmd.source != "mesh" && self.mesh_blocklist.is_some() && cmd.cidr.is_none();
+            #[cfg(not(feature = "mesh"))]
+            let local_mesh = false;
+            incoming_mesh_mutation.is_some() || cmd.source == "mesh" || local_mesh
+        };
+        if !skip_capacity_preflight && cmd.cidr.is_none() && self.store.block_capacity_exceeded() {
             trace!(ip = %cmd.ip, "enforce rejected: store RAM budget exhausted");
             return Err(EnforcementError::Storage(
                 "store RAM budget exhausted; block not journalled".into(),
@@ -501,7 +512,7 @@ impl EnforcementService {
         let local_mesh_provenance =
             cmd.source != "mesh" && self.mesh_blocklist.is_some() && cmd.cidr.is_none();
         #[cfg(not(feature = "mesh"))]
-        let _local_mesh_provenance = false;
+        let local_mesh_provenance = false;
 
         #[cfg(feature = "mesh")]
         let mut wal_lsn = match incoming_mesh_mutation.as_ref() {
