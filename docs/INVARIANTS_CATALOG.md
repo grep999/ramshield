@@ -3,7 +3,7 @@
 **Catalogue version:** 1  
 **Source baseline:** `audit/report-2026-12-06` at `deba9cbf31582ead2f4b68c407af813c752be731`  
 **Code baseline audited by the preceding report:** `33839b48feadeef663062736a1200b0a6c149851`  
-**Purpose:** one stable, exhaustive register of the invariant statements currently specified by the 22 invariant-bearing documents.  
+**Purpose:** one stable, exhaustive register of the invariant statements currently specified by the 23 invariant-bearing documents.  
 **Status:** specification inventory established; implementation conformance is **not** established by this catalogue.
 
 > This catalogue consolidates the numbered local invariants in the module documents. It assigns stable IDs without changing their meaning. The system-wide requirements are grouped by their 12 sections in `GENERAL_ABOVE_MODULE_INVARIANTS.md`; those section IDs are included below. Each local entry retains its original module-local number so reviewers can navigate back to the source statement. A catalogue entry is not evidence that code satisfies it.
@@ -535,7 +535,7 @@ A conformance review must populate the following fields for every ID; do not mar
 ## 7. Completeness and maintenance rules
 
 1. The 23 invariant-bearing documents remain the domain-level specifications; this catalogue is their stable-ID and single-register layer.
-2. Current inventory contains **265 module-local invariant statements**, **12 system-wide invariant groups**, and **15 cross-module transition contracts**.
+2. Current inventory contains **271 module-local invariant statements**, **31 operational/deployment/release invariant statements**, **12 system-wide invariant groups**, and **15 cross-module transition contracts**.
 3. Every new invariant receives a never-reused ID and is added to both this catalogue and its owning module document.
 4. Splitting an invariant creates child IDs and marks the parent as superseded; deleting/weakening an invariant requires an explicit rationale and compatibility review.
 5. Every implementation change affecting an invariant references its ID in the change description and adds/updates the relevant regression test.
