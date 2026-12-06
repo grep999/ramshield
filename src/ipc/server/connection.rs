@@ -14,6 +14,17 @@ impl ConnectionConfig {
     }
 }
 
+/// F-012: true when an unauthenticated connection has held a permit past the
+/// first-frame deadline without ever delivering a complete frame.
+fn first_frame_expired(first_frame: bool, accepted_elapsed: Duration, deadline: Duration) -> bool {
+    first_frame && accepted_elapsed > deadline
+}
+
+/// F-012: absolute deadline to receive the first complete (newline-terminated)
+/// frame, measured from accept. A peer that trickles bytes below the per-read
+/// timeout otherwise holds a connection permit indefinitely, pre-auth.
+const FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(10);
+
 pub(crate) async fn handle_connection(
     mut socket: TcpStream,
     engine: Arc<Engine>,
@@ -27,6 +38,8 @@ pub(crate) async fn handle_connection(
     let mut chunk = [0u8; 8192];
     let mut total_bytes_read = 0usize;
     let mut last_activity = Instant::now();
+    let accepted = Instant::now();
+    let mut first_frame = true;
 
     // Parse auth keys once per connection. Config is validated before storage (api_set_config),
     // so parse never fails here. Clients reconnect to pick up rotated keys.
@@ -57,6 +70,22 @@ pub(crate) async fn handle_connection(
     loop {
         if last_activity.elapsed() > config.idle_timeout {
             debug!("Connection idle timeout");
+            return Ok(());
+        }
+
+        // F-012: absolute cap on first-frame assembly. A trickle client that
+        // sends a byte below the per-read timeout never trips the idle check;
+        // this bounds the pre-auth permit hold.
+        if first_frame_expired(first_frame, accepted.elapsed(), FIRST_FRAME_DEADLINE) {
+            debug!("First-frame deadline exceeded");
+            let resp = Response::Error {
+                code: 408,
+                message: format!(
+                    "first frame not received within {}s",
+                    FIRST_FRAME_DEADLINE.as_secs()
+                ),
+            };
+            let _ = timeout(config.write_timeout, write_resp(&mut socket, &resp)).await;
             return Ok(());
         }
 
@@ -105,6 +134,7 @@ pub(crate) async fn handle_connection(
             // pipelines a batch pays quadratically in the buffered bytes.
             // BytesMut::split_to is O(1) (advances the start pointer).
             let frame = buf.split_to(pos + 1);
+            first_frame = false;
             // F-014: re-resolve keys/roles per request so rotation and
             // revocation take effect on live connections, not only reconnects.
             match resolve_live_auth(&config) {
@@ -342,4 +372,25 @@ async fn write_resp(socket: &mut TcpStream, resp: &Response) -> Result<(), std::
     socket.write_all(&bytes).await?;
     socket.write_all(b"\n").await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod first_frame_deadline_tests {
+    use super::{FIRST_FRAME_DEADLINE, first_frame_expired};
+    use std::time::Duration;
+
+    #[test]
+    fn trickle_past_deadline_expires_but_completed_frame_does_not() {
+        let over = FIRST_FRAME_DEADLINE + Duration::from_secs(1);
+        // Cause: no complete frame yet + past deadline → hold must be released.
+        assert!(first_frame_expired(true, over, FIRST_FRAME_DEADLINE));
+        // A connection that already delivered a frame is exempt (long-lived).
+        assert!(!first_frame_expired(false, over, FIRST_FRAME_DEADLINE));
+        // Within the deadline a slow-but-progressing peer is kept.
+        assert!(!first_frame_expired(
+            true,
+            FIRST_FRAME_DEADLINE - Duration::from_secs(1),
+            FIRST_FRAME_DEADLINE
+        ));
+    }
 }

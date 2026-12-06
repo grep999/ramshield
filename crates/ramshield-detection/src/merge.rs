@@ -221,8 +221,7 @@ impl DetectionEngine {
                 }
 
                 let rps_score = (rec.ewma_rps / det_thr as f64).min(1.0);
-                let total: u32 = rec.status_dist.iter().sum();
-                let err_frac = rec.status_dist[4] as f64 / total.max(1) as f64;
+                let err_frac = status_error_fraction(&rec.status_dist);
                 rec.threat_score = (rps_score * 0.7 + err_frac * 0.3).min(1.0) as f32;
 
                 if now.saturating_sub(rec.first_seen_ns) > window_ns {
@@ -282,9 +281,19 @@ pub(crate) fn accumulate_bucket(acc: f64, inst_rps: f64, last_bucket_ns: u64, no
     acc + inst_rps * dt
 }
 
+/// F-013: error-fraction numerator/denominator over the `[u32;5]` status
+/// histogram. Each bucket saturates at `u32::MAX` independently, so the total
+/// MUST widen to `u64` — summing in `u32` overflows (and aborts under
+/// `overflow-checks = true` + `panic = "abort"`) once two buckets saturate.
+pub(crate) fn status_error_fraction(status_dist: &[u32; 5]) -> f64 {
+    let total: u64 = status_dist.iter().map(|&b| u64::from(b)).sum();
+    f64::from(status_dist[4]) / total.max(1) as f64
+}
+
 #[cfg(test)]
 mod bucket_integration_tests {
     use super::accumulate_bucket;
+    use super::status_error_fraction;
 
     #[test]
     fn subsecond_flushes_integrate_not_sum() {
@@ -304,5 +313,24 @@ mod bucket_integration_tests {
         }
         assert!((acc - 75.0).abs() < 1e-9, "acc={acc}");
         assert!(acc < 100.0, "must not sum rates");
+    }
+
+    #[test]
+    fn error_fraction_widens_saturated_u32_buckets() {
+        // Cause: each status_dist bucket saturates at u32::MAX (merge_record
+        // saturating_add). Effect: two saturated buckets summed in u32 overflow
+        // and abort the daemon (overflow-checks + panic=abort). The u64 widening
+        // keeps the fraction finite. Against the old `u32` sum this test panics.
+        let saturated = [u32::MAX, u32::MAX, 0, 0, 0];
+        let frac = status_error_fraction(&saturated);
+        assert!(frac.is_finite(), "frac={frac}");
+        assert_eq!(frac, 0.0, "numerator bucket is 0");
+        // err bucket saturated too: ratio stays in [0,1].
+        let all_max = [u32::MAX; 5];
+        let frac = status_error_fraction(&all_max);
+        assert!(
+            frac.is_finite() && (0.0..=1.0).contains(&frac),
+            "frac={frac}"
+        );
     }
 }
