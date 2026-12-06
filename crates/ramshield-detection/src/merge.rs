@@ -207,7 +207,11 @@ impl DetectionEngine {
                 // established. Otherwise the detector learns the attack rate
                 // into its own baseline and can outrun its breach hysteresis.
                 // A non-breach resumes normal adaptation.
-                if !relative_breach {
+                // B2-5: also freeze while the adaptive detector is breached —
+                // the legacy slow-EWMA update below would otherwise overwrite
+                // the adaptive baseline the tracker just froze, defeating the
+                // freeze and learning the attack rate.
+                if !relative_breach && !adaptive_blocked {
                     rec.baseline_rps = if prior_baseline > 0.0 && prior_baseline.is_finite() {
                         ewma_alpha_slow() * rec.ewma_rps
                             + (1.0 - ewma_alpha_slow()) * prior_baseline

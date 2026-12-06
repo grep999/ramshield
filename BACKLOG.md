@@ -259,7 +259,7 @@ Rule: a file is COMPLETE only when every implementation line was read. Resume at
 | B2-2 residual wrong time step | `crates/ramshield-forecasting/src/forecaster.rs` tick_hw:110-113 | forecaster.rs:110 | OPEN — score prior forecast, then update |
 | B2-3 upstream BGP not withdrawn on shutdown | `src/engine/upstream.rs` run:124 | upstream.rs:124 | OPEN — final bgp_withdraw if bgp_announced |
 | B2-4 adaptive sums rates | `crates/ramshield-detection/src/merge.rs` accumulate_bucket | — | FIXED (F-011 integrate) |
-| B2-5 legacy baseline defeats adaptive freeze | `crates/ramshield-detection/src/merge.rs` merge_record:~200 | merge.rs:200 | OPEN — gate legacy update on adaptive_blocked |
+| B2-5 legacy baseline defeats adaptive freeze | `crates/ramshield-detection/src/merge.rs` merge_record:~200 | — | CLOSED (legacy slow-EWMA update gated on !adaptive_blocked) |
 | B2-6 mitigation clock domain | — | — | RETRACTED by reporter |
 | B2-7 mesh gc_tombstones bypasses barrier | `crates/ramshield-mesh/src/aworset.rs` gc_tombstones; maintenance | — | CLOSED (gc takes snapshot_barrier.read + mutation_lock; test) |
 | B2-8 mesh full-sync digest vs recovery frames | `crates/ramshield-mesh/src/transport.rs` canonical_snapshot_digest/complete_recovery | — | CLOSED (F-037 digest projects blocks+unblocks only) |
