@@ -2,11 +2,11 @@
 
 **Baseline:** current `master` at `9969832673f633d451640f2b3c989dd7cb3026a4`  
 **Documentation refresh:** 2026-12-06  
-**Scope:** 22 module, runtime, and system invariant documents.
+**Scope:** 22 invariant-bearing module/runtime/system documents, plus the canonical stable-ID catalogue.
 
 This index is the entry point for the invariant specification. The documents define intended contracts and boundaries; they do not by themselves prove that the current implementation satisfies those contracts. Every claim must be classified and traced to source and tests as described in [INVARIANTS_CURRENT_STATE.md](INVARIANTS_CURRENT_STATE.md).
 
-## System-wide contract
+## Canonical catalogue\n\n- [Canonical invariant catalogue](INVARIANTS_CATALOG.md) — stable IDs for all 265 module-local invariant statements, 12 system-wide invariant groups, 15 cross-module transition contracts, initial statuses and known findings.\n\n## System-wide contract
 
 | Area | Document | Responsibility |
 |---|---|---|
