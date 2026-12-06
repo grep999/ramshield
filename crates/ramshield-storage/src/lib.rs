@@ -206,6 +206,19 @@ impl Store {
     /// B2-1: hard ceiling on concurrently active CIDR blocks.
     pub const MAX_ACTIVE_CIDRS: usize = 65_536;
 
+    /// B2-25: coarse RAM-budget check used to preflight a block BEFORE it is
+    /// journalled, so a capacity failure does not leave a durable WAL record
+    /// with no matching store mutation. The precise check still runs at
+    /// commit; this only closes the common case without an abort protocol.
+    pub fn block_capacity_exceeded(&self) -> bool {
+        let limit = self
+            .traffic
+            .ram_limit_mb
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_mul(1024 * 1024);
+        self.ram_bytes.load(std::sync::atomic::Ordering::Relaxed) >= limit
+    }
+
     pub fn new(shard_count: usize) -> Self {
         let shards = shard_count.next_power_of_two();
         tracing::debug!("Store::new - Initializing store with {} shards", shards);

@@ -465,6 +465,17 @@ impl EnforcementService {
             ));
         }
 
+        // B2-25: preflight the RAM budget BEFORE journaling. A block that
+        // cannot fit must not leave a durable WAL record with no store mutation
+        // (the commit below would fail after the append). Coarse check — the
+        // precise one still runs at commit; this closes the common case.
+        if cmd.cidr.is_none() && self.store.block_capacity_exceeded() {
+            trace!(ip = %cmd.ip, "enforce rejected: store RAM budget exhausted");
+            return Err(EnforcementError::Storage(
+                "store RAM budget exhausted; block not journalled".into(),
+            ));
+        }
+
         // Checkpoint barrier: serialize [WAL append + store mutation] against
         // the checkpoint loop's [begin_checkpoint + store capture]. Without it
         // an entry can be durable BELOW the checkpoint boundary while its store

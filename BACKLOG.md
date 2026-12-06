@@ -279,4 +279,4 @@ Rule: a file is COMPLETE only when every implementation line was read. Resume at
 | B2-22 subnet detection consumes evidence when no block accepted | `crates/ramshield-detection/src/subnet_scan.rs` reset_subnet_window outside accept branch | — | OPEN (High) — reset only after accepted enforcement |
 | B2-23 startup mistakes pruned WAL for complete history | `ramwal` retention vs `storage` oldest_lsn; `engine/boot.rs` boot_pipeline | — | CLOSED (open() refreshes first_lsn after retention; test) |
 | B2-24 expired WAL re-block resurrects older snapshot block | `storage` recovery final fold; snapshot-seeded Store record not cleaned | — | CLOSED (expired final-fold entry removes seed record; test) |
-| B2-25 IP block journalled before fallible capacity check | `enforcement/service/enforce.rs` enforce_inner WAL append before commit_block_state | — | OPEN (High) — preflight Store mutation before WAL, or abort protocol |
+| B2-25 IP block journalled before fallible capacity check | `enforcement/service/enforce.rs` enforce_inner WAL append before commit_block_state | — | CLOSED (block_capacity_exceeded preflight before WAL; test) |

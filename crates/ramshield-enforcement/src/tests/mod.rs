@@ -1544,3 +1544,21 @@ async fn mapped_loopback_is_rejected_after_canonicalization() {
         "mapped public address must be blockable"
     );
 }
+
+/// B2-25: a block that cannot fit the RAM budget is rejected BEFORE journaling,
+/// so no durable WAL record is left without a store mutation.
+#[tokio::test]
+async fn block_at_capacity_is_rejected_before_wal() {
+    let mut s = svc(Box::new(DroppingApplier::new()));
+    // Zero budget → every new block exceeds capacity.
+    s.store
+        .traffic
+        .ram_limit_mb
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let ip: IpAddr = "203.0.113.5".parse().unwrap();
+    let r = s.enforce(block_cmd(ip, 60)).await;
+    assert!(
+        matches!(r, Err(EnforcementError::Storage(_))),
+        "capacity failure must surface before the WAL append, got {r:?}"
+    );
+}
