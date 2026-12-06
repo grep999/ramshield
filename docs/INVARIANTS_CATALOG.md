@@ -17,7 +17,7 @@
 | `UNVERIFIED` | Requirement is stated, but source/test evidence is incomplete or has not been revalidated on this baseline. |
 | `NOT_APPLICABLE` | The property does not apply to the explicitly identified build/runtime configuration; explain why. |
 
-**Default status for this first catalogue:** `UNVERIFIED`, except for the 14 invariant IDs explicitly marked `VIOLATED` by the eight confirmed findings in §4. Do not promote an entry based on documentation presence, a successful build, or an unrelated test.
+**Default status for this first catalogue:** `UNVERIFIED`, except for the 15 invariant IDs explicitly marked `VIOLATED` by the nine confirmed findings in §4. Do not promote an entry based on documentation presence, a successful build, or an unrelated test.
 
 ## 2. System-wide invariants
 
@@ -412,7 +412,7 @@ Every row is an individual normative requirement. The ID is permanent; changing 
 | ENT-009 | 9 | Never log secrets. | UNVERIFIED |
 | ENT-010 | 10 | Entrypoint never mutates Store/XDP. | UNVERIFIED |
 
-### 3.22 Operations, deployment, release and supply chain
+### 3.23 Operations, deployment, release and supply chain
 
 **Scope inspected:** `scripts/install.sh`, `scripts/install_simple.sh`, `scripts/upgrade_qualification.sh`, `scripts/rollback_drill.sh`, `scripts/verify_release.sh`, `scripts/verify_feature_pack.sh`, `.github/workflows/release.yml`, `Cargo.toml`, `docker/Dockerfile`, `Containerfile`, `deploy/systemd/ramshield.service`, `deploy/k8s/daemonset.yaml`, `deploy/k8s/rbac.yaml`, `deploy/k8s/networkpolicy.yaml`, and `deploy/k8s/configmap-node.yaml`.
 
@@ -449,7 +449,18 @@ These operational requirements extend the 22 existing module/runtime/system spec
 | OPS-027 | Gate semantics | A skipped, cancelled, unavailable or non-applicable gate is not silently treated as a passing gate; release promotion requires explicit successful evidence. | UNVERIFIED |
 | OPS-028 | Config deployment | Every shipped config is parsed and validated by the exact target binary/version; unknown/security-sensitive fields cannot silently fall back to defaults. | UNVERIFIED |
 | OPS-029 | Release sidecars | Checksums, signatures, certificates, SBOM and provenance are published atomically and refer to the same exact release artifacts. | VIOLATED — the separately published baseline config has no matching signature/digest sidecar. |
-| OPS-030 | Package consistency | Debian/package metadata, service unit, config paths, binary paths, user/group ownership and upgrade scripts agree with the release version and installation layout. | UNVERIFIED |
+| OPS-030 | Package consistency | Debian/package metadata, service unit, config paths, binary paths, user/group ownership and upgrade scripts agree with the release version and installation layout. | UNVERIFIED |\n| OPS-031 | Verification scripts | Every committed structural/qualification gate references paths and contracts present on the same baseline; a stale path or contradictory assertion must fail CI review before the script is treated as evidence. | VIOLATED — `verify_feature_pack.sh` references missing `src/engine/waf.rs` and requires `ProtectKernelTunables=false` while the checked-in service sets it to true. |
+
+### 3.22 Root library facade — `src/INVARIANTS.md`
+
+| ID | Source invariant | Normative statement | Initial status |
+|---|---:|---|---|
+| LIB-001 | 1 | Public domain types and engines are re-exports of their owning workspace crates; the facade does not define competing representations or duplicate authoritative state. | UNVERIFIED |
+| LIB-002 | 2 | Re-exported APIs preserve the owning crate's feature/availability contract; the facade does not imply optional integrations are active merely because a type is re-exported. | UNVERIFIED |
+| LIB-003 | 3 | The panic hook is installed deliberately at process startup, before worker/listener creation, and is not repeatedly replaced during runtime. | UNVERIFIED |
+| LIB-004 | 4 | Panic formatting is best-effort and must not itself panic; timestamp formatting is UTC RFC 3339 and handles the supported Unix timestamp range without unchecked overflow. | UNVERIFIED |
+| LIB-005 | 5 | Panic diagnostics must not disclose secrets, authentication material or sensitive configuration values; payloads are untrusted diagnostic input. | UNVERIFIED |
+| LIB-006 | 6 | Facade-level utility functions do not mutate Store, WAL, enforcement or dataplane state. | UNVERIFIED |
 
 ## 4. Confirmed findings on the code baseline
 
@@ -532,7 +543,7 @@ A conformance review must populate the following fields for every ID; do not mar
 7. A branch-wide audit must enumerate all changed source/config/build/BPF/deployment files and all call paths affected by each changed invariant.
 8. Tests are evidence only for the behavior they actually assert; helper tests do not establish production caller semantics.
 9. The baseline SHA must be updated whenever the catalogue is revalidated against a new source head.
-10. The catalogue is not complete with respect to implementation until all 265 module-local statements, 30 operational statements and 12 system-wide groups have evidence records and explicit statuses.
+10. The catalogue is not complete with respect to implementation until all 271 module-local statements, 31 operational statements and 12 system-wide groups have evidence records and explicit statuses.
 
 ## 8. Reference documents
 
