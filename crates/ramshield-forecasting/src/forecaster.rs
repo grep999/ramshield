@@ -106,6 +106,18 @@ impl Forecaster {
         let rps = traffic.events_last_second.load(Ordering::Relaxed) as f64;
         let n = traffic.unique_ips_window.load(Ordering::Relaxed);
 
+        // B2-20: idle guard. record_flush only runs on a non-empty detection
+        // flush, so a stale last_flush_ns means traffic has stopped — do NOT
+        // feed the last non-zero RPS into the model as a fresh observation.
+        let last_flush = traffic.last_flush_ns.load(Ordering::Relaxed);
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        if last_flush == 0 || now_ns.saturating_sub(last_flush) > 2_000_000_000 {
+            return;
+        }
+
         // ── Signal extraction ────────────────────────────────────────────────
         let (z_signed, f) = {
             let mut hw = self.hw.lock().await;

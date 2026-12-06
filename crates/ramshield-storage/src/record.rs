@@ -6,6 +6,10 @@ use super::*;
 pub struct TrafficCounters {
     pub events_last_second: AtomicU64,
     pub unique_ips_window: AtomicU64,
+    /// B2-20: wall-clock ns of the last NON-EMPTY detection flush. 0 = never.
+    /// The forecaster skips model updates while this is stale (idle traffic),
+    /// so the last non-zero RPS is not fed in as if it were fresh.
+    pub last_flush_ns: AtomicU64,
     pub promoted_ips: AtomicU64,
     /// Subnet event counts from the latest flush window (for entropy at scale).
     /// Lock-free atomic array for concurrent reads/writes from detection and forecasting.
@@ -44,6 +48,7 @@ impl TrafficCounters {
         Self {
             events_last_second: AtomicU64::new(0),
             unique_ips_window: AtomicU64::new(0),
+            last_flush_ns: AtomicU64::new(0),
             promoted_ips: AtomicU64::new(0),
             subnet_window: std::array::from_fn(|_| AtomicU64::new(0)),
             threat_sample: ArrayQueue::new(THREAT_SAMPLE_CAPACITY),
@@ -62,6 +67,14 @@ impl TrafficCounters {
     pub fn record_flush(&self, total_events: u64, subnet_counts: &[u64], ips: &[IpAddr]) {
         self.events_last_second
             .store(total_events, Ordering::Relaxed);
+        // B2-20: stamp the flush so the forecaster can tell fresh from idle.
+        self.last_flush_ns.store(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0),
+            Ordering::Relaxed,
+        );
         // Distinct IPs across the last one-second window, not the last flush
         // (F-024). The gate must see the union over the forecasting interval.
         {
