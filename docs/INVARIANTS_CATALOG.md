@@ -17,7 +17,7 @@
 | `UNVERIFIED` | Requirement is stated, but source/test evidence is incomplete or has not been revalidated on this baseline. |
 | `NOT_APPLICABLE` | The property does not apply to the explicitly identified build/runtime configuration; explain why. |
 
-**Default status for this first catalogue:** `UNVERIFIED`, except for the 13 invariant IDs explicitly marked `VIOLATED` by the eight confirmed findings in §4. Do not promote an entry based on documentation presence, a successful build, or an unrelated test.
+**Default status for this first catalogue:** `UNVERIFIED`, except for the 14 invariant IDs explicitly marked `VIOLATED` by the eight confirmed findings in §4. Do not promote an entry based on documentation presence, a successful build, or an unrelated test.
 
 ## 2. System-wide invariants
 
