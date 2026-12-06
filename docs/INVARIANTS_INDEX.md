@@ -24,9 +24,9 @@
 - [Engine](../src/engine/INVARIANTS.md)
 - [IPC](../src/ipc/INVARIANTS.md)
 - [Dashboard](../src/dashboard/INVARIANTS.md)
-- [Process entrypoint](../src/main.rs)
-- [CLI](../src/cli.rs)
-- [Doctor](../src/doctor.rs)
+- [Process entrypoint](runtime/MAIN_INVARIANTS.md)
+- [CLI](runtime/CLI_INVARIANTS.md)
+- [Doctor](runtime/DOCTOR_INVARIANTS.md)
 
 ## Reading rule
 Read the general contract first, then the owning module contract, then the consumer module contract for any cross-module change. A module-local pass is insufficient if a transition contract is violated.
