@@ -266,7 +266,7 @@ all in it.
 
 ## Testing
 
-13 tests: ten in `src/ip_network.rs` (IPv4 and IPv6 network creation,
+14 tests: eleven in `src/ip_network.rs` (IPv4 and IPv6 network creation,
 membership across address families, `pack`/`unpack` round-trip, prefix
 bytes, a deserialized prefix out of range being rejected, an invalid
 prefix length, and host bits being masked for both byte-aligned and

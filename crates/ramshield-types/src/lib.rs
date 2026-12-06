@@ -22,3 +22,16 @@ pub fn unix_now_ns() -> u64 {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0)
 }
+
+/// Canonicalize an IP for v4-mapped comparison: `::ffff:a.b.c.d` → `a.b.c.d`
+/// (RFC 4291 §2.7). Shared by the XDP projection and the userspace CIDR set
+/// so a mapped address and its v4 form resolve to the same key.
+pub fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        other => other,
+    }
+}

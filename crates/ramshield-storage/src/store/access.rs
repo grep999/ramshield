@@ -21,10 +21,14 @@ impl Store {
     /// subnet decisions (tens, not thousands). Upgrade to an LPM trie if a
     /// deployment ever holds thousands of concurrent prefix blocks.
     pub fn is_blocked_by_cidr(&self, ip: &IpAddr) -> Option<IpNetwork> {
+        // Canonicalize both sides the same way the XDP projection does, so a
+        // v4 query matches a `::ffff:a.b.c.d/len` block that the kernel trie
+        // holds in v4 form. Returns the ORIGINAL (v6-form) prefix for reporting.
+        let ip = ramshield_types::canonical_ip(*ip);
         self.active_cidrs
             .iter()
             .map(|e| *e.key())
-            .find(|net| net.contains(*ip))
+            .find(|net| net.canonical_v4_mapped().contains(ip))
     }
 
     /// Remove a record, keeping the blocked index and the size accounting

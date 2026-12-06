@@ -156,6 +156,23 @@ impl IpNetwork {
         }
     }
 
+    /// IPv4-mapped IPv6 → IPv4 canonical form (RFC 4291 §2.7).
+    ///
+    /// `::ffff:a.b.c.d/len` with `len >= 96` becomes `a.b.c.d/(len-96)`;
+    /// anything else (including a mapped prefix with `len < 96`, which spans
+    /// more than the mapped range) is returned unchanged. Shared by the XDP
+    /// projection and the authoritative userspace CIDR set so insertion,
+    /// lookup, recovery and reporting all agree on the same prefix.
+    pub fn canonical_v4_mapped(&self) -> IpNetwork {
+        if let IpAddr::V6(v6) = self.addr
+            && self.prefix_len >= 96
+            && let Some(v4) = v6.to_ipv4_mapped()
+        {
+            return IpNetwork::new(IpAddr::V4(v4), self.prefix_len - 96).unwrap_or(*self);
+        }
+        *self
+    }
+
     /// Pack network prefix into u128 for use as hash map key.
     /// IPv4: stored in lower 32 bits, IPv6: full 128 bits.
     pub fn pack(&self) -> u128 {
@@ -318,6 +335,24 @@ mod tests {
     fn test_new_normalizes_non_byte_aligned_prefix() {
         let net = IpNetwork::new(IpAddr::V4(Ipv4Addr::new(10, 20, 30, 255)), 25).unwrap();
         assert_eq!(net.addr, IpAddr::V4(Ipv4Addr::new(10, 20, 30, 128)));
+    }
+
+    #[test]
+    fn mapped_cidr_canonical_matches_v4_query() {
+        // Cause: the XDP projection canonicalized `::ffff:a.b.c.d/len>=96` to
+        // v4, but the userspace set kept the v6 form and `contains()` rejected
+        // the v4 query. Effect: status reported not-blocked while XDP dropped.
+        let mapped = IpNetwork::new("::ffff:192.0.2.0".parse().unwrap(), 120).unwrap();
+        // The original v6 form does NOT contain a v4 query (the bug).
+        assert!(!mapped.contains("192.0.2.5".parse().unwrap()));
+        // Canonical form does — shared by insertion and lookup.
+        let canon = mapped.canonical_v4_mapped();
+        assert_eq!(canon.to_string(), "192.0.2.0/24");
+        let q = crate::canonical_ip("192.0.2.5".parse().unwrap());
+        assert!(canon.contains(q));
+        // A mapped prefix with len<96 is NOT a v4 network; unchanged.
+        let wide = IpNetwork::new("::ffff:192.0.2.0".parse().unwrap(), 64).unwrap();
+        assert_eq!(wide.canonical_v4_mapped().to_string(), wide.to_string());
     }
 }
 

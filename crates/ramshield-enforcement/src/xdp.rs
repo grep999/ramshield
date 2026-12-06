@@ -29,13 +29,7 @@ use uuid::Uuid;
 /// stored/looked-up in BLOCKLIST with the 4-byte key the v4 dataplane uses.
 // ponytail: one free function; callers pass every IpAddr into it once.
 fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(v6)),
-        other => other,
-    }
+    ramshield_types::canonical_ip(ip)
 }
 
 /// XDP blocklist key — must stay byte-compatible with the C program's
@@ -151,13 +145,8 @@ fn xdp_map_for(ip: IpAddr) -> &'static str {
 /// match. A mapped address with `p < 96` spans more than the mapped range and
 /// is NOT an IPv4 network; it stays in the v6 trie unchanged.
 fn canonical_cidr(network: IpNetwork) -> (IpAddr, u8) {
-    if let IpAddr::V6(v6) = network.addr()
-        && network.prefix_len() >= 96
-        && let Some(v4) = v6.to_ipv4_mapped()
-    {
-        return (IpAddr::V4(v4), network.prefix_len() - 96);
-    }
-    (network.addr(), network.prefix_len())
+    let n = network.canonical_v4_mapped();
+    (n.addr(), n.prefix_len())
 }
 
 fn cidr_map_for(network: IpNetwork) -> &'static str {
