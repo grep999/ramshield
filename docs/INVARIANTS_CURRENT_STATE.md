@@ -47,7 +47,7 @@ The invariant text was carried forward from the earlier audit branch at `89d6ed1
 | 22 | Doctor | `docs/runtime/DOCTOR_INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
 | 23 | Entrypoint | `docs/runtime/MAIN_INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
 
-The user's 22-item list includes 15 crate documents, the system document, the index, and six daemon/runtime documents. The register has 23 rows because the index is counted as a navigation artifact in addition to the 22 invariant-bearing documents.
+The user's 22-item list includes 15 crate documents, the system document, the index, and six daemon/runtime documents. The register has 24 rows because the index is counted as a navigation artifact in addition to the 23 invariant-bearing documents.
 
 ## 3. Cross-module contract map
 
@@ -117,7 +117,7 @@ The next audit pass must use the exact resulting documentation commit as the rev
 
 The invariant system is complete only when:
 
-1. All 22 invariant-bearing documents are linked from the canonical index.
+1. All 23 invariant-bearing documents are linked from the canonical index.
 2. Every invariant has a stable ID and a falsifiable statement.
 3. Every invariant has an owning module and explicit cross-module transition map.
 4. Every invariant is classified against the exact current source SHA.
@@ -129,17 +129,17 @@ The invariant system is complete only when:
 
 ## 8. Canonical catalogue and branch-specific findings (2026-12-06)
 
-The stable-ID catalogue is [INVARIANTS_CATALOG.md](INVARIANTS_CATALOG.md). It consolidates the 23 invariant-bearing domain documents into 265 module-local statements, adds 30 operational/deployment/release invariants, and indexes 12 system-wide invariant groups plus 15 cross-module transition contracts. The catalogue assigns stable IDs and sets an initial status per invariant; the original module documents remain the normative domain specifications.
+The stable-ID catalogue is [INVARIANTS_CATALOG.md](INVARIANTS_CATALOG.md). It consolidates the 23 invariant-bearing domain documents into 271 module-local statements, adds 31 operational/deployment/release invariants, and indexes 12 system-wide invariant groups plus 15 cross-module transition contracts. The catalogue assigns stable IDs and sets an initial status per invariant; the original module documents remain the normative domain specifications.
 
 **Important baseline distinction:** this catalogue branch was created from `audit/report-2026-12-06` at report commit `deba9cbf31582ead2f4b68c407af813c752be731`. The report commit adds documentation only; the Rust/BPF code under review is based on `33839b48feadeef663062736a1200b0a6c149851`. This is a feature/audit branch, not a claim that `master` has moved from `9969832673f633d451640f2b3c989dd7cb3026a4`.
 
 ### Confirmed violations requiring remediation
 
 - `DET-008`, `CGN-001`, `CGN-003`: the current IPv6 SHM key family-marker XOR does not mathematically guarantee a disjoint IPv4/IPv6 key namespace. The existing tests do not establish cross-family separation.
-- `ENF-016`, `ENF-017`, `XDP-006`, `XDP-008`: reconciliation converts map-enumeration failure to zero occupancy using `.unwrap_or(0)`, conflating observation failure with an empty map and corrupting the counter truth contract.
+- `ENF-016`, `ENF-017`, `XDP-006`, `XDP-008`: reconciliation converts map-enumeration failure to zero occupancy using `.unwrap_or(0)`, conflating observation failure with an empty map and corrupting the counter truth contract.\n- `OPS-031`: `scripts/verify_feature_pack.sh` references missing `src/engine/waf.rs` and asserts `ProtectKernelTunables=false` while the checked-in systemd unit sets it to `true`.
 
-These are source findings, not inherited carry-forward hypotheses. The catalogue currently records nine confirmed findings affecting 15 invariant IDs: two runtime/code findings and six operational/supply-chain findings. They are marked `VIOLATED` in the canonical catalogue. Other catalogue entries remain `UNVERIFIED` until reviewed individually on the exact code baseline.
+These are source findings, not inherited carry-forward hypotheses. The catalogue currently records nine confirmed findings affecting 15 invariant IDs: two runtime/code findings and seven operational/supply-chain/verification-gate findings. They are marked `VIOLATED` in the canonical catalogue. Other catalogue entries remain `UNVERIFIED` until reviewed individually on the exact code baseline.
 
 ### Catalogue verification boundary
 
-The catalogue is an exhaustive consolidation of the currently written module statements plus the operational requirements identified in the inspected installer, release, CI, container, systemd and Kubernetes files; the root library facade now has its own six-entry specification; it is not yet an exhaustive source audit. The 265 module-local statements, 30 operational statements and 12 system groups still require individual source, call-path, failure-mode and test evidence. The 15 flow contracts require integration-level proof. No workspace-wide conformance or zero-violation claim is made.
+The catalogue is an exhaustive consolidation of the currently written module statements plus the operational requirements identified in the inspected installer, release, CI, container, systemd and Kubernetes files; the root library facade now has its own six-entry specification; it is not yet an exhaustive source audit. The 271 module-local statements, 31 operational statements and 12 system groups still require individual source, call-path, failure-mode and test evidence. The 15 flow contracts require integration-level proof. No workspace-wide conformance or zero-violation claim is made.
