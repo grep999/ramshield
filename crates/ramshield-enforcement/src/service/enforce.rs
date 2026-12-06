@@ -264,7 +264,16 @@ impl EnforcementService {
         // detention domains released independently.
         if let Some(network) = cmd.cidr {
             // CIDR detention is its own state domain.
-            self.store.insert_active_cidr(network);
+            // RS-AUD-007: the preflight rejects a full table before journaling;
+            // a `false` here means a concurrent insert consumed the last slot
+            // between preflight and commit. Surface it — the authoritative
+            // state is missing while the WAL record is durable.
+            if !self.store.insert_active_cidr(network) {
+                tracing::error!(
+                    cidr = %network,
+                    "active CIDR table full at commit — authoritative state missing (concurrent admission)"
+                );
+            }
 
             if cmd.ttl_seconds > 0 {
                 // TTL is clamped at every entry point (IPC boundary,
