@@ -45,7 +45,7 @@ The invariant text was carried forward from the earlier audit branch at `89d6ed1
 | 20 | IPC | `src/ipc/INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
 | 21 | CLI | `docs/runtime/CLI_INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
 | 22 | Doctor | `docs/runtime/DOCTOR_INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
-| 23 | Entrypoint | `docs/runtime/MAIN_INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
+| 23 | Entrypoint | `docs/runtime/MAIN_INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |\n| 24 | Root library facade | `src/INVARIANTS.md` | NEW SPECIFICATION — SOURCE CONFORMANCE UNVERIFIED |
 
 The user's 22-item list includes 15 crate documents, the system document, the index, and six daemon/runtime documents. The register has 24 rows because the index is counted as a navigation artifact in addition to the 23 invariant-bearing documents.
 
