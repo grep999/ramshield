@@ -16,6 +16,19 @@ impl HoltWinters {
         }
     }
 
+    /// One-step-ahead forecast from the CURRENT state, without ingesting a
+    /// sample. This is the prior forecast the next observation is scored
+    /// against; `update()` returns the forecast for the tick AFTER the one it
+    /// just consumed, so scoring `y - update(y)` leaks `y` into its own
+    /// baseline. Score against `forecast()` first, then call `update()`.
+    pub fn forecast(&self) -> f64 {
+        if self.tick == 0 {
+            return 0.0;
+        }
+        let ns = self.seasonal[self.tick % self.period];
+        (self.level + self.trend + ns).max(0.0)
+    }
+
     /// Ingest observation `y`, update state, return one-step-ahead forecast.
     pub fn update(&mut self, y: f64) -> f64 {
         if self.tick == 0 {

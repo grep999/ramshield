@@ -219,7 +219,7 @@ tick — with the period defaulting to 3,600 ticks.
 
 ## Testing
 
-21 unit tests in `src/tests/mod.rs`, plus the README-claim guards in
+22 unit tests in `src/tests/mod.rs`, plus the README-claim guards in
 `tests/readme_claims.rs`. The unit tests cover the Holt-Winters forecast
 on synthetic seasonal data, the CUSUM drift detection, the Bayesian
 classification, and the edge cases.

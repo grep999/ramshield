@@ -250,3 +250,22 @@ Rule: a file is COMPLETE only when every implementation line was read. Resume at
 | P-13 | tests/benches/fuzz: `tests/`, `crates/*/tests/`, `benches/`, fuzz targets | 1 | NOT STARTED — assert-as-buggy-behaviour check |
 | P-14 | eBPF runtime load + map-full (A-01 repro) | — | BLOCKED — needs root (uid 1000) |
 | P-15 | live mesh convergence (2-node loopback) | — | BLOCKED — needs cluster; `CARGO_TARGET_DIR=/home/m/.cache/ramshield-mesh-venv cargo test -p ramshield-mesh` = 85+4+4 PASS |
+
+## Audit findings 2026-12-06 (batch 2) — owner-requested
+
+| ID | Files | Resume | Status |
+|----|-------|--------|--------|
+| B2-1 CIDR no admission/memory bound | `crates/ramshield-enforcement/src/service/enforce.rs` commit_block_state; `storage/store/access.rs` active_cidrs | enforce.rs:1 | OPEN — add userspace CIDR cap + policy on kernel-full |
+| B2-2 residual wrong time step | `crates/ramshield-forecasting/src/forecaster.rs` tick_hw:110-113 | forecaster.rs:110 | OPEN — score prior forecast, then update |
+| B2-3 upstream BGP not withdrawn on shutdown | `src/engine/upstream.rs` run:124 | upstream.rs:124 | OPEN — final bgp_withdraw if bgp_announced |
+| B2-4 adaptive sums rates | `crates/ramshield-detection/src/merge.rs` accumulate_bucket | — | FIXED (F-011 integrate) |
+| B2-5 legacy baseline defeats adaptive freeze | `crates/ramshield-detection/src/merge.rs` merge_record:~200 | merge.rs:200 | OPEN — gate legacy update on adaptive_blocked |
+| B2-6 mitigation clock domain | — | — | RETRACTED by reporter |
+| B2-7 mesh gc_tombstones bypasses barrier | `crates/ramshield-mesh/src/aworset.rs` gc_tombstones; maintenance | aworset.rs gc | OPEN — take mutation_lock + snapshot barrier |
+| B2-8 mesh full-sync digest vs recovery frames | `crates/ramshield-mesh/src/transport.rs` canonical_snapshot_digest/complete_recovery | transport.rs digest | OPEN — align wire/digest/reconstruction |
+| B2-9 mapped addr affects IP blocks | `crates/ramshield-enforcement/src/xdp.rs` + storage | xdp.rs canonical | OPEN — same canonicalization for IpAddr keys |
+| B2-10 IPv6 subnet index exhaustion blind spot | `storage/store/subnets.rs` update_subnet_index; MAX_SUBNET_INDEX_KEYS | subnets.rs:138 | OPEN — aging/eviction or fail-safe |
+| B2-11 forecaster flush count as RPS | `forecasting/src/forecaster.rs` tick_hw:106; storage record_flush | forecaster.rs:106 | OPEN — derive rate from elapsed window |
+| B2-12 SYN meters no expiry | `src/engine/synproxy.rs` render_ruleset | synproxy.rs render | OPEN — add meter timeout + capacity |
+| B2-13 webhook I/O no timeout | `src/engine/upstream.rs` post_webhook | — | FIXED (F-026 timeout 5s) |
+| B2-14 RTBH unnegotiated MP-BGP AFI | `crates/ramshield-bgp/src/rtbh.rs` announce_rtbh; session send_open | rtbh.rs:52 | OPEN — legacy NLRI field or negotiate AFI1/SAFI1 |

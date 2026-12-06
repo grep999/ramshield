@@ -122,7 +122,16 @@ pub async fn run(
                 }
             }
             _ = shutdown.changed() => {
-                if *shutdown.borrow() { break; }
+                if *shutdown.borrow() {
+                    // Do not leave an upstream RTBH/FlowSpec blackhole active
+                    // after the daemon stops: withdraw if we announced one.
+                    if bgp_announced
+                        && let Err(e) = bgp_withdraw(&cfg)
+                    {
+                        warn!(error=%e, "upstream BGP mitigation withdrawal on shutdown failed — route may remain active upstream");
+                    }
+                    break;
+                }
             }
         }
     }

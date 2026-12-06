@@ -109,8 +109,13 @@ impl Forecaster {
         // ── Signal extraction ────────────────────────────────────────────────
         let (z_signed, f) = {
             let mut hw = self.hw.lock().await;
-            let f = hw.update(rps);
+            // Score the current observation against the PRIOR forecast, then
+            // update the model — `update()` returns the forecast for the tick
+            // after the one it consumed, so `rps - update(rps)` would leak the
+            // sample into its own baseline.
+            let f = hw.forecast();
             let residual = rps - f;
+            hw.update(rps);
             let z = self.ewma_var.lock().await.update(residual);
             // feed abs residual into PeakReservoir for self-calibrated extremes
             let dev = residual.abs();

@@ -123,6 +123,21 @@ fn reservoir_draw_range_is_candidate_count_not_all_ticks() {
 }
 
 #[test]
+fn forecast_is_prior_and_non_mutating() {
+    // Cause: tick_hw scored `rps - update(rps)`, but update() returns the
+    // forecast for the tick AFTER the one it consumed, leaking the sample
+    // into its own baseline. forecast() is the prior, non-mutating forecast.
+    let mut hw = HoltWinters::new(0.3, 0.1, 0.1, 4);
+    assert_eq!(hw.forecast(), 0.0, "cold start has no prior");
+    hw.update(100.0);
+    let prior = hw.forecast();
+    assert!(prior.is_finite() && prior >= 0.0);
+    // forecast() must not mutate: repeated calls are identical.
+    assert_eq!(hw.forecast(), prior);
+    let _ = hw.update(100.0);
+}
+
+#[test]
 fn all_zero_window_skipped() {
     let store = Arc::new(Store::new(4));
     let cfg = ForecastingConfig::default();
