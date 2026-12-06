@@ -555,7 +555,7 @@ A conformance review must populate the following fields for every ID; do not mar
 
 ## 8. Remaining source-inventory coverage gaps
 
-The recursive source tree at code baseline `33839b48feadeef663062736a1200b0a6c149851` contains 596 tracked blobs, including 169 Rust source files (production code, tests and benchmarks), 87 files under `scripts/`, and 16 GitHub Actions workflow files. The catalogue above consolidates all current module-local invariant statements and adds operational requirements from selected high-impact deployment/release files; it does **not** claim that every one of those source files has been individually audited.
+The recursive source tree at code baseline `33839b48feadeef663062736a1200b0a6c149851` contains 596 tracked blobs, including 196 Rust source files (production code, tests, benchmarks and build scripts), 87 files under `scripts/`, and 16 GitHub Actions workflow files. The catalogue above consolidates all current module-local invariant statements and adds operational requirements from selected high-impact deployment/release files; it does **not** claim that every one of those source files has been individually audited.
 
 The following inventory work remains before the invariant register can be called source-exhaustive:
 
