@@ -281,6 +281,14 @@ impl Config {
             if self.native_ingest.max_events_per_sec == 0 {
                 anyhow::bail!("native_ingest.max_events_per_sec must be > 0");
             }
+            // RS-AUD-004: the packed per-worker counter reserves 32 bits for
+            // the count, so a larger value can never be enforced (it would
+            // saturate at u32::MAX). Reject it instead of silently capping.
+            if self.native_ingest.max_events_per_sec > u32::MAX as u64 {
+                anyhow::bail!(
+                    "native_ingest.max_events_per_sec must be <= u32::MAX (the packed counter's 32-bit count)"
+                );
+            }
         }
         if self.synproxy.enabled {
             if self.synproxy.ports.is_empty() || self.synproxy.ports.len() > 32 {

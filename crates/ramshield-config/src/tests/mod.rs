@@ -655,4 +655,15 @@ fn audit_knobs_default_valid_and_reject_out_of_range() {
     let mut bad = Config::default();
     bad.dashboard.max_tracked_failures = 0;
     assert!(bad.validate().is_err());
+
+    // RS-AUD-004: max_events_per_sec above the packed counter's 32-bit count
+    // is rejected, not silently capped.
+    let mut bad = Config::default();
+    bad.native_ingest.enabled = true;
+    bad.native_ingest.max_events_per_sec = u32::MAX as u64 + 1;
+    assert!(bad.validate().is_err());
+    let mut ok = Config::default();
+    ok.native_ingest.enabled = true;
+    ok.native_ingest.max_events_per_sec = u32::MAX as u64;
+    assert!(ok.validate().is_ok());
 }

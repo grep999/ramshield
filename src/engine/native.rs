@@ -251,7 +251,9 @@ pub fn spawn(
         // before the daemon is told the capture path started.
         // RS-REV-001: epoch and count share one atomic so reset+increment
         // are a single CAS; no separate budget_epoch to race.
-        let budget = Arc::new(AtomicU64::new(0));
+        // RS-AUD-004: max_events_per_sec is a PER-WORKER cap (the effective
+        // ceiling is the value x worker count), so each worker gets its own
+        // budget — a single shared counter enforced one aggregate cap.
         let epoch_base = std::time::Instant::now();
         // Counts how many times the "downstream channel is closed"
         // error was actually EMITTED, shared by every worker so the
@@ -266,7 +268,7 @@ pub fn spawn(
             let txc = tx.clone();
             let stop = shutdown.clone();
             let trusted = trusted_overlay_cidrs.clone();
-            let b = budget.clone();
+            let b = Arc::new(AtomicU64::new(0));
             // RS-004: per-worker epoch so every socket is sampled independently.
             let e = Arc::new(AtomicU64::new(0));
             let base = epoch_base;
