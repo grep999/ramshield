@@ -480,10 +480,34 @@ impl EnforcementService {
             let local_mesh = false;
             incoming_mesh_mutation.is_some() || cmd.source == "mesh" || local_mesh
         };
-        if !skip_capacity_preflight && cmd.cidr.is_none() && self.store.block_capacity_exceeded() {
+        // RS-AUD-006: an occupied entry is updated in place (no new allocation)
+        // so a RAM-exhausted store must still accept a refresh/re-block for an
+        // already-tracked IP. Only NEW entries need capacity.
+        if !skip_capacity_preflight
+            && cmd.cidr.is_none()
+            && self.store.get(&cmd.ip).is_none()
+            && self.store.block_capacity_exceeded()
+        {
             trace!(ip = %cmd.ip, "enforce rejected: store RAM budget exhausted");
             return Err(EnforcementError::Storage(
                 "store RAM budget exhausted; block not journalled".into(),
+            ));
+        }
+        // RS-AUD-007: a full active-CIDR table must fail BEFORE journaling, not
+        // be ignored after the WAL append (which would leave a durable CIDR
+        // record with no authoritative store state — reconcile/checkpoint then
+        // diverge from the dataplane).
+        if !skip_capacity_preflight
+            && cmd.cidr.is_some()
+            && self
+                .store
+                .active_cidrs_len
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= ramshield_storage::Store::MAX_ACTIVE_CIDRS
+        {
+            trace!(cidr = ?cmd.cidr, "enforce rejected: active CIDR table full");
+            return Err(EnforcementError::Storage(
+                "active CIDR table full; block not journalled".into(),
             ));
         }
 

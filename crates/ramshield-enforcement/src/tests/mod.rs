@@ -1562,3 +1562,80 @@ async fn block_at_capacity_is_rejected_before_wal() {
         "capacity failure must surface before the WAL append, got {r:?}"
     );
 }
+
+/// RS-AUD-006: a RAM-exhausted store still accepts a refresh for an
+/// already-tracked IP (occupied update needs no new capacity).
+#[tokio::test]
+async fn block_existing_ip_at_capacity_is_accepted() {
+    let mut s = svc(Box::new(DroppingApplier::new()));
+    s.store
+        .traffic
+        .ram_limit_mb
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    let mut i = 0u32;
+    let rec = |ip: IpAddr| {
+        Value::IpRecord(IpRecord {
+            ip,
+            request_count: 0,
+            ewma_rps: 0.0,
+            cusum_s: 0.0,
+            baseline_rps: 0.0,
+            prev_sample_hot: false,
+            sample_count: 0,
+            relative_breach_streak: 0,
+            pulse_samples_in_window: 0,
+            pulse_window_start_ns: 0,
+            first_seen_ns: 0,
+            last_seen_ns: 0,
+            bytes_in: 0,
+            status_dist: [0; 5],
+            proto_fingerprint: 0,
+            threat_score: 0.0,
+            block_state: BlockState::Clean,
+            variance: 0.1,
+            last_bucket_ns: 0,
+            last_flush_ns: 0,
+            adaptive_sample_count: 0,
+            recovery_count: 0,
+            bucket_accum_pps: 0.0,
+            detector_mode: 0,
+        })
+    };
+    while s
+        .store
+        .insert(
+            IpAddr::from([10, 1, (i >> 8) as u8, i as u8]),
+            rec(IpAddr::from([10, 1, (i >> 8) as u8, i as u8])),
+            None,
+            1 << 20,
+        )
+        .is_ok()
+    {
+        i += 1;
+    }
+    let ip = IpAddr::from([10, 1, 0, 0]);
+    assert!(s.store.get(&ip).is_some(), "target must be tracked");
+    assert!(
+        s.enforce(block_cmd(ip, 60)).await.is_ok(),
+        "refresh of an existing IP at capacity must be accepted"
+    );
+}
+
+/// RS-AUD-007: a full active-CIDR table rejects a new CIDR block before WAL.
+#[tokio::test]
+async fn cidr_block_at_ceiling_is_rejected() {
+    let mut s = svc(Box::new(DroppingApplier::new()));
+    for i in 0..ramshield_storage::Store::MAX_ACTIVE_CIDRS {
+        let ip = IpAddr::from([10, (i >> 8) as u8, i as u8, 0]);
+        s.store.insert_active_cidr(IpNetwork::new(ip, 24).unwrap());
+    }
+    let net = IpNetwork::new("192.0.2.0".parse().unwrap(), 24).unwrap();
+    let cmd = EnforceCommand {
+        cidr: Some(net),
+        ..block_cmd(net.addr(), 60)
+    };
+    assert!(
+        s.enforce(cmd).await.is_err(),
+        "CIDR block at the active ceiling must fail, not diverge"
+    );
+}
