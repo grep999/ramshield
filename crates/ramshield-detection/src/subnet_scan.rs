@@ -314,12 +314,16 @@ impl DetectionEngine {
 pub(crate) fn shm_subnet_key(sk: u128) -> u64 {
     // Extract the 64-bit prefix (upper 64 bits for IPv6 /64).
     let prefix = (sk >> 64) as u64;
-    // F-017: XOR with IPv6 family marker so keys never collide with IPv4 path.
-    // IPv4 subnet_key packs (network << 32 | prefix_len) into u64;
-    // an IPv6 whose upper 64 bits equal that packed value would produce the same key
-    // without the marker. The 0x06_.... marker is in the top 8 bits, well separated
-    // from the 32-bit network/prefix_len input domain used by subnet_key.
-    let prefix = prefix ^ 0x06_00_00_00_00_00_00u64;
+    // F-017: Tag IPv6 with bit 16 so its key space is disjoint from IPv4.
+    // IPv4 subnet_key packs (network << 32 | prefix_len) into u64:
+    // bits 0-7 = prefix_len, bits 8-31 = 0 (always), bits 32-63 = network.
+    // Bit 16 is therefore always 0 for IPv4. Setting it to 1 for every IPv6
+    // key guarantees the two families never share a pre-splitmix64 value, and
+    // since splitmix64 is a bijection, never share a final key either.
+    // The old XOR with 0x06_00_00_00_00_00_00 only toggled bits 61-62, which
+    // IPv4's network address can also set — so an IPv6 whose upper 64 bits
+    // matched (network<<32|prefix_len)^0x06_.... collided with that IPv4 subnet.
+    let prefix = prefix | 0x0000_0000_0001_0000u64;
     // Apply splitmix64 finalizer.
     let mut h = prefix;
     h ^= h >> 30;
@@ -362,5 +366,50 @@ mod shm_key_tests {
         // Both must be non-zero (0 is the SHM empty-slot sentinel).
         assert_ne!(k1, 0);
         assert_ne!(k2, 0);
+    }
+    /// P1: IPv4/IPv6 shm key domains must be disjoint. IPv4 packs
+    /// `(network << 32 | prefix_len)` where bits 8-31 are always 0, so bit 16
+    /// is always 0 for IPv4. IPv6 sets bit 16, so the two pre-splitmix64
+    /// domains never overlap, and since splitmix64 is a bijection, the final
+    /// keys never collide either.
+    ///
+    /// Concrete collision under the old XOR marker: IPv6 0018:0000::/64
+    /// (upper 64 = 0x0018_0000_0000_0000) XOR 0x06_00_00_00_00_00_00 =
+    /// 0x0618_0000_0000_0000, which equals IPv4 6.24.0.0/0 packed as
+    /// (0x0618_0000 << 32 | 0). The bit-16 tag breaks this.
+    #[test]
+    fn v6_key_space_disjoint_from_v4() {
+        use ramshield_cgnat::shm::subnet_key as v4_key;
+        // IPv4 6.24.0.0/0: packed pre-value = 0x0618_0000_0000_0000, bit 16 = 0
+        let v4 = v4_key(0x0618_0000, 0);
+        // IPv6 0018:0000::/64: upper 64 = 0x0018_0000_0000_0000. With the old
+        // XOR marker this pre-value became 0x0618_0000_0000_0000 (same as v4).
+        // With the bit-16 tag it is 0x0018_0000_0001_0000 — bit 16 = 1.
+        let sk: u128 = 0x0018_0000_0000_0000_0000_0000_0000_0000;
+        let v6 = shm_subnet_key(sk);
+        assert_ne!(v4, v6, "IPv6 key must not collide with IPv4 key");
+    }
+    /// P1: no IPv6 key may equal any IPv4 key for a range of inputs.
+    /// Spot-check several IPv4 / IPv6 pairs that the old XOR marker could
+    /// have aliased.
+    #[test]
+    fn v6_key_space_disjoint_from_v4_spot_checks() {
+        use ramshield_cgnat::shm::subnet_key as v4_key;
+        let cases: &[(u32, u8, u128)] = &[
+            // IPv4 10.0.0.0/24 vs IPv6 000a:0000::/64
+            (0x0a00_0000, 24, 0x000a_0000_0000_0000_0000_0000_0000_0000),
+            // IPv4 192.168.1.0/24 vs IPv6 00c0:a800::/64
+            (0xc0_a8_01_00, 24, 0x00c0_a800_0000_0000_0000_0000_0000_0000),
+            // IPv4 0.0.0.0/0 vs IPv6 0000:0000::/64
+            (0x0000_0000, 0, 0x0000_0000_0000_0000_0000_0000_0000_0000),
+        ];
+        for (network, prefix_len, sk) in cases {
+            let v4 = v4_key(*network, *prefix_len);
+            let v6 = shm_subnet_key(*sk);
+            assert_ne!(
+                v4, v6,
+                "IPv6 key for {sk:032x} must not collide with IPv4 {network:08x}/{prefix_len}"
+            );
+        }
     }
 }

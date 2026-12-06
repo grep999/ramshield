@@ -934,18 +934,13 @@ impl XdpApplier for AyaXdpApplier {
         // Rebuild per-family resident counters from actual map occupancy after
         // reconcile (RS-AUD-034/F2: counters must reflect real map state,
         // not stay at the initial zero).
-        self.resident_v4 = self
-            .with_map("BLOCKLIST", |m| {
-                m.iter().map(|(k, _)| k).filter(|k| {
-                    matches!(IpAddr::from(k), IpAddr::V4(_))
-                }).count()
-            })
-            .unwrap_or(0);
-        self.resident_v6 = self
-            .with_map("BLOCKLIST6", |m| {
-                m.iter().map(|(k, _)| k).count()
-            })
-            .unwrap_or(0);
+        self.resident_v4 = self.with_map("BLOCKLIST", |m| {
+            m.iter()
+                .map(|(k, _)| k)
+                .filter(|k| matches!(IpAddr::from(k), IpAddr::V4(_)))
+                .count()
+        })?;
+        self.resident_v6 = self.with_map("BLOCKLIST6", |m| m.iter().map(|(k, _)| k).count())?;
 
         Ok(ReconciliationState {
             last_wal_lsn: 0,
