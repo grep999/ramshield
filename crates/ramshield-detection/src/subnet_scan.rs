@@ -190,6 +190,10 @@ impl DetectionEngine {
             // not a per-second rate (F-020).
             let rate = count.saturating_mul(1_000_000_000) / SUBNET_WINDOW_NS.max(1);
             let subnet_tier = self.cgnat_guard.classify_subnet(cidr.addr(), uniq, rate);
+            // B2-22: only a scan that actually handed a block to enforcement
+            // may consume the window. A cooldown-suppressed or queue-full
+            // decision must leave the accumulated evidence intact.
+            let mut accepted = false;
             if subnet_tier == ramshield_cgnat::CGNAT_TIER_BLOCK {
                 // Same admission gate as per-IP blocks: one /24 decision
                 // re-emitted every 500ms tick would otherwise re-do the
@@ -217,6 +221,7 @@ impl DetectionEngine {
                         warn!(cidr = %cidr, rejected_q, "enforcement queue full; CIDR block rejected");
                     } else {
                         self.metrics.blocks_subnet.fetch_add(1, Ordering::Relaxed);
+                        accepted = true;
                     }
                 }
             }
@@ -283,7 +288,7 @@ impl DetectionEngine {
                     );
                 }
             }
-            if subnet_tier == ramshield_cgnat::CGNAT_TIER_BLOCK {
+            if subnet_tier == ramshield_cgnat::CGNAT_TIER_BLOCK && accepted {
                 // The decision, in operator history — one row keyed by the
                 // network address. blocks_subnet was already counted when the
                 // enforcement command was accepted above (no double count).

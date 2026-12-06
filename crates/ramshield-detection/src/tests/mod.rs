@@ -919,6 +919,52 @@ fn enforcement_drop_is_counted_not_silent() {
     );
 }
 
+/// B2-22: a scan whose block command was rejected (queue full) must NOT
+/// consume the subnet window — the accumulated evidence must survive so the
+/// next scan can still act on it.
+#[test]
+fn rejected_subnet_block_preserves_window() {
+    use tokio::sync::mpsc;
+    let cfg = Config::default().into_handle();
+    let metrics = Arc::new(Metrics::new());
+    let (etx, erx) = mpsc::channel(64);
+    drop(erx); // permanently saturated
+    let store = Arc::new(Store::new(16));
+    let eng = Arc::new(
+        DetectionEngine::try_new(
+            store.clone(),
+            cfg,
+            etx,
+            metrics.clone(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("detection try_new"),
+    );
+
+    let t = now_ns();
+    let events: Vec<_> = (1..=65u8)
+        .flat_map(|h| {
+            let ip = IpAddr::V4(Ipv4Addr::new(172, 16, 31, h));
+            (0..4_000).map(move |i| ev_at(ip, t + i))
+        })
+        .collect();
+    eng.flush_events(&events);
+    eng.subnet_batch_scan();
+
+    let any: IpAddr = "172.16.31.1".parse().unwrap();
+    let sk = subnet_key_u128(any).unwrap();
+    let total = store
+        .subnet_table()
+        .get(&sk)
+        .map(|r| r.total_rps)
+        .unwrap_or(0);
+    assert!(
+        total > 0,
+        "a rejected block must leave the subnet window intact (B2-22), got {total}"
+    );
+    assert!(metrics.enforcement_dropped.load(Ordering::Relaxed) > 0);
+}
+
 fn ev_at(ip: IpAddr, ts: u64) -> ConnectionEvent {
     ConnectionEvent {
         ip,

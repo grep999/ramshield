@@ -276,7 +276,7 @@ Rule: a file is COMPLETE only when every implementation line was read. Resume at
 | B2-19 XDP reconcile loses finite TTL for mapped IPv6 | `crates/ramshield-enforcement/src/xdp.rs` reconcile canonical key→plain v4 TTL lookup | — | CLOSED (canonicalize expected_ttl keys; xdp gate) |
 | B2-20 forecasting consumes stale samples during idle | `forecasting/src/forecaster.rs` tick_hw; storage record_flush only on non-empty flush | — | OPEN (Medium) — publish zero-rate/freshness on idle windows |
 | B2-21 forecasting bypasses mitigation admission | `forecasting/src/forecaster.rs` preemptive_block; enforcement admit_mitigation | — | OPEN (High) — route forecast blocks through admission/dedup |
-| B2-22 subnet detection consumes evidence when no block accepted | `crates/ramshield-detection/src/subnet_scan.rs` reset_subnet_window outside accept branch | — | OPEN (High) — reset only after accepted enforcement |
+| B2-22 subnet detection consumes evidence when no block accepted | `crates/ramshield-detection/src/subnet_scan.rs` reset_subnet_window outside accept branch | — | CLOSED (reset+history gated on accepted; test) |
 | B2-23 startup mistakes pruned WAL for complete history | `ramwal` retention vs `storage` oldest_lsn; `engine/boot.rs` boot_pipeline | — | CLOSED (open() refreshes first_lsn after retention; test) |
 | B2-24 expired WAL re-block resurrects older snapshot block | `storage` recovery final fold; snapshot-seeded Store record not cleaned | — | CLOSED (expired final-fold entry removes seed record; test) |
 | B2-25 IP block journalled before fallible capacity check | `enforcement/service/enforce.rs` enforce_inner WAL append before commit_block_state | — | CLOSED (block_capacity_exceeded preflight before WAL; test) |
