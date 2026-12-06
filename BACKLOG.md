@@ -269,7 +269,7 @@ Rule: a file is COMPLETE only when every implementation line was read. Resume at
 | B2-12 SYN meters no expiry | `src/engine/synproxy.rs` render_ruleset | — | CLOSED (meters get timeout 60s; fixture updated) |
 | B2-13 webhook I/O no timeout | `src/engine/upstream.rs` post_webhook | — | FIXED (F-026 timeout 5s) |
 | B2-14 RTBH unnegotiated MP-BGP AFI | `crates/ramshield-bgp/src/rtbh.rs` announce_rtbh; session send_open | — | CLOSED (announce uses legacy NLRI field; test) |
-| B2-15 k8s node-guard WAL volume not writable | `deploy/k8s/daemonset.yaml` hostPath /var/lib/ramshield; Containerfile.node-guard chown | — | OPEN (Critical, deployment) — provision host dir UID/GID 65532 or fsGroup/initContainer |
+| B2-15 k8s node-guard WAL volume not writable | `deploy/k8s/daemonset.yaml` hostPath /var/lib/ramshield; Containerfile.node-guard chown | — | CLOSED (initContainer chowns hostPath to 65532; k8s test) |
 | B2-16 storage reverse-index lock-order inversion | `storage/store/subnets.rs` subnet_member_count_windowed vs remove/evict_batch | subnets.rs:109 | OPEN (High; daemon-runtime downgraded — remove() only at startup replay) — snapshot members, release index guard before inner lookup |
 | B2-17 discovery replay not idempotent across restarts | `crates/ramshield-discovery/src/lib.rs` record_completed_window; recorded_windows runtime-only | — | OPEN (High) — persist training watermark with profiles |
 | B2-18 FlowSpec encoder accepts unencodable operand widths | `crates/ramshield-bgp/src/flowspec.rs` FlowOperator::operand_len/encode; FlowSpecNLRI::encode | — | OPEN (High) — reject widths ∉ {1,2,4,8} before encode |

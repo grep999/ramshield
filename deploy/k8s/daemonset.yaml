@@ -20,6 +20,26 @@ spec:
       serviceAccountName: ramshield
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
+      # B2-15: Kubernetes creates a missing hostPath DirectoryOrCreate as
+      # root-owned, so the non-root (UID 65532) container cannot create
+      # /var/lib/ramshield/wal. The image's chown is hidden by the hostPath
+      # mount. An initContainer fixes ownership on the host directory before
+      # the daemon starts. hostPath does not honour fsGroup, so this is the
+      # ownership mechanism.
+      initContainers:
+        - name: fix-wal-ownership
+          image: busybox:1.36
+          command: ["sh", "-c", "chown -R 65532:65532 /var/lib/ramshield && chmod 0700 /var/lib/ramshield"]
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
+          volumeMounts:
+            - name: wal-data
+              mountPath: /var/lib/ramshield
       # XDP attaches to the host interface; the daemon must see the host
       # network namespace and its pinned BPF prefix.
       tolerations:
