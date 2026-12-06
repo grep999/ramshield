@@ -610,6 +610,30 @@ mod cidr_capacity_tests {
     }
 }
 
+/// RS-AUD-012: only a genuinely absent key consumes a resident slot.
+fn admit_resident(
+    resident: &mut usize,
+    existed: bool,
+    capacity: usize,
+) -> Result<(), EnforcementError> {
+    if !existed {
+        if *resident >= capacity {
+            return Err(EnforcementError::Xdp(format!(
+                "blocklist at capacity ({resident} resident) — refusing insert that would evict an active block"
+            )));
+        }
+        *resident += 1;
+    }
+    Ok(())
+}
+
+/// RS-AUD-012: roll back a new-key increment when the insert fails.
+fn release_resident(resident: &mut usize, existed: bool) {
+    if !existed {
+        *resident = resident.saturating_sub(1);
+    }
+}
+
 #[async_trait::async_trait]
 impl XdpApplier for AyaXdpApplier {
     fn configure_trusted_overlay(&mut self, cidrs: &[IpNetwork]) -> Result<(), EnforcementError> {
@@ -658,13 +682,12 @@ impl XdpApplier for AyaXdpApplier {
         let now_ns = monotonic_now_ns()?;
         let key = BlocklistKey::from_ip(ip);
         let value = blocklist_value(now_ns, ttl_seconds);
-        if self.resident >= blocklist_capacity() {
-            return Err(EnforcementError::Xdp(format!(
-                "blocklist at capacity ({} resident) — refusing insert that would evict an active block",
-                self.resident
-            )));
-        }
-        self.resident += 1;
+        // RS-AUD-012: a refresh of an already-present key adds no resident
+        // entry. Probe first so the counter tracks real map occupancy.
+        let existed = self
+            .with_map(xdp_map_for(ip), |m| Ok(m.get(&key, 0).is_ok()))
+            .unwrap_or(false);
+        admit_resident(&mut self.resident, existed, blocklist_capacity())?;
         if let Err(e) = self.with_map(xdp_map_for(ip), |m| {
             m.insert(key, value, 0)?;
             // F-06: verify the entry was not silently evicted by LRU.
@@ -676,7 +699,7 @@ impl XdpApplier for AyaXdpApplier {
             }
             Ok(())
         }) {
-            self.resident = self.resident.saturating_sub(1);
+            release_resident(&mut self.resident, existed);
             return Err(e);
         }
         Ok(())
@@ -915,6 +938,30 @@ impl XdpApplier for AyaXdpApplier {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    /// RS-AUD-012: repeated refreshes of an existing key must not consume
+    /// resident capacity; only a genuinely new key increments.
+    #[test]
+    fn refresh_does_not_consume_resident_capacity() {
+        let cap = 3usize;
+        let mut resident = 0usize;
+        // Insert 3 distinct keys.
+        for _ in 0..3 {
+            admit_resident(&mut resident, false, cap).unwrap();
+        }
+        assert_eq!(resident, 3);
+        // A refresh of an existing key is admitted even at capacity.
+        admit_resident(&mut resident, true, cap).unwrap();
+        assert_eq!(resident, 3, "refresh must not change occupancy");
+        // A new key at capacity is refused.
+        assert!(admit_resident(&mut resident, false, cap).is_err());
+        // Release on a failed insert only when the key was new.
+        let mut r2 = 1usize;
+        release_resident(&mut r2, false);
+        assert_eq!(r2, 0);
+        release_resident(&mut r2, true);
+        assert_eq!(r2, 0, "refresh release must not underflow");
+    }
 
     /// Regression for the reconcile re-insert clock (C1). It must read
     /// CLOCK_MONOTONIC (ns since boot), NOT `Instant::now().elapsed()` (≈0 for a

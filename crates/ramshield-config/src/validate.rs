@@ -115,6 +115,19 @@ impl Config {
             anyhow::bail!("detection.pre_aggs_max_size must be between 1 and {MAX_PRE_AGGS_SIZE}");
         }
 
+        // RS-AUD-008: a zero window/threshold silently disables the mechanism
+        // instead of failing config load (zero pulse threshold can never trip
+        // the rising-edge condition; a zero pulse window resets every sample).
+        if self.detection.rate_window_secs == 0 {
+            anyhow::bail!("detection.rate_window_secs must be > 0");
+        }
+        if self.detection.pulse_window_secs == 0 {
+            anyhow::bail!("detection.pulse_window_secs must be > 0");
+        }
+        if self.detection.pulse_threshold_samples == 0 {
+            anyhow::bail!("detection.pulse_threshold_samples must be > 0");
+        }
+
         // L7 detector validation
         if self.detection.l7_rps_threshold == 0 {
             anyhow::bail!("detection.l7_rps_threshold must be > 0");
@@ -532,6 +545,27 @@ impl Config {
                 );
             }
         }
+
+        // RS-AUD-009: the connection handler is fail-closed — a key with no
+        // [[ipc.key_roles]] entry closes every connection before the first
+        // request. Validate the full mapping here so the listener cannot bind
+        // with keys that are guaranteed to be rejected.
+        for role in &self.ipc.key_roles {
+            if !auth_key_ids.contains(&role.key_id) {
+                anyhow::bail!(
+                    "ipc.key_roles references unknown key_id '{}' — not present in ipc.auth_keys",
+                    role.key_id
+                );
+            }
+        }
+        for id in &auth_key_ids {
+            if !self.ipc.key_roles.iter().any(|r| &r.key_id == id) {
+                anyhow::bail!(
+                    "ipc.auth key {id} has no [[ipc.key_roles]] entry; every key needs an explicit role"
+                );
+            }
+        }
+
         if let Some(mll) = self.ipc.max_line_length
             && mll < 256
         {
@@ -667,6 +701,10 @@ mod ipc_key_tests {
         let mut config = Config::default();
         config.ipc.auth_keys =
             vec!["k2:abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567".into()];
+        config.ipc.key_roles = vec![KeyRoleConfig {
+            key_id: "k2".into(),
+            role: KeyRole::Admin,
+        }];
         assert!(config.validate().is_ok());
     }
 }

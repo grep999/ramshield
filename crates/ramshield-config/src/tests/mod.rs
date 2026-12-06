@@ -180,6 +180,46 @@ fn duplicate_ipc_key_ids_are_rejected() {
     assert!(err.contains("duplicate key_id"), "{err}");
 }
 
+/// RS-AUD-009: a key with no role entry, or a role for an unknown key, must
+/// fail validation (the connection handler is fail-closed).
+#[test]
+fn ipc_key_roles_must_cover_every_key() {
+    let mut cfg = Config::default();
+    cfg.ipc.auth_keys = vec!["k1:0102030405060708090a0b0c0d0e0f10".into()];
+    cfg.ipc.key_roles = vec![];
+    let err = cfg.validate().unwrap_err().to_string();
+    assert!(err.contains("no [[ipc.key_roles]] entry"), "{err}");
+
+    // Unknown key_id in key_roles.
+    cfg.ipc.key_roles = vec![KeyRoleConfig {
+        key_id: "other".into(),
+        role: KeyRole::Admin,
+    }];
+    let err = cfg.validate().unwrap_err().to_string();
+    assert!(err.contains("unknown key_id"), "{err}");
+
+    // Matching mapping passes.
+    cfg.ipc.key_roles = vec![KeyRoleConfig {
+        key_id: "k1".into(),
+        role: KeyRole::Admin,
+    }];
+    cfg.validate().unwrap();
+}
+
+/// RS-AUD-008: zero detection windows/thresholds are rejected.
+#[test]
+fn zero_detection_windows_are_rejected() {
+    for bad in [
+        (|d: &mut DetectionConfig| d.rate_window_secs = 0) as fn(&mut DetectionConfig),
+        |d| d.pulse_window_secs = 0,
+        |d| d.pulse_threshold_samples = 0,
+    ] {
+        let mut cfg = Config::default();
+        bad(&mut cfg.detection);
+        assert!(cfg.validate().is_err(), "zero window must be rejected");
+    }
+}
+
 #[test]
 fn resource_limits_are_bounded() {
     let mut cfg = Config::default();
@@ -287,6 +327,10 @@ fn public_binds_produce_exposure_warnings() {
     cfg.ipc.tcp_addr = "0.0.0.0:7890".into();
     cfg.ipc.auth_keys =
         vec!["k1:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021".into()];
+    cfg.ipc.key_roles = vec![KeyRoleConfig {
+        key_id: "k1".into(),
+        role: KeyRole::Admin,
+    }];
     cfg.ipc.behind_tls_proxy = true;
     cfg.dashboard.tls_enabled = true;
     // validate() permits public binds only with explicit TLS/auth assertions;
@@ -339,6 +383,10 @@ fn public_ipc_with_tls_proxy_and_keys_validates() {
     cfg.ipc.tcp_addr = "0.0.0.0:7890".into();
     cfg.ipc.auth_keys =
         vec!["k1:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021".into()];
+    cfg.ipc.key_roles = vec![KeyRoleConfig {
+        key_id: "k1".into(),
+        role: KeyRole::Admin,
+    }];
     cfg.ipc.behind_tls_proxy = true;
     cfg.validate().unwrap();
 }
@@ -379,6 +427,10 @@ fn auth_key_without_key_id_is_rejected() {
 
     // Sanity: the same secret WITH a key_id is accepted.
     cfg.ipc.auth_keys = vec![format!("k1:{hex}")];
+    cfg.ipc.key_roles = vec![KeyRoleConfig {
+        key_id: "k1".into(),
+        role: KeyRole::Admin,
+    }];
     cfg.validate().unwrap();
 }
 
@@ -388,6 +440,10 @@ fn require_auth_with_valid_key_validates() {
     cfg.ipc.require_auth = true;
     cfg.ipc.auth_keys =
         vec!["k1:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021".into()];
+    cfg.ipc.key_roles = vec![KeyRoleConfig {
+        key_id: "k1".into(),
+        role: KeyRole::Admin,
+    }];
     cfg.validate().unwrap();
 }
 

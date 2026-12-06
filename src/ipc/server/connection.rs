@@ -237,7 +237,8 @@ pub(crate) async fn handle_connection(
 }
 
 /// Snapshot the configured authentication keys and role assignments once per connection.
-/// Clients reconnect to pick up rotated keys; unspecified roles default to Telemetry later.
+/// Clients reconnect to pick up rotated keys; a key with no role entry is
+/// fail-closed (rejected at connection setup, and now at config validation).
 struct ResolvedIpcAuth {
     keys: Vec<(String, Vec<u8>)>,
     roles: HashMap<String, KeyRole>,
