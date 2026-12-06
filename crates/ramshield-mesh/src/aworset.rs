@@ -858,6 +858,17 @@ impl AworsetBlocklist {
     /// is the strongest guarantee the current wire format supports. A
     /// per-removal WAL watermark would be strictly stronger.
     pub fn gc_tombstones(&self) {
+        // B2-7: GC must participate in the same mutation + snapshot protocol
+        // as merge_delta/merge_unblock_delta/purge_expired. Without the
+        // barrier a stale merge can observe a tombstone after GC removed it
+        // and resurrect a removed block; without the mutation lock GC can
+        // mutate tombstones while export_snapshot collects the checkpoint.
+        // Lock order matches merge_delta: snapshot_barrier.read() first.
+        let _snapshot_guard = self
+            .snapshot_barrier
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let _mutation_guard = self.mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         // Every declared peer must have acknowledged past the removal. A
         // declared peer that has not acknowledged at all holds collection
         // back: it may still hold the live block.
@@ -2153,6 +2164,40 @@ mod tests {
         assert!(
             done.load(Ordering::SeqCst),
             "purge must complete once the merge lock is released"
+        );
+    }
+
+    #[test]
+    fn gc_tombstones_is_serialized_with_merge_paths() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        // B2-7: GC must block on the mutation lock held by a merge, so it
+        // cannot remove a tombstone a stale merge is about to check.
+        let mesh = Arc::new(AworsetBlocklist::new(1));
+        let lock = mesh.mutation_lock.lock().unwrap();
+        let receiver = mesh.clone();
+        let barrier = Arc::new(Barrier::new(2));
+        let b2 = barrier.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_w = done.clone();
+        let handle = std::thread::spawn(move || {
+            b2.wait();
+            receiver.gc_tombstones();
+            done_w.store(true, Ordering::SeqCst);
+        });
+        barrier.wait();
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "gc must block while a mutation holds the merge lock"
+        );
+        drop(lock);
+        handle.join().unwrap();
+        assert!(
+            done.load(Ordering::SeqCst),
+            "gc must complete once the merge lock is released"
         );
     }
 
