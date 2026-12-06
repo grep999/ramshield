@@ -205,6 +205,148 @@ pub(crate) fn scan_segment<R: Read + Seek>(
     Ok((last_valid, needs_truncate, tail))
 }
 
+/// Read at most `limit` records with `lsn > after_lsn` from one segment,
+/// stopping as soon as the page is full. Returns `(records, last_lsn, stopped)`.
+///
+/// `stopped` is true when the page filled before the segment ended, so the
+/// caller knows a continuation exists without scanning the rest of the WAL.
+/// The LSN>after_lsn filter is applied before the limit, so a page never
+/// returns records at or below the caller's cursor. Read-only: no repair.
+pub(crate) fn page_segment<R: Read + Seek>(
+    file: &mut R,
+    segment_id: u64,
+    after_lsn: Lsn,
+    limit: usize,
+) -> Result<(Vec<RecoveredRecord>, Option<Lsn>, bool), Error> {
+    let mut payload_buf = vec![0u8; MAX_RECORD_SIZE as usize];
+    let mut out: Vec<RecoveredRecord> = Vec::new();
+    let mut last_lsn: Option<Lsn> = None;
+
+    loop {
+        if out.len() >= limit {
+            return Ok((out, last_lsn, true));
+        }
+        let mut peek = [0u8; 1];
+        let n = loop {
+            match file.read(&mut peek) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Error::from_io(e)),
+                Ok(n) => break n,
+            }
+        };
+        if n == 0 {
+            return Ok((out, last_lsn, false));
+        }
+
+        let mut hdr_buf = [0u8; HEADER_SIZE];
+        hdr_buf[0] = peek[0];
+        match file.read_exact(&mut hdr_buf[1..]) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                return Ok((out, last_lsn, false));
+            }
+            Err(e) => return Err(Error::from_io(e)),
+        }
+        let hdr = match RecordHeader::decode(&hdr_buf) {
+            Some(Ok(h)) => h,
+            Some(Err(c)) => {
+                return Err(Error::Corruption {
+                    segment: segment_id,
+                    offset: 0,
+                    reason: c,
+                });
+            }
+            None => return Ok((out, last_lsn, false)),
+        };
+
+        let plen = hdr.payload_len as usize;
+        let mut available = 0usize;
+        while available < plen {
+            let n = match file.read(&mut payload_buf[available..plen]) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Error::from_io(e)),
+                Ok(n) => n,
+            };
+            if n == 0 {
+                break;
+            }
+            available += n;
+        }
+        if available != plen {
+            return Ok((out, last_lsn, false));
+        }
+
+        let payload = &payload_buf[..plen];
+        if let Err(c) = verify_crc(&hdr, payload) {
+            return Err(Error::Corruption {
+                segment: segment_id,
+                offset: 0,
+                reason: c,
+            });
+        }
+
+        // Skip records at or below the cursor without counting them.
+        if hdr.lsn.get() > after_lsn.get() {
+            let decoded =
+                decode_payload(payload, hdr.flags, MAX_RECORD_SIZE as usize).map_err(|reason| {
+                    Error::Corruption {
+                        segment: segment_id,
+                        offset: 0,
+                        reason: Corruption::PayloadDecode {
+                            offset: 0,
+                            lsn: hdr.lsn,
+                            reason,
+                        },
+                    }
+                })?;
+            out.push(RecoveredRecord {
+                lsn: hdr.lsn,
+                payload: decoded,
+            });
+            last_lsn = Some(hdr.lsn);
+        }
+    }
+}
+
+/// Bounded page replay: decode at most `limit` records with `lsn > after_lsn`
+/// across the retained segments, stopping as soon as the page is full.
+///
+/// Returns `(records, has_more)`. `has_more` is true when a record past the
+/// page exists, so the caller can advance the cursor without a full scan
+/// (F-004). Read-only: no repair, no whole-WAL materialization.
+pub fn page(
+    dir: &str,
+    after_lsn: u64,
+    limit: usize,
+) -> Result<(Vec<RecoveredRecord>, bool), Error> {
+    let segs = list_segs(dir).map_err(Error::from_io)?;
+    let after = Lsn::from(after_lsn);
+    let mut out: Vec<RecoveredRecord> = Vec::new();
+    for (i, seg) in segs.iter().enumerate() {
+        let is_last = i + 1 == segs.len();
+        let segment_id = seg
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(crate::segment::parse_seg_idx)
+            .unwrap_or(0);
+        let mut reader = open_segment_read(seg).map_err(Error::from_io)?;
+        let (records, _last, stopped) = page_segment(&mut reader, segment_id, after, limit + 1)?;
+        // A full probe (limit+1) means a record past the page exists.
+        let filled = records.len() > limit;
+        let remaining = limit.saturating_sub(out.len());
+        out.extend(records.into_iter().take(remaining));
+        if filled || stopped {
+            return Ok((out, true));
+        }
+        if out.len() >= limit {
+            // Page filled exactly at a segment boundary: more exists only if
+            // another segment follows.
+            return Ok((out, !is_last));
+        }
+    }
+    Ok((out, false))
+}
+
 /// Full recovery: scan all segments, verify integrity, repair final tail.
 ///
 /// Returns a `Recovery` that also carries the authoritative append boundary,
@@ -531,5 +673,40 @@ mod gap_tests {
         };
         assert!(matches!(err, Error::Corruption { .. }), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+    use crate::record::{HEADER_SIZE, RecordHeader, encode_payload};
+    use crate::testkit::FailingReader;
+    use std::io::{Cursor, Write};
+
+    /// F-004: a bounded page must stop at `limit` records and never read the
+    /// rest of the WAL. The reader fails if page_segment reads past the bytes
+    /// of the first `limit` records, so an early stop is the only pass.
+    #[test]
+    fn page_segment_stops_at_limit_without_reading_past() {
+        let (stored, flags) = encode_payload(b"payload", false, 64);
+        let rec_bytes = (HEADER_SIZE + stored.len()) as u64;
+        let mut bytes = Vec::new();
+        for lsn in 1..=3u64 {
+            let rh = RecordHeader::new(Lsn::new(lsn), &stored, flags);
+            let mut hdr = [0u8; HEADER_SIZE];
+            rh.encode(&mut hdr);
+            bytes.write_all(&hdr).unwrap();
+            bytes.write_all(&stored).unwrap();
+        }
+        // Allow exactly two records' worth of reads, then fail.
+        let mut r = FailingReader::new(
+            Cursor::new(bytes),
+            rec_bytes * 2,
+            ErrorKind::PermissionDenied,
+        );
+        let (recs, last, stopped) = page_segment(&mut r, 1, Lsn::new(0), 2).unwrap();
+        assert_eq!(recs.len(), 2, "page returns exactly the limit");
+        assert_eq!(last, Some(Lsn::new(2)));
+        assert!(stopped, "a full page before segment end means more exists");
     }
 }

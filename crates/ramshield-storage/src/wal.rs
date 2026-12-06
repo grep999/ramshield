@@ -368,20 +368,11 @@ impl Wal {
             )));
         }
         let dir = self.guard.cfg.dir.clone();
-        // Read-only: this WAL is open and may be being appended to right now.
-        let report = ramwal::recovery::verify_dir(&dir).map_err(map_error)?;
-        Self::log_unrepaired_tail(&dir, &report);
-        let mut selected: Vec<_> = report
-            .records
-            .iter()
-            .filter(|record| record.lsn.get() > min_lsn_exclusive)
-            .take(limit.saturating_add(1))
-            .collect();
-        let has_more = selected.len() > limit;
-        if has_more {
-            selected.pop();
-        }
-        let entries = selected
+        // Read-only, bounded: decode at most `limit` records past the cursor
+        // and stop, instead of materializing the whole WAL per page (F-004).
+        let (records, has_more) =
+            ramwal::recovery::page(&dir, min_lsn_exclusive, limit).map_err(map_error)?;
+        let entries = records
             .into_iter()
             .map(|record| {
                 serde_json::from_slice::<WalEntry>(&record.payload)
