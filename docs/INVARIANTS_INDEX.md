@@ -42,6 +42,7 @@ This index is the entry point for the invariant specification. The documents def
 |---|---|---|
 | Dashboard | [dashboard](../src/dashboard/INVARIANTS.md) | Authentication, authorization, configuration mutation, health, and UI/API consistency. |
 | Engine | [engine](../src/engine/INVARIANTS.md) | Boot ordering, readiness, worker lifecycle, capture, shutdown, and cross-component orchestration. |
+| Root library facade | [root library](../src/INVARIANTS.md) | Public re-exports, feature availability, panic-hook lifecycle and facade utility semantics. |
 | IPC | [ipc](../src/ipc/INVARIANTS.md) | Socket lifecycle, authentication, authorization, framing, replay, resource bounds, and handler semantics. |
 | CLI | [CLI](runtime/CLI_INVARIANTS.md) | Argument parsing, command dispatch, exit codes, and side-effect boundaries. |
 | Doctor | [Doctor](runtime/DOCTOR_INVARIANTS.md) | Diagnostics, probes, reporting accuracy, and read-only guarantees. |
