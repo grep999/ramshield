@@ -1,0 +1,41 @@
+# ramshield-enforcement — Invariants
+
+**Meaning:** single-writer coordinator for local security decisions; converts validated commands into authoritative durable lifecycle transitions, then projects state to dataplane.
+
+**Modules:** `applier.rs` projection interface; `replay.rs` WAL reconstruction; `service/enforce.rs` block/unblock; `service/cidr.rs` CIDR; `service/expiry.rs` TTL; `service/mesh.rs` replication handoff; `service/run.rs` actor; `xdp.rs` map/reconcile; `lib.rs` ownership.
+
+## Local invariants
+1. One coordinator serializes local block/unblock/CIDR lifecycle mutations.
+2. Validate and admit before irreversible side effects.
+3. Canonical effective TTL is calculated once and reused in WAL, Store, timer, mesh and XDP.
+4. WAL/Store/TTL/projection ordering is explicit and recoverable.
+5. WAL append then Store rejection is reconciliation-required, not clean uncommitted failure.
+6. committed means authoritative Store plus required durability, not queue acceptance or XDP success.
+7. Projection failure after commit is committed-but-projection-failed with retry/reconcile.
+8. CIDR admission failure propagates; XDP cannot mask absent Store state.
+9. Existing-key update differs from fresh admission at capacity.
+10. Unblock has explicit local-only or durable replicated semantics; no-dot removal is not silently volatile.
+11. Mesh result distinguishes Applied, AlreadyPresent and Rejected.
+12. Rejected mesh mutation cannot be ACKed; WAL/CRDT divergence is reconciled.
+13. prepare_unban and concurrent merge have a linearization barrier.
+14. TTL expiry does not create permanent operator suppression unless explicitly requested.
+15. Suppression state is bounded, lifecycle-managed and restored if authoritative.
+16. XDP counters equal actual occupancy; v4/v6 tracked according to separate map limits.
+17. Map lookup error is not absence. Reconcile updates counters on inserts/deletes and accepts exact-capacity correct state.
+18. Reconcile is idempotent and converges projection to Store.
+19. Replay rebuilds counters, indexes and TTL schedule.
+20. No synchronous mutex guard crosses await; shutdown drains/rejects deterministically.
+
+## Transition state machine
+Received -> Validated -> Admitted -> WAL recorded -> Store committed -> TTL armed -> Projection pending/applied -> Reported.
+No jump from Received/Admitted to committed. Projection failure does not roll back authority.
+
+## Transitions
+Detection/forecasting submit EnforceCommand; dashboard enters same queue; WAL recovers authority; Store is live authority; XDP projection; mesh consumes causal deltas; metrics report stage-specific outcomes.
+
+## Proof obligations
+Queue full rollback, WAL-success/Store-failure recovery, capacity updates, CIDR failure, TTL clamp/replay parity, expiry/suppression, duplicate/rejected mesh delta, ACK, concurrent unblock/block, XDP counter-map parity, exact-capacity reconcile and replay parity.
+
+
+## Commit result vocabulary
+Use explicit outcomes: RejectedBeforeCommit, CommittedProjectionPending, CommittedProjected, AlreadyApplied and ReconciliationRequired. A bool meaning “state changed” must not be reused as operation success.

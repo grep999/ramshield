@@ -1,0 +1,32 @@
+# ramshield-mesh — Invariants
+
+**Meaning:** optional distributed replication. CRDT/transport coordinate peers; they do not replace local authority or directly mutate kernel maps.
+
+**Modules:** `aworset.rs` dots/tombstones/merge; `hlc.rs` hybrid clock; `condition_sync.rs` sync state; `transport.rs` auth/framing/ACK/recovery; `lib.rs` handles/lifecycle.
+
+## Local invariants
+1. Every block dot has stable origin/counter; tombstone causally names removed dots.
+2. Merge is associative, commutative and idempotent for valid deltas.
+3. Result distinguishes Applied, AlreadyPresent/NoChange and Rejected.
+4. Wire, public merge and snapshot validation reject same invalid identity/counter/expiry.
+5. Existing-key updates are allowed at capacity if cardinality does not grow.
+6. Combined live entries+tombstones capacity enforced atomically in every insertion path.
+7. Retained state fits maximum full-recovery snapshot/frame limits.
+8. Tombstone GC has explicit peer membership/ack frontier and bounded offline-peer reset policy.
+9. ACK emitted only after receiver durably/authoritatively accepts state under protocol.
+10. WAL append then rejected CRDT merge cannot be ACKed as applied; reconcile discrepancy.
+11. Unblock is causally complete against concurrent merges; enumeration/removal has linearization point.
+12. HLC values bounded; max restored value cannot overflow next epoch.
+13. Sender/receiver recovery limits agree; every retained state representable or compacted.
+14. Authentication, replay, peer identity and message-size bounds checked before merge.
+15. Mesh failure is visible as degraded replication; local protection remains Store/enforcement.
+
+## Transitions
+Local enforcement commit -> mesh delta. Inbound peer frame -> authenticate -> decode/validate -> WAL as policy requires -> CRDT merge -> local enforcement/reconcile -> ACK cursor. ACK is receiver-state assertion, not socket-delivery assertion.
+
+## Proof obligations
+CRDT algebra, duplicate delivery, update-vs-insert cap, tombstone flood, offline peer, recovery cap, max HLC, invalid snapshot, concurrent block/unblock, WAL-success/merge-reject and ACK cursor.
+
+
+## Tombstone convergence contract
+Combined live-entry+tombstone state must remain within full-recovery representable bounds. Offline peers transition to explicit reset/reseed policy; they cannot force unbounded tombstone retention or be falsely marked converged.

@@ -1,0 +1,30 @@
+# ramshield-cgnat — Invariants
+
+**Meaning:** publishes compact subnet rules for cooperating proxy consumers. SHM is a projection, not authoritative block database.
+
+**Modules:** `cgnat.rs` tier/guard policy; `shm.rs` file/ABI/seqlock; `include/ramshield_shm.h` C contract.
+
+## Local invariants
+1. Rule identity is canonical and family-aware; hash collision cannot overwrite different prefix.
+2. Hash is lookup accelerator only; compare full identity or detect collision.
+3. IPv4/IPv6 occupy distinct key namespaces.
+4. Tier/flags reflect actual classification; SHARED_INFRA only when actually shared.
+5. Expiry unit and clock domain shared by Rust publisher and C consumer. Epoch-ms writer requires same epoch-ms reader.
+6. Expired rules are absent; clock mismatch cannot make rules immortal.
+7. ABI version, size, alignment, offsets, endian interpretation and capacity verified on both sides.
+8. Reset/migration never truncates a mapped file while compatible readers may access it; coordinate/versioned replacement.
+9. Seqlock writer publishes odd before payload and even after payload with release ordering; reader retries odd/change with matching acquire ordering.
+10. Payload read is one coherent generation; no torn seed/metadata.
+11. C prefix helper rejects prefix > family maximum, never clamps.
+12. SHM failure visible; fallback explicit; no false success.
+13. Capacity/probe limits bounded; full table cannot overwrite unrelated rule.
+
+## Transitions
+Detection derives canonical subnet/tier -> CGNAT guard validates -> SHM projects -> C consumer reads ABI and compares correct expiry clock. Store/WAL remains authority.
+
+## Proof obligations
+Rust/C size/offset/alignment, version mismatch, concurrent seqlock, reset with live mapping, v4/v6 collision pairs, reserved key, invalid prefix, TTL parity, full table, flag correctness.
+
+
+## ABI checklist
+C/Rust assert sizeof, alignof, every offsetof, integer width/signedness, endian, seqlock ordering, ABI version, capacity and expiry clock. Layout change requires version negotiation or safe file replacement.

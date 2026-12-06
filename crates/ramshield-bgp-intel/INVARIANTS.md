@@ -1,0 +1,28 @@
+# ramshield-bgp-intel — Invariants
+
+**Meaning:** Prefix Strain Field analytical core. Consumes bounded observations and emits Decision plus evidence-bound expiring Intent. No protocol I/O, WAL, Store or dataplane mutation.
+
+**Modules:** `observation.rs` evidence; `field.rs` nodes/edges/strain; `efficacy.rs` Beta posterior; `decision.rs` action selection; `intent.rs` target binding/fingerprint; `lib.rs` API.
+
+## Local invariants
+1. Observations, weights, confidence, posterior parameters and derived strain are finite and in declared ranges.
+2. NaN/Infinity rejected before arithmetic or mutation.
+3. Batch observation atomic; invalid later node cannot leave earlier nodes modified.
+4. Field dimensions, node indices, edges and work bounded.
+5. Decision deterministic for same field/config/evidence snapshot.
+6. Decision is not authorization; Intent binds exact target, scope, expiry and allowed action.
+7. Prefix/ports immutable after authorization; missing binding is not wildcard permission.
+8. Fingerprint covers all security-relevant fields including target, action params, efficacy, expiry and evidence identity.
+9. Decision ID includes every field whose change materially changes decision.
+10. Expired intent cannot be reused/implicitly renewed.
+11. No BGP encoding, socket, FIFO, XDP, WAL or Store operation.
+
+## Transitions
+Validated analytics -> Observation -> Field -> Decision -> bound Intent -> BGP adapter revalidates fingerprint/target -> protocol object. Peer acceptance remains external.
+
+## Proof obligations
+Nonfinite/extreme weights, invalid-node atomicity, posterior boundaries, deterministic decision, fingerprint mutation matrix, target rebind, missing binding, expiry and adapter parity.
+
+
+## Authorization separation
+Field/Decision are analytical. Only explicit immutable target-bound unexpired Intent crosses to BGP adapter. Adapter revalidates fingerprint and every emitted rule dimension at use time.

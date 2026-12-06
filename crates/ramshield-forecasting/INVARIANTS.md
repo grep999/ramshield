@@ -1,0 +1,27 @@
+# ramshield-forecasting — Invariants
+
+**Meaning:** advisory model over detection history; it proposes candidates but cannot authorize or commit a block.
+
+**Modules:** `models.rs` estimates; `hypothesis.rs` evidence; `forecaster.rs` evaluation/cooldown/dispatch; `lib.rs` worker integration.
+
+## Local invariants
+1. Forecast output is advisory; enforcement is sole commit authority.
+2. Samples carry timestamps/window identity or are drained into a known bounded window; stale samples cannot be reinterpreted as current.
+3. Idle/stale guard cannot leave old un-timestamped samples queued for later combination.
+4. Cooldown begins only after enforcement queue admits command.
+5. Queue rejection rolls back cooldown/dedup reservation.
+6. Capacity pressure cannot clear all active cooldowns; preserve unexpired entries or reject new candidate.
+7. Confidence, horizon and score are finite, bounded and calibrated; NaN/Infinity cannot trigger mitigation.
+8. Model arithmetic and sample count are checked/bounded.
+9. Model state has explicit retention/reset and cannot grow without bound.
+10. Worker enablement/reload semantics are explicit.
+
+## Transitions
+Detection supplies aggregates/evidence -> forecasting emits candidate -> bounded enforcement queue -> enforcement decides/commits -> metrics distinguish forecast/admitted/rejected/committed.
+
+## Proof obligations
+Queue-full retry, cooldown saturation, stale queue across idle, invalid/nonfinite samples, extreme horizons, deterministic replay, worker lifecycle.
+
+
+## Dispatch state machine
+sample -> validate -> bounded model -> candidate -> reserve dispatch -> queue admission -> commit cooldown. Queue failure releases reservation.

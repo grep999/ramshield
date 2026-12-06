@@ -1,0 +1,29 @@
+# ramshield-protocol — Invariants
+
+**Meaning:** wire-level IPC framing, authentication and replay boundary.
+
+**Modules:** `message.rs` framing/types; `auth.rs` HMAC/skew/replay; `auth/replay_store.rs` bounded nonce state; `lib.rs` exports/version.
+
+## Local invariants
+1. Frame length is checked before allocation/indexing/deserialization; maximum applies while reading.
+2. Decoder consumes exactly one frame and rejects truncation, trailing ambiguity and unsupported versions.
+3. Length narrowing is checked.
+4. MAC binds complete canonical bytes, version, key identity and relevant context.
+5. HMAC comparison is constant-time.
+6. Replay protection is mandatory in production verification; omission must not be a normal public production path.
+7. Nonce is recorded only after timestamp/skew and MAC succeed.
+8. Replay state is bounded per key and globally; eviction cannot silently reopen an active replay window.
+9. Clock unit and skew policy are explicit; invalid future timestamps reject.
+10. Auth failures do not leak secret-dependent detail.
+11. Typed Request/Response preserves semantics; cryptographic validity is not operation authorization.
+12. Protocol evolution is versioned and round-trip compatible.
+
+## Transitions
+Connection supplies bounded complete frame -> protocol authenticates/decodes -> IPC authorizes key role -> handler receives typed authorized request -> response encoded with checked lengths/bounded errors.
+
+## Proof obligations
+Fuzz lengths/truncation/trailing bytes/UTF-8; version mismatch; MAC mutation; replay; timestamp boundaries; capacity; key rotation; encode/decode round-trip.
+
+
+## Security ordering
+bounded frame -> version/shape -> timestamp/skew -> MAC -> replay admission -> role authorization -> typed handler. Never record nonce before MAC succeeds; cryptographic validity does not skip role authorization.
