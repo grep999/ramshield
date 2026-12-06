@@ -1526,3 +1526,21 @@ async fn local_enforce_makes_its_wal_record_durable_before_merging() {
         wal.durable_lsn()
     );
 }
+
+/// B2-9: `::ffff:127.0.0.1` must be canonicalized to the v4 loopback and
+/// rejected, not pass the v6 loopback check and be projected as a v4 block.
+#[tokio::test]
+async fn mapped_loopback_is_rejected_after_canonicalization() {
+    let mut s = svc(Box::new(DroppingApplier::new()));
+    let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+    assert!(
+        s.enforce(block_cmd(mapped_loopback, 60)).await.is_err(),
+        "mapped v4 loopback must be rejected after canonicalization"
+    );
+    // A mapped public address is blockable (canonical v4 form).
+    let mapped_public: IpAddr = "::ffff:8.8.8.8".parse().unwrap();
+    assert!(
+        s.enforce(block_cmd(mapped_public, 60)).await.is_ok(),
+        "mapped public address must be blockable"
+    );
+}

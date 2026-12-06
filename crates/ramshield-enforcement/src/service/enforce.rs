@@ -426,6 +426,15 @@ impl EnforcementService {
         incoming_mesh_mutation: Option<PendingMeshMutation>,
         wal_durability: WalDurability,
     ) -> Result<EnforceResult, EnforcementError> {
+        // B2-9: canonicalize the address ONCE at the authoritative boundary so
+        // validation, WAL, the userspace store, the mesh dot and the XDP
+        // projection all agree on the same identity. `::ffff:127.0.0.1` must
+        // be the v4 loopback (rejected below), not a v6 address that passes
+        // the v6 loopback check and is then projected as a v4 block.
+        let cmd = EnforceCommand {
+            ip: ramshield_types::canonical_ip(cmd.ip),
+            ..cmd
+        };
         // Idempotent replay: return what actually happened the first time —
         // a fabricated `xdp_applied: true` would hide a dataplane failure
         // from every retry consumer.
