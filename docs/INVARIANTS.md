@@ -1,3 +1,17 @@
+# Legacy architectural invariants — historical notes
+
+> **Status:** Legacy reference only. This file is retained to preserve the earlier audit notes. It is not the canonical invariant index and must not be used as proof of current implementation behavior. Some statements below may be stale or incomplete.
+
+Use the current canonical documentation:
+
+- [Invariant index](INVARIANTS_INDEX.md)
+- [Current-state register and revalidation backlog](INVARIANTS_CURRENT_STATE.md)
+- [System-wide invariants](GENERAL_ABOVE_MODULE_INVARIANTS.md)
+
+The earlier notes below are historical design assertions. They require source and test traceability against the exact commit being reviewed before they can be classified as implemented.
+
+---
+
 # Architectural invariants (audit §32)
 
 Every production‑mutation path maintains these. A test asserting them after
@@ -147,3 +161,4 @@ integration/diagnostic tests, not by a unit‑level assertion.
 - Dashboard and Prometheus expose the same engine-derived stale value.
 - A configured active XDP dataplane with stale projection cannot report fully
   healthy; fallback policy determines Degraded versus Failed.
+
