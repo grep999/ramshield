@@ -1,6 +1,5 @@
-use ramshield_bgp::intel::{FlowRule, to_flowspec, to_rtbh};
+use ramshield_bgp::intel::{to_flowspec, to_rtbh, FlowRule};
 use ramshield_bgp_intel::{Action, ActionKind, Decision, Field, FieldConfig, Intent, Observation};
-
 fn field(prefix: &str) -> Field {
     let mut f = Field::new(
         vec![prefix.into()],
@@ -100,6 +99,7 @@ fn flowspec_explicit_rule_emits_nlri() {
     };
     let mut i = intent(&d, "203.0.113.1/32", 60, 0);
     i.bind_target_prefix("198.51.100.0/24");
+    i.bind_target_ports(&[53]);
     let rule = FlowRule {
         dest_prefix: "198.51.100.0/24",
         ports: &[53],

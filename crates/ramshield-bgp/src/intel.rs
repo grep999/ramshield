@@ -3,8 +3,7 @@
 //! RTBH /32 and explicit FlowSpec rules are mapped. FlowSpec is never
 //! inferred from a target node; the caller supplies an authorized rule.
 
-use crate::flowspec::FlowSpecNLRI;
-use crate::{BgpError, Result, announce_rtbh};
+use crate::{announce_rtbh, BgpError, FlowSpecNLRI, Result};
 use ramshield_bgp_intel::{ActionKind, Decision, Field, Intent};
 use std::net::IpAddr;
 
@@ -34,22 +33,23 @@ pub fn to_flowspec(
     if !intent.matches_evidence(decision, evidence_hash) {
         return Err(BgpError::Session("FlowSpec intent mismatch".into()));
     }
-    // RS-AUD-026: the intent's authorized prefix and ports must match the rule.
-    if let Some(ref intent_prefix) = intent.target_prefix {
-        if rule.dest_prefix != *intent_prefix {
-            return Err(BgpError::Session(format!(
-                "FlowSpec dest_prefix {:?} does not match authorized {:?}",
-                rule.dest_prefix, intent_prefix
-            )));
-        }
+    // RS-AUD-026: the intent's authorized prefix and ports are REQUIRED for FlowSpec.
+    // An intent without bindings cannot authorize any FlowSpec emission.
+    let intent_prefix = intent.target_prefix.as_deref()
+        .ok_or_else(|| BgpError::Session("FlowSpec intent has no bound target prefix".into()))?;
+    if rule.dest_prefix != intent_prefix {
+        return Err(BgpError::Session(format!(
+            "FlowSpec dest_prefix {:?} does not match authorized {:?}",
+            rule.dest_prefix, intent_prefix
+        )));
     }
-    if let Some(ref intent_ports) = intent.target_ports {
-        if rule.ports != intent_ports.as_slice() {
-            return Err(BgpError::Session(format!(
-                "FlowSpec ports {:?} does not match authorized {:?}",
-                rule.ports, intent_ports
-            )));
-        }
+    let intent_ports = intent.target_ports.as_deref()
+        .ok_or_else(|| BgpError::Session("FlowSpec intent has no bound target ports".into()))?;
+    if rule.ports != intent_ports {
+        return Err(BgpError::Session(format!(
+            "FlowSpec ports {:?} does not match authorized {:?}",
+            rule.ports, intent_ports
+        )));
     }
     let Some(action) = &decision.action else {
         return Ok(None);

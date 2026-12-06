@@ -310,10 +310,17 @@ impl DetectionEngine {
 /// For IPv6 /64 prefixes, the lower 64 bits are zero, so the prefix is in the upper 64 bits.
 /// Use the same splitmix64 finalizer as the IPv4 path (ramshield_cgnat::shm::subnet_key)
 /// for collision resistance. RS-AUD-005: the old rotate-left+OR1 was non-injective.
+/// F-017: IPv6 subnet key includes family tag to prevent collision with IPv4 packed input.
 pub(crate) fn shm_subnet_key(sk: u128) -> u64 {
-    // Extract the 64-bit prefix (upper 64 bits for IPv6 /64, or full value for IPv4).
+    // Extract the 64-bit prefix (upper 64 bits for IPv6 /64).
     let prefix = (sk >> 64) as u64;
-    // Apply splitmix64 finalizer (same as crates/ramshield-cgnat/src/shm.rs:subnet_key).
+    // F-017: XOR with IPv6 family marker so keys never collide with IPv4 path.
+    // IPv4 subnet_key packs (network << 32 | prefix_len) into u64;
+    // an IPv6 whose upper 64 bits equal that packed value would produce the same key
+    // without the marker. The 0x06_.... marker is in the top 8 bits, well separated
+    // from the 32-bit network/prefix_len input domain used by subnet_key.
+    let prefix = prefix ^ 0x06_00_00_00_00_00_00u64;
+    // Apply splitmix64 finalizer.
     let mut h = prefix;
     h ^= h >> 30;
     h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);

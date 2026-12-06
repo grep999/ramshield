@@ -269,10 +269,9 @@ impl EnforcementService {
             // between preflight and commit. Surface it — the authoritative
             // state is missing while the WAL record is durable.
             if !self.store.insert_active_cidr(network) {
-                tracing::error!(
-                    cidr = %network,
-                    "active CIDR table full at commit — authoritative state missing (concurrent admission)"
-                );
+                return Err(EnforcementError::Storage(
+                    "active CIDR table full at commit — authoritative state missing (concurrent admission)".to_string(),
+                ));
             }
 
             if cmd.ttl_seconds > 0 {
