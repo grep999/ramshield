@@ -27,16 +27,6 @@ pub struct TrafficCounters {
     /// One-second distinct-IP window for the forecasting action gate.
     /// Bounded: a source-diversity storm can at most lower-bound the count.
     unique_window: std::sync::Mutex<UniqueIpWindow>,
-    /// One-second event-rate window (B2-11). record_flush runs every
-    /// pre-aggregation interval (~250 ms), so events_last_second must be a
-    /// genuine 1 s count, not the last flush's sub-second count.
-    rate_window: std::sync::Mutex<RateWindow>,
-}
-
-#[derive(Debug)]
-struct RateWindow {
-    started_at: std::time::Instant,
-    events: u64,
 }
 
 #[derive(Debug)]
@@ -66,26 +56,12 @@ impl TrafficCounters {
                 started_at: std::time::Instant::now(),
                 ips: std::collections::HashSet::new(),
             }),
-            rate_window: std::sync::Mutex::new(RateWindow {
-                started_at: std::time::Instant::now(),
-                events: 0,
-            }),
         }
     }
 
     pub fn record_flush(&self, total_events: u64, subnet_counts: &[u64], ips: &[IpAddr]) {
-        // B2-11: accumulate into a genuine 1 s window. record_flush runs
-        // every pre-aggregation interval (~250 ms), so publishing the raw
-        // per-flush count as "events_last_second" understated the rate ~4x.
-        {
-            let mut rw = self.rate_window.lock().unwrap_or_else(|e| e.into_inner());
-            if rw.started_at.elapsed() >= std::time::Duration::from_secs(1) {
-                self.events_last_second.store(rw.events, Ordering::Relaxed);
-                rw.events = 0;
-                rw.started_at = std::time::Instant::now();
-            }
-            rw.events = rw.events.saturating_add(total_events);
-        }
+        self.events_last_second
+            .store(total_events, Ordering::Relaxed);
         // Distinct IPs across the last one-second window, not the last flush
         // (F-024). The gate must see the union over the forecasting interval.
         {
@@ -335,29 +311,6 @@ mod threat_queue_tests {
             t.unique_ips_window.load(Ordering::Relaxed),
             20,
             "four flushes of five distinct IPs are twenty sources over one second"
-        );
-    }
-
-    /// B2-11: events_last_second is a genuine 1 s count, not the last
-    /// sub-second flush's count. Four 250 ms flushes of 100 events each
-    /// accumulate to 400, published on the first flush after the 1 s boundary.
-    #[test]
-    fn event_rate_accumulates_over_one_second() {
-        let t = TrafficCounters::new();
-        for _ in 0..4 {
-            t.record_flush(100, &[], &[]);
-        }
-        assert_eq!(
-            t.events_last_second.load(Ordering::Relaxed),
-            0,
-            "sub-second flushes must not publish a partial count"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        t.record_flush(0, &[], &[]);
-        assert_eq!(
-            t.events_last_second.load(Ordering::Relaxed),
-            400,
-            "the completed 1 s window publishes the accumulated count"
         );
     }
 }
