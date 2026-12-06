@@ -96,7 +96,7 @@ impl BgpSession {
         // RFC 4271 §6.2: hold time must be known before OPEN is received so
         // validate_open can compute the negotiated minimum.
         session.hold_time = config.hold_time;
-        if let Some(key) = &config.peer_shared_key {
+        if let Some(key) = &config.experimental_peer_shared_key {
             session.set_hmac_key(key.clone());
         }
         session

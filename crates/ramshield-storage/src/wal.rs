@@ -213,9 +213,14 @@ impl Wal {
     /// segments on open; the LSN counter resumes from disk state. Callers
     /// must clear the rotation-failure cause first (e.g. remove a stray
     /// directory blocking `create`).
+    ///
+    /// F-022: the old handle is dropped BEFORE recovery, so its BufWriter
+    /// can never flush stale bytes after the new writer has selected its
+    /// starting LSN.
     pub fn reopen(&self) -> Result<()> {
-        let new_inner = Arc::new(RamWal::open(self.guard.cfg.clone()).map_err(map_error)?);
         let mut guard = self.guard.inner.lock().unwrap_or_else(|e| e.into_inner());
+        drop(guard.take());
+        let new_inner = Arc::new(RamWal::open(self.guard.cfg.clone()).map_err(map_error)?);
         *guard = Some(new_inner);
         Ok(())
     }
@@ -956,5 +961,68 @@ mod tests {
             len_after, len_before,
             "a live replay must not truncate or otherwise mutate the active segment"
         );
+    }
+
+    /// F-022: buffered records in the old writer must be flushed before the
+    /// replacement recovers its LSN boundary. Reopening with the old handle
+    /// still alive produced duplicate LSNs when that handle's BufWriter
+    /// flushed after recovery.
+    #[test]
+    fn reopen_flushes_old_buffered_writer_before_recovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(
+            dir.path().to_str().expect("path"),
+            false,
+            Durability::None,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("open");
+        for i in 1..=2u64 {
+            wal.append(&WalEntry::BlockIp {
+                ip: format!("10.9.0.{i}"),
+                reason: "buffered".into(),
+                ttl_secs: None,
+                ts_ns: i,
+            })
+            .expect("append");
+        }
+        // No sync: both records are still in the old BufWriter.
+        wal.reopen().expect("reopen");
+        let third = wal
+            .append(&WalEntry::BlockIp {
+                ip: "10.9.0.3".into(),
+                reason: "post-reopen".into(),
+                ttl_secs: None,
+                ts_ns: 3,
+            })
+            .expect("append after reopen");
+        assert_eq!(
+            third, 3,
+            "recovered LSN boundary must include both buffered records"
+        );
+        drop(wal);
+
+        let entries = Wal::replay_dir(dir.path().to_str().expect("path")).expect("replay");
+        let ips: Vec<_> = entries
+            .iter()
+            .filter_map(|e| match e {
+                WalEntry::BlockIp { ip, .. } => Some(ip.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ips, vec!["10.9.0.1", "10.9.0.2", "10.9.0.3"]);
+        let positions = Wal::open(
+            dir.path().to_str().expect("path"),
+            false,
+            Durability::None,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("reopen")
+        .replay_with_lsn_from(0)
+        .expect("replay with lsn");
+        let lsns: Vec<_> = positions.iter().map(|(lsn, _)| *lsn).collect();
+        assert_eq!(lsns, vec![1, 2, 3], "LSNs must stay strictly increasing");
     }
 }

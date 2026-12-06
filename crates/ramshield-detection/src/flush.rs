@@ -31,14 +31,15 @@ impl DetectionEngine {
         let now = now_ns();
 
         // Incremental counters for forecasting (no full-store scan).
-        let subnet_vals: Vec<u64> = subnet_counts.values().map(|&(ev, _)| ev as u64).collect();
+        let subnet_vals = subnet_histogram(subnet_counts);
         // F7: events_last_second must be a RATE. Prod flushes every 100ms;
         // storing the raw per-flush count lied 10x low to the forecaster.
         // F-15/F-24: a zero window must never divide by zero.
         let rate = total_events.saturating_mul(1_000_000_000) / window_ns.max(1);
+        let flush_ips: Vec<IpAddr> = ip_aggs.iter().map(|(ip, _)| *ip).collect();
         self.store
             .traffic
-            .record_flush(rate, ip_aggs.len() as u64, &subnet_vals);
+            .record_flush(rate, &subnet_vals, &flush_ips);
 
         // Dual-gate leg computed ONCE per subnet per flush (was: one
         // subnet_table read per IP — 256 reads of the same record per /24).
@@ -221,7 +222,7 @@ impl DetectionEngine {
             // ponytail: merge_record does the single store lookup (is_blocked check
             // was a second DashMap hit on the same key).
             let (_ewma_rps, threat, should_block, _was_blocked, stored) =
-                self.merge_record(ip, agg, det, ram_lim, now, sk);
+                self.merge_record(ip, agg, det, ram_lim, now, sk, window_ns);
             if !stored {
                 let exceeded = self
                     .metrics
@@ -388,5 +389,44 @@ impl DetectionEngine {
             hot_subnets,
             "batch flush",
         );
+    }
+}
+
+/// Fixed 256-bucket subnet histogram keyed by a deterministic fold of the
+/// subnet identity. Independent of HashMap iteration order and of which
+/// subnets fall outside an arbitrary first-256 slice.
+fn subnet_histogram(subnet_counts: &HashMap<SubnetKey, (u32, Vec<IpAddr>)>) -> [u64; 256] {
+    let mut hist = [0u64; 256];
+    for (sk, &(events, _)) in subnet_counts {
+        let key = (*sk as u64) ^ ((*sk >> 64) as u64);
+        let bucket = (key % 256) as usize;
+        hist[bucket] = hist[bucket].saturating_add(u64::from(events));
+    }
+    hist
+}
+
+#[cfg(test)]
+mod histogram_tests {
+    use super::*;
+
+    #[test]
+    fn histogram_is_stable_across_insertion_order_and_exceeds_256_subnets() {
+        let make = |reverse: bool| {
+            let mut m: HashMap<SubnetKey, (u32, Vec<IpAddr>)> = HashMap::new();
+            let mut keys: Vec<SubnetKey> = (1..=600u128).map(|i| i << 64).collect();
+            if reverse {
+                keys.reverse();
+            }
+            for key in keys {
+                let v = (((key >> 64) % 17) + 1) as u32;
+                m.insert(key, (v, Vec::new()));
+            }
+            m
+        };
+        let a = subnet_histogram(&make(false));
+        let b = subnet_histogram(&make(true));
+        assert_eq!(a, b);
+        let total: u64 = a.iter().sum();
+        assert_eq!(total, (1..=600).map(|n| (n % 17 + 1) as u64).sum::<u64>());
     }
 }

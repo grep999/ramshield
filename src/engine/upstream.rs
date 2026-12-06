@@ -103,9 +103,20 @@ pub async fn run(
                     if let Some(url) = &cfg.webhook_url
                         && last_signal.elapsed() >= Duration::from_secs(cfg.cooldown_secs)
                     {
-                        match post_webhook(url, &signal).await {
-                            Ok(()) => { last_signal = now; debug!("upstream mitigation webhook delivered"); }
-                            Err(e) => warn!(error=%e, "upstream mitigation webhook failed"),
+                        // F-026: bound connect, write and read together so a
+                        // stalled webhook cannot pin the saturation loop.
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            post_webhook(url, &signal),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                last_signal = now;
+                                debug!("upstream mitigation webhook delivered");
+                            }
+                            Ok(Err(e)) => warn!(error=%e, "upstream mitigation webhook failed"),
+                            Err(_) => warn!("upstream mitigation webhook timed out"),
                         }
                     }
                 }

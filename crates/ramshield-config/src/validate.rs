@@ -58,6 +58,13 @@ impl Config {
         if self.detection.promote_min_events == 0 {
             anyhow::bail!("detection.promote_min_events must be > 0");
         }
+        // F-034: capacity 0 creates a rendezvous channel; producers use
+        // try_send(), so nearly every event would be dropped.
+        if self.detection.batch_channel_capacity == 0
+            || self.detection.batch_channel_capacity > 1_000_000
+        {
+            anyhow::bail!("detection.batch_channel_capacity must be between 1 and 1,000,000");
+        }
         if !self.detection.relative_factor.is_finite() || self.detection.relative_factor < 1.0 {
             anyhow::bail!("detection.relative_factor must be finite and >= 1.0");
         }
@@ -434,6 +441,15 @@ impl Config {
             anyhow::bail!(
                 "dashboard.http_addr binds a public interface ({}) but admin_password_hash is unset — set the hash or bind 127.0.0.1",
                 self.dashboard.http_addr
+            );
+        }
+        // F-033: a malformed PHC string would leave authentication enabled
+        // but make every verification fail closed — no operator can log in.
+        if let Some(hash) = &self.dashboard.admin_password_hash
+            && let Err(error) = argon2::password_hash::PasswordHash::new(hash)
+        {
+            anyhow::bail!(
+                "dashboard.admin_password_hash is not a valid Argon2 PHC string: {error}"
             );
         }
         if is_public_bind(&self.dashboard.http_addr) && !self.dashboard.tls_enabled {

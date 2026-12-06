@@ -92,6 +92,11 @@ impl Decision {
 pub fn choose(field: &Field, actions: &[Action], cfg: DecisionConfig) -> Decision {
     let entropy = field.belief_entropy();
     let mut best = Decision::none(field);
+    // F-011: strain is a physical magnitude and must NOT be normalized in
+    // place. Decision thresholds are defined on the normalized belief, so
+    // derive a temporary distribution locally instead of mutating the field.
+    let total_strain: f64 = field.nodes.iter().map(|n| n.strain.max(0.0)).sum();
+    let total_strain = total_strain.max(f64::EPSILON);
 
     for action in actions {
         let Some(target) = action.target else {
@@ -102,7 +107,7 @@ pub fn choose(field: &Field, actions: &[Action], cfg: DecisionConfig) -> Decisio
         }
         let node = &field.nodes[target];
         let q = node.confidence;
-        let strain = node.strain.max(0.0);
+        let strain = (node.strain.max(0.0) / total_strain).clamp(0.0, 1.0);
         let baseline = node.baseline.max(1.0);
         let (efficacy_mean, efficacy_var) = action
             .efficacy

@@ -74,7 +74,7 @@ impl IpAgg {
                 if let Some(slot) = self
                     .routes
                     .iter_mut()
-                    .find(|r| r.route_hash == l7.route_hash)
+                    .find(|r| r.route_hash == l7.route_hash && r.method == l7.method)
                 {
                     slot.count = slot.count.saturating_add(1);
                     if let Some(h2) = l7.http2 {
@@ -133,7 +133,7 @@ impl IpAgg {
             if let Some(slot) = self
                 .routes
                 .iter_mut()
-                .find(|r| r.route_hash == other_route.route_hash)
+                .find(|r| r.route_hash == other_route.route_hash && r.method == other_route.method)
             {
                 slot.count = slot.count.saturating_add(other_route.count);
                 slot.http2_opened = slot.http2_opened.saturating_add(other_route.http2_opened);
@@ -365,6 +365,47 @@ mod tests {
         assert_eq!(&bytes[..2], &[0x20, 0x01]);
         assert_eq!(&bytes[2..4], &[0x0d, 0xb8]);
     }
+    #[test]
+    fn same_route_different_method_stays_separate() {
+        use ramshield_types::events::{HttpMethod, HttpVersion, L7Metadata};
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11));
+        let ev = |n, method| ConnectionEvent {
+            ip,
+            timestamp_ns: n,
+            bytes: 100,
+            status_code: 200,
+            proto_fingerprint: 0,
+            l7: Some(L7Metadata {
+                host_hash: 1,
+                route_hash: 42,
+                method,
+                version: HttpVersion::Http1,
+                latency_us: 100,
+                request_bytes: 1,
+                response_bytes: 1,
+                http2: None,
+            }),
+        };
+        let mut agg = IpAgg::default();
+        agg.absorb(&ev(1, HttpMethod::Get));
+        agg.absorb(&ev(2, HttpMethod::Post));
+        agg.absorb(&ev(3, HttpMethod::Get));
+        let get = agg
+            .routes
+            .iter()
+            .find(|r| r.method == HttpMethod::Get)
+            .unwrap();
+        let post = agg
+            .routes
+            .iter()
+            .find(|r| r.method == HttpMethod::Post)
+            .unwrap();
+        assert_eq!(get.route_hash, 42);
+        assert_eq!(post.route_hash, 42);
+        assert_eq!(get.count, 2);
+        assert_eq!(post.count, 1);
+    }
+
     #[test]
     fn l7_and_http2_telemetry_is_bounded_and_aggregated() {
         use ramshield_types::events::{Http2Telemetry, HttpMethod, HttpVersion, L7Metadata};

@@ -23,12 +23,13 @@ pub fn to_flowspec(
     rule: &FlowRule<'_>,
     decision: &Decision,
     intent: &Intent,
+    evidence_hash: &str,
     now: u64,
 ) -> Result<Option<Vec<u8>>> {
     if intent.is_expired(now) {
         return Err(BgpError::Session("FlowSpec intent expired".into()));
     }
-    if !intent.matches(decision) {
+    if !intent.matches_evidence(decision, evidence_hash) {
         return Err(BgpError::Session("FlowSpec intent mismatch".into()));
     }
     let Some(action) = &decision.action else {
@@ -52,6 +53,7 @@ pub fn to_rtbh(
     field: &Field,
     decision: &Decision,
     intent: &Intent,
+    evidence_hash: &str,
     local_asn: u16,
     peer_asn: u16,
     now: u64,
@@ -59,7 +61,7 @@ pub fn to_rtbh(
     if intent.is_expired(now) {
         return Err(BgpError::Session("RTBH intent expired".into()));
     }
-    if !intent.matches(decision) {
+    if !intent.matches_evidence(decision, evidence_hash) {
         return Err(BgpError::Session("RTBH intent mismatch".into()));
     }
     let Some(action) = &decision.action else {
@@ -75,6 +77,19 @@ pub fn to_rtbh(
         .nodes
         .get(target)
         .ok_or_else(|| BgpError::Session("RTBH target node missing".into()))?;
+    // The intent authorized a specific prefix; the mutable node index must
+    // not have drifted to a different prefix since then.
+    let Some(bound_prefix) = intent.target_prefix.as_deref() else {
+        return Err(BgpError::Session(
+            "RTBH intent has no bound target prefix".into(),
+        ));
+    };
+    if bound_prefix != node.prefix {
+        return Err(BgpError::Session(format!(
+            "RTBH target prefix changed: intent bound {bound_prefix}, node is {}",
+            node.prefix
+        )));
+    }
     let (ip, len) = match node.prefix.split_once('/') {
         Some((ip, len)) => (
             ip,

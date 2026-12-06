@@ -90,7 +90,7 @@ impl FlowOperator {
     /// Encode operator to a single octet. `end_of_list` is not stored on the
     /// struct: the encoder sets it on the last pair of a component
     /// automatically (RFC 8955 §4.2.1.1 requires exactly one `e` bit).
-    pub fn encode(&self, end_of_list: bool) -> u8 {
+    pub fn encode(&self, comp_type: FlowComponentType, end_of_list: bool) -> u8 {
         let mut b = 0u8;
         if end_of_list {
             b |= 0x80; // e
@@ -106,9 +106,10 @@ impl FlowOperator {
             _ => 0,
         };
         b |= len_bits << 4;
-        if self.mask || self.not {
-            // Bitmask operator (RFC 8955 Figure 3): bits 3-2 reserved, set to
-            // zero here, bit 1 = not, bit 0 = match.
+        if comp_type.is_bitmask() {
+            // Bitmask operator (RFC 8955 Figure 3): chosen by COMPONENT TYPE,
+            // not inferred from which fields happen to be set. Bits 3-2 are
+            // reserved, bit 1 = not, bit 0 = match (F-040).
             if self.not {
                 b |= 0x02;
             }
@@ -194,7 +195,7 @@ impl FlowComponent {
         }
         let last = self.pairs.len().saturating_sub(1);
         for (i, pair) in self.pairs.iter().enumerate() {
-            buf.push(pair.operator.encode(i == last));
+            buf.push(pair.operator.encode(self.comp_type, i == last));
             buf.extend_from_slice(&pair.value);
         }
         buf
@@ -391,11 +392,34 @@ impl FlowSpecNLRI {
                         "FlowSpec numeric component must contain at least one pair".into(),
                     ));
                 }
+                if comp.comp_type.is_bitmask() {
+                    if comp
+                        .pairs
+                        .iter()
+                        .any(|p| p.operator.less_than || p.operator.greater_than)
+                    {
+                        return Err(BgpError::Session(
+                            "FlowSpec bitmask component cannot use numeric comparison fields"
+                                .into(),
+                        ));
+                    }
+                } else if comp.pairs.iter().any(|p| p.operator.not || p.operator.mask) {
+                    return Err(BgpError::Session(
+                        "FlowSpec numeric component cannot use bitmask fields".into(),
+                    ));
+                }
                 for (i, pair) in comp.pairs.iter().enumerate() {
                     if pair.operator.and_mask && i == 0 {
                         return Err(BgpError::Session(
                             "FlowSpec first pair must have AND bit 0".into(),
                         ));
+                    }
+                    // F-040: only 1, 2, 4, 8-octet operands are encodable.
+                    if !matches!(pair.operator.operand_len, 1 | 2 | 4 | 8) {
+                        return Err(BgpError::Session(format!(
+                            "FlowSpec operand length must be 1, 2, 4 or 8, got {}",
+                            pair.operator.operand_len
+                        )));
                     }
                     if pair.value.len() != pair.operator.operand_len as usize {
                         return Err(BgpError::Session(format!(
@@ -555,10 +579,16 @@ mod tests {
             greater_than: true,
             ..FlowOperator::default()
         };
-        assert_eq!(op.encode(true), 0x80 | 0x10 | 0x02 | 0x01);
-        assert_eq!(op.encode(false), 0x10 | 0x02 | 0x01);
+        assert_eq!(
+            op.encode(FlowComponentType::Port, true),
+            0x80 | 0x10 | 0x02 | 0x01
+        );
+        assert_eq!(
+            op.encode(FlowComponentType::Port, false),
+            0x10 | 0x02 | 0x01
+        );
 
-        let (decoded, eol) = FlowOperator::decode(op.encode(true), false);
+        let (decoded, eol) = FlowOperator::decode(op.encode(FlowComponentType::Port, true), false);
         assert!(eol);
         assert_eq!(decoded.operand_len, 2);
         assert!(decoded.equality && decoded.greater_than && !decoded.less_than);
@@ -572,7 +602,7 @@ mod tests {
             mask: true,
             ..FlowOperator::default()
         };
-        let encoded = op.encode(false);
+        let encoded = op.encode(FlowComponentType::TcpFlags, false);
         // RFC 8955 Figure 3: not = bit 1, m = bit 0; bits 3-2 reserved zero.
         assert_eq!(encoded, 0x02 | 0x01);
         let (decoded, _) = FlowOperator::decode(encoded, true);
@@ -634,6 +664,57 @@ mod tests {
         assert_eq!(host.components[0].pairs[0].value, vec![24, 198, 51, 100]);
 
         assert!(FlowSpecNLRI::udp_reflection("198.51.100.0/33", &[53]).is_err());
+    }
+
+    #[test]
+    fn bitmask_component_encoding_is_component_driven() {
+        // F-040: the default numeric equality bit must NOT leak into a
+        // bitmask component's low nibble (the decoder reads it as `m`).
+        let fs = FlowSpecNLRI {
+            components: vec![FlowComponent {
+                comp_type: FlowComponentType::TcpFlags,
+                pairs: vec![FlowPair {
+                    operator: FlowOperator {
+                        operand_len: 2,
+                        ..FlowOperator::default()
+                    },
+                    value: vec![0x08, 0x10],
+                }],
+            }],
+        };
+        let encoded = fs.encode().expect("tcpflags NLRI encodes");
+        let (decoded, used) = FlowSpecNLRI::decode(&encoded).expect("roundtrip");
+        assert_eq!(used, encoded.len());
+        let pair = &decoded.components[0].pairs[0];
+        assert_eq!(pair.value, vec![0x08, 0x10]);
+        assert_eq!(pair.operator.operand_len, 2);
+        assert!(
+            !pair.operator.mask,
+            "default equality bit must not become the bitmask match bit"
+        );
+        assert!(!pair.operator.not);
+    }
+
+    #[test]
+    fn invalid_operand_lengths_are_rejected() {
+        for bad_len in [0u8, 3, 5, 7, 16] {
+            let nlri = FlowSpecNLRI {
+                components: vec![FlowComponent {
+                    comp_type: FlowComponentType::IpProtocol,
+                    pairs: vec![FlowPair {
+                        operator: FlowOperator {
+                            operand_len: bad_len,
+                            ..FlowOperator::default()
+                        },
+                        value: vec![0; bad_len as usize],
+                    }],
+                }],
+            };
+            assert!(
+                nlri.encode().is_err(),
+                "operand_len {bad_len} must be rejected"
+            );
+        }
     }
 
     #[test]

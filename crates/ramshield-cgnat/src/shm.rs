@@ -15,15 +15,17 @@ use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 pub const SHM_TABLE_CAPACITY: usize = 262_144; // 256K rule slots (~16 MiB at 64 B/slot)
 pub const SHM_PROBE_LIMIT: usize = 4;
 
-/// Stable Rust/C slot key for an IPv4 network prefix.
+/// Collision-free Rust/C slot key for an IPv4 network prefix.
+/// The splitmix64 finalizer is a bijection: distinct (network, prefix_len)
+/// pairs never share a key.
 pub fn subnet_key(network: u32, prefix_len: u8) -> u64 {
-    let mut h = network ^ u32::from(prefix_len);
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x85eb_ca6b);
-    h ^= h >> 13;
-    h = h.wrapping_mul(0xc2b2_ae35);
-    h ^= h >> 16;
-    u64::from(h)
+    let mut h = (u64::from(network) << 32) | u64::from(prefix_len);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    h
 }
 
 pub const FLAG_SHARED_INFRA: u8 = 0x01;
@@ -750,12 +752,14 @@ mod path_safety {
     /// implementation breaks one of the two tests.
     #[test]
     fn c_and_rust_slot_key_hash_agree() {
-        assert_eq!(subnet_key(0xC000_0200, 24), 0xff30_6298);
-        assert_eq!(subnet_key(0xC000_0200, 0), 0xab61_6229);
+        assert_eq!(subnet_key(0xC000_0200, 24), 0xb73f_8a41_e96f_3a80);
+        assert_eq!(subnet_key(0xC000_0200, 0), 0xe835_f38f_3e01_5771);
         // The C ipv4 variant masks the client IP to the prefix first, so
         // these are the masked-network vectors.
-        assert_eq!(subnet_key(0xC633_6400, 24), 0x7601_e635);
-        assert_eq!(subnet_key(0xC633_6401, 32), 0x4c38_342d);
+        assert_eq!(subnet_key(0xC633_6400, 24), 0xe281_f370_c880_0982);
+        assert_eq!(subnet_key(0xC633_6401, 32), 0xbdbb_4c16_5c4b_2b43);
+        // Distinct canonical prefixes must never share a key (F-012).
+        assert_ne!(subnet_key(0xC000_0200, 24), subnet_key(0xC000_0238, 32));
     }
 
     /// A rule published under the reserved key 0 would be invisible to every

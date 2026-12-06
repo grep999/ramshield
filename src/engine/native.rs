@@ -1221,6 +1221,10 @@ fn parse_ipv4(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, b
         let (ip, next, syn, frag, _) = parse_ipv4(frame, l4)?;
         return Some((ip, next, syn, frag, true));
     }
+    if proto == 41 && frame.len() >= l4 + 40 {
+        let (ip, next, syn, frag, _) = parse_ipv6(frame, l4)?;
+        return Some((ip, next, syn, frag, true));
+    }
     if proto == 47 && frame.len() >= l4 + 4 {
         let flags = u16::from_be_bytes([frame[l4], frame[l4 + 1]]);
         let inner_proto = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]);
@@ -1360,10 +1364,14 @@ fn parse_ipv6(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, b
         let (ip, proto, syn, frag, _) = parse_ipv6(frame, cursor)?;
         return Some((ip, proto, syn, frag, true));
     }
+    if !fragmented && next == 4 && frame.len() >= cursor + 20 {
+        let (ip, proto, syn, frag, _) = parse_ipv4(frame, cursor)?;
+        return Some((ip, proto, syn, frag, true));
+    }
     if !fragmented && next == 47 && frame.len() >= cursor + 4 {
         let flags = u16::from_be_bytes([frame[cursor], frame[cursor + 1]]);
         let inner_proto = u16::from_be_bytes([frame[cursor + 2], frame[cursor + 3]]);
-        if (flags & 0x4F00) == 0 && inner_proto == 0x86dd && frame.len() >= cursor + 44 {
+        if (flags & 0x4F00) == 0 && (inner_proto == 0x0800 || inner_proto == 0x86dd) {
             let mut inner = cursor + 4;
             if (flags & 0x8000) != 0 {
                 inner += 4;
@@ -1374,7 +1382,17 @@ fn parse_ipv6(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, b
             if (flags & 0x1000) != 0 {
                 inner += 4;
             }
-            let (ip, proto, syn, frag, _) = parse_ipv6(frame, inner)?;
+            let (ip, proto, syn, frag, _) = if inner_proto == 0x0800 {
+                if frame.len() < inner + 20 {
+                    return None;
+                }
+                parse_ipv4(frame, inner)?
+            } else {
+                if frame.len() < inner + 40 {
+                    return None;
+                }
+                parse_ipv6(frame, inner)?
+            };
             return Some((ip, proto, syn, frag, true));
         }
     }
@@ -1897,6 +1915,80 @@ mod tests {
         assert!(!syn);
         assert!(!fragmented);
         assert!(!overlay);
+    }
+
+    fn v4(src: [u8; 4]) -> Vec<u8> {
+        let mut ip = vec![0u8; 20];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&(20u16).to_be_bytes());
+        ip[9] = 6;
+        ip[12..16].copy_from_slice(&src);
+        ip
+    }
+
+    fn v6(src: [u8; 16]) -> Vec<u8> {
+        let mut ip = vec![0u8; 40];
+        ip[0] = 0x60;
+        ip[4..6].copy_from_slice(&(0u16).to_be_bytes());
+        ip[6] = 6;
+        ip[8..24].copy_from_slice(&src);
+        ip
+    }
+
+    /// F-031: an IPv4 packet carrying IPv6 must report the inner source.
+    #[test]
+    fn decapsulates_ipv6_in_ipv4() {
+        let inner = v6(std::net::Ipv6Addr::LOCALHOST.octets());
+        let mut outer = v4([198, 51, 100, 1]);
+        outer[9] = 41;
+        outer[2..4].copy_from_slice(&((20 + 40) as u16).to_be_bytes());
+        outer.extend_from_slice(&inner);
+        let frame = eth(0x0800, &outer);
+        let (src, _, _, _, overlay) = parse_l3(&frame).unwrap();
+        assert_eq!(src, std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+        assert!(overlay);
+    }
+
+    /// F-031: an IPv6 packet carrying IPv4 must report the inner source.
+    #[test]
+    fn decapsulates_ipv4_in_ipv6() {
+        let inner = v4([198, 51, 100, 9]);
+        let mut outer = v6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        outer[6] = 4;
+        outer[4..6].copy_from_slice(&(20u16).to_be_bytes());
+        outer.extend_from_slice(&inner);
+        let frame = eth(0x86dd, &outer);
+        let (src, _, _, _, overlay) = parse_l3(&frame).unwrap();
+        assert_eq!(src, "198.51.100.9".parse::<std::net::IpAddr>().unwrap());
+        assert!(overlay);
+    }
+
+    /// F-031: GRE over IPv6 accepts an IPv4 inner packet.
+    #[test]
+    fn decapsulates_ipv4_in_gre_over_ipv6() {
+        let mut outer = v6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        outer[6] = 47;
+        outer[4..6].copy_from_slice(&((20 + 4) as u16).to_be_bytes());
+        outer.extend_from_slice(&[0, 0, 0x08, 0x00]);
+        outer.extend_from_slice(&v4([198, 51, 100, 9]));
+        let frame = eth(0x86dd, &outer);
+        let (src, _, _, _, overlay) = parse_l3(&frame).unwrap();
+        assert_eq!(src, "198.51.100.9".parse::<std::net::IpAddr>().unwrap());
+        assert!(overlay);
+    }
+
+    /// F-031: GRE over IPv4 already accepted IPv6; keep both directions.
+    #[test]
+    fn decapsulates_ipv6_in_gre_over_ipv4() {
+        let mut outer = v4([198, 51, 100, 1]);
+        outer[9] = 47;
+        outer[2..4].copy_from_slice(&((20 + 4 + 40) as u16).to_be_bytes());
+        outer.extend_from_slice(&[0, 0, 0x86, 0xdd]);
+        outer.extend_from_slice(&v6(std::net::Ipv6Addr::LOCALHOST.octets()));
+        let frame = eth(0x0800, &outer);
+        let (src, _, _, _, overlay) = parse_l3(&frame).unwrap();
+        assert_eq!(src, std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+        assert!(overlay);
     }
 
     /// A synthetic Ethernet+IPv4+TCP frame the native producer accepts.

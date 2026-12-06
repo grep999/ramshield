@@ -10,29 +10,28 @@
 #define RAMSHIELD_SHM_PROBE_LIMIT 4
 #define RAMSHIELD_FLAG_SHARED_INFRA 0x01
 
+/* Bijective 64-bit finalizer over the full (network, prefix_len) identity. */
 static inline uint64_t
 ramshield_subnet_key(uint32_t network, uint8_t prefix_len)
 {
-    uint32_t h = network ^ (uint32_t)prefix_len;
-    h ^= h >> 16;
-    h *= 0x85ebca6bU;
-    h ^= h >> 13;
-    h *= 0xc2b2ae35U;
-    h ^= h >> 16;
-    return (uint64_t)h;
+    uint64_t h = ((uint64_t)network << 32) | (uint64_t)prefix_len;
+    h ^= h >> 30;
+    h *= UINT64_C(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    h *= UINT64_C(0x94d049bb133111eb);
+    h ^= h >> 31;
+    return h;
 }
 
 static inline uint64_t
 ramshield_ipv4_subnet_key(uint32_t client_ip, uint8_t prefix_len)
 {
     if (prefix_len > 32 || prefix_len == 0) {
-        /* A prefix this table cannot represent. Both cases hash to the
-         * reserved key 0: an out-of-range prefix is rejected outright, and a
-         * /0 prefix masks to network 0, which hashes to 0. Key 0 is the
-         * empty-slot sentinel, so a rule stored under it is invisible to
-         * every reader. Do not use the result of this helper as a key for
-         * an unrepresentable prefix -- use ramshield_shm_read_ipv4_ex, which
-         * reports it as INVALID. */
+        /* A prefix this table cannot represent. A /0 masks to network 0,
+         * which yields the reserved key 0 (the empty-slot sentinel); an
+         * out-of-range prefix is rejected outright. Do not use the result
+         * of this helper as a key for an unrepresentable prefix -- use
+         * ramshield_shm_read_ipv4_ex, which reports it as INVALID. */
         return 0;
     }
     uint32_t mask = prefix_len == 0 ? 0 : 0xffffffffU << (32 - prefix_len);
@@ -153,10 +152,8 @@ ramshield_shm_read_ex(const RamshieldShmRuleEntry *table,
      * never prove one absent either. Reject it rather than report a miss
      * for a key that cannot exist.
      *
-     * Key 0 is not only the /0 case: the slot-key mixer is 0-preserving, so
-     * a key is 0 exactly when the masked network address equals its prefix
-     * length -- every /0, and 0.0.0.32/32 among others. The publisher
-     * refuses all of them the same way. */
+     * The slot-key mixer is bijective, so key 0 occurs only for the
+     * (network=0, prefix_len=0) identity. The publisher refuses it. */
     if (table == NULL || hash == 0) {
         return RAMSHIELD_SHM_INVALID;
     }

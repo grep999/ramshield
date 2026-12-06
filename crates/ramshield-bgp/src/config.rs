@@ -26,8 +26,10 @@ pub struct BgpConfig {
     pub schmitt_engage_secs: u16,
     /// Schmitt trigger disengage threshold (seconds)
     pub schmitt_disengage_secs: u16,
-    /// Optional shared key for TCP-MD5/HMAC authentication
-    pub peer_shared_key: Option<Vec<u8>>,
+    /// EXPERIMENTAL: appends a private 32-byte HMAC tag after every BGP PDU.
+    /// This is NOT TCP-MD5 or TCP-AO and will not interoperate with a
+    /// standard BGP peer. Leave unset unless both ends run RamShield.
+    pub experimental_peer_shared_key: Option<Vec<u8>>,
 }
 
 /// Secret bytes stay out of logs and panic messages.
@@ -46,8 +48,11 @@ impl std::fmt::Debug for BgpConfig {
             .field("schmitt_engage_secs", &self.schmitt_engage_secs)
             .field("schmitt_disengage_secs", &self.schmitt_disengage_secs)
             .field(
-                "peer_shared_key",
-                &self.peer_shared_key.as_ref().map(|_| "[REDACTED]"),
+                "experimental_peer_shared_key",
+                &self
+                    .experimental_peer_shared_key
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
             )
             .finish()
     }
@@ -69,7 +74,7 @@ impl BgpConfig {
             max_reconnect_attempts: 10,
             schmitt_engage_secs: 5,
             schmitt_disengage_secs: 15,
-            peer_shared_key: None,
+            experimental_peer_shared_key: None,
         }
     }
 
@@ -124,9 +129,13 @@ impl BgpConfig {
                     .into(),
             ));
         }
-        if self.peer_shared_key.as_ref().is_some_and(|k| k.is_empty()) {
+        if self
+            .experimental_peer_shared_key
+            .as_ref()
+            .is_some_and(|k| k.is_empty())
+        {
             return Err(BgpError::Session(
-                "peer_shared_key must not be empty".into(),
+                "experimental_peer_shared_key must not be empty".into(),
             ));
         }
         Ok(())
@@ -147,7 +156,7 @@ impl BgpConfig {
             max_reconnect_attempts: Option<u8>,
             schmitt_engage_secs: Option<u16>,
             schmitt_disengage_secs: Option<u16>,
-            peer_shared_key: Option<String>,
+            experimental_peer_shared_key: Option<String>,
         }
 
         let toml: TomlConfig =
@@ -177,11 +186,10 @@ impl BgpConfig {
         if let Some(d) = toml.schmitt_disengage_secs {
             cfg.schmitt_disengage_secs = d;
         }
-        if let Some(k) = toml.peer_shared_key {
-            cfg.peer_shared_key = Some(
-                hex::decode(k.trim())
-                    .map_err(|e| BgpError::Session(format!("bad peer_shared_key hex: {e}")))?,
-            );
+        if let Some(k) = toml.experimental_peer_shared_key {
+            cfg.experimental_peer_shared_key = Some(hex::decode(k.trim()).map_err(|e| {
+                BgpError::Session(format!("bad experimental_peer_shared_key hex: {e}"))
+            })?);
         }
         cfg.validate()?;
         Ok(cfg)
@@ -303,7 +311,7 @@ mod tests {
             (
                 "empty key",
                 BgpConfig {
-                    peer_shared_key: Some(Vec::new()),
+                    experimental_peer_shared_key: Some(Vec::new()),
                     ..base
                 },
             ),

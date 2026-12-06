@@ -688,9 +688,10 @@ fn v6_subnet_swarm_blocks_via_index_cardinality() {
         DetectionEngine::try_new(store, cfg, etx, metrics, Arc::new(AtomicBool::new(false)))
             .expect("detection try_new"),
     );
-    // 65 distinct hosts in 2001:db8:abcd::/64, 800 events each =
-    // 65 uniq / 52,000 events — crosses the deterministic classifier
-    // gate (hosts > 64 && rate > 50_000) → one CIDR block decision.
+    // 65 distinct hosts in 2001:db8:abcd::/64, 4,000 events each =
+    // 260,000 events over the 4 s window = 65,000 RPS — crosses the
+    // deterministic classifier gate (hosts > 64 && rate > 50_000 RPS)
+    // → one CIDR block decision.
     let hosts: Vec<IpAddr> = (1..=65u16)
         .map(|o| {
             IpAddr::V6(std::net::Ipv6Addr::new(
@@ -702,7 +703,7 @@ fn v6_subnet_swarm_blocks_via_index_cardinality() {
         .iter()
         .flat_map(|ip| {
             let base = now_ns();
-            (0..800u64).map(move |i| ev_at(*ip, base + i))
+            (0..4_000u64).map(move |i| ev_at(*ip, base + i))
         })
         .collect();
     eng.flush_events(&events);
@@ -847,11 +848,11 @@ fn subnet_rate_accumulates_across_scans_until_block() {
     let hosts: Vec<IpAddr> = (1..=250u8)
         .map(|o| IpAddr::V4(Ipv4Addr::new(192, 0, 2, o)))
         .collect();
-    // 3 x 18k events, 1 s apart — all inside SUBNET_WINDOW_NS (4 s),
-    // 54k total: crosses the 50k TIER_BLOCK floor only in full.
+    // 3 x 70k events, 1 s apart — all inside SUBNET_WINDOW_NS (4 s),
+    // 210k total = 52,500 RPS: crosses the 50k TIER_BLOCK floor only in full.
     let t0 = 5_000_000_000_000u64;
     for i in 0..3u64 {
-        store.merge_subnet_window(sk, net, 18_000, Some(&hosts), t0 + i * 1_000_000_000);
+        store.merge_subnet_window(sk, net, 70_000, Some(&hosts), t0 + i * 1_000_000_000);
         eng.subnet_batch_scan();
     }
 
@@ -866,7 +867,7 @@ fn subnet_rate_accumulates_across_scans_until_block() {
     assert_eq!(
         subnet_blocks.len(),
         1,
-        "one /24 decision for a 54k burst spread over the 4 s window"
+        "one /24 decision for a 210k burst spread over the 4 s window"
     );
     assert_eq!(
         subnet_blocks[0].cidr,
@@ -899,12 +900,13 @@ fn enforcement_drop_is_counted_not_silent() {
         .expect("detection try_new"),
     );
 
-    // CGNAT_TIER_BLOCK needs hosts > 64 AND rate > 50_000: 65 x 800.
+    // CGNAT_TIER_BLOCK needs hosts > 64 AND rate > 50_000 RPS:
+    // 65 x 4,000 = 260k events over the 4 s window = 65,000 RPS.
     let t = now_ns();
     let events: Vec<_> = (1..=65u8)
         .flat_map(|h| {
             let ip = IpAddr::V4(Ipv4Addr::new(172, 16, 30, h));
-            (0..800).map(move |i| ev_at(ip, t + i))
+            (0..4_000).map(move |i| ev_at(ip, t + i))
         })
         .collect();
     eng.flush_events(&events);
@@ -1158,13 +1160,14 @@ fn subnet_decision_is_one_block_not_one_per_member() {
     let eng = Arc::new(
         DetectionEngine::try_new(store, cfg, etx, metrics, shutdown).expect("detection try_new"),
     );
-    // CGNAT_TIER_BLOCK needs hosts > 64 AND rate > 50_000, so the
-    // enforcement command is actually emitted: 65 hosts x 800 = 52_000.
+    // CGNAT_TIER_BLOCK needs hosts > 64 AND rate > 50_000 RPS, so the
+    // enforcement command is actually emitted: 65 hosts x 4,000 =
+    // 260,000 events over the 4 s window = 65,000 RPS.
     let t = now_ns();
     let events: Vec<_> = (1..=65u8)
         .flat_map(|h| {
             let ip = IpAddr::V4(Ipv4Addr::new(172, 16, 30, h));
-            (0..800).map(move |i| ev_at(ip, t + i))
+            (0..4_000).map(move |i| ev_at(ip, t + i))
         })
         .collect();
     eng.flush_events(&events);

@@ -75,12 +75,12 @@ Optional fields and defaults:
 | `max_reconnect_attempts` | `10` |
 | `schmitt_engage_secs` | `5` |
 | `schmitt_disengage_secs` | `15` |
-| `peer_shared_key` | none (hex-encoded bytes) |
+| `experimental_peer_shared_key` | none (hex-encoded bytes, EXPERIMENTAL; NOT TCP-MD5/TCP-AO) |
 
 `validate()` rejects ASN 0, port 0, hold time 1 or 2, keepalive above hold
 time, zero connect-retry or engage interval, disengage interval not greater
 than engage, a zero or non-unicast `router_id` for either eBGP or iBGP, and an empty shared key.
-`BgpConfig`'s `Debug` prints `peer_shared_key` as `[REDACTED]`.
+`BgpConfig`'s `Debug` prints `experimental_peer_shared_key` as `[REDACTED]`.
 
 ## Schmitt trigger
 

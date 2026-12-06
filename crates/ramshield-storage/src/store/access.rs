@@ -59,11 +59,11 @@ impl Store {
                     crate::sub_saturating_u64(&self.blocked_count, 1);
                     self.blocked_set.remove(key);
                 }
-                let value = o.remove().value;
-                // P0 fix: subnet_index must be cleaned here too, same reason
-                // as evict_batch — stale entries leak without this.
+                // F-019: update the reverse index while the inner shard lock
+                // is still held. A reinsertion for this IP must wait, so it
+                // cannot be indexed before this removal's index cleanup.
                 self.update_subnet_index(*key, subnet_key_u128(*key), true);
-                Some(value)
+                Some(o.remove().value)
             }
             dashmap::Entry::Vacant(_) => None,
         }

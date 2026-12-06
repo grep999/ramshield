@@ -61,9 +61,10 @@ impl Store {
                     crate::sub_saturating_u64(&self.blocked_count, 1);
                     self.blocked_set.remove(key);
                 }
-                e.remove_entry();
-                // P0 fix: stale subnet_index entries leaked forever.
+                // F-019: index cleanup under the inner shard lock so a
+                // concurrent reinsertion cannot be erased by this removal.
                 self.update_subnet_index(*key, subnet_key_u128(*key), true);
+                e.remove_entry();
             }
         }
     }

@@ -11,7 +11,11 @@ pub struct Intent {
     pub action: Action,
     pub score: f64,
     pub confidence: f64,
+    pub entropy: f64,
     pub evidence_hash: String,
+    /// Immutable prefix resolved when the intent was authorized. The adapter
+    /// refuses to resolve a mutable node index to a different prefix.
+    pub target_prefix: Option<String>,
     pub expires_at: u64,
 }
 
@@ -51,15 +55,26 @@ impl Intent {
             action,
             score: decision.score,
             confidence: decision.confidence,
+            entropy: decision.entropy,
             evidence_hash: evidence_hash.to_string(),
+            target_prefix: None,
             expires_at,
         })
+    }
+
+    /// Bind the intent to the immutable prefix that was authorized at
+    /// decision time. The BGP adapter refuses a target index whose prefix
+    /// no longer matches.
+    pub fn bind_target_prefix(&mut self, prefix: impl Into<String>) {
+        self.target_prefix = Some(prefix.into());
     }
 
     pub fn is_expired(&self, now: u64) -> bool {
         now >= self.expires_at
     }
 
+    /// Full decision fingerprint: action fields, score, confidence and
+    /// entropy must all match the intent that was authorized.
     pub fn matches(&self, decision: &Decision) -> bool {
         match (&self.action, &decision.action) {
             (a, Some(b)) => {
@@ -69,9 +84,17 @@ impl Intent {
                     && a.collateral == b.collateral
                     && a.churn == b.churn
                     && a.cost == b.cost
+                    && self.score == decision.score
+                    && self.confidence == decision.confidence
+                    && self.entropy == decision.entropy
             }
             _ => false,
         }
+    }
+
+    /// The intent's evidence must still be the evidence in hand.
+    pub fn matches_evidence(&self, decision: &Decision, evidence_hash: &str) -> bool {
+        self.matches(decision) && self.evidence_hash == evidence_hash
     }
 }
 

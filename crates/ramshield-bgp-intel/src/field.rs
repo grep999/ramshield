@@ -139,7 +139,8 @@ impl Field {
             let next = (1.0 - k) * old[i] + k * (excess + c * inflow);
             self.nodes[i].strain = next.clamp(0.0, MAX_STRAIN);
         }
-        self.normalize_belief();
+        // Physical strain is never normalized in place; belief_entropy()
+        // derives a temporary distribution locally.
     }
 
     /// Apply an intervention effect at one node. Negative effect reduces
@@ -187,21 +188,46 @@ impl Field {
     fn total_strain(&self) -> f64 {
         self.nodes.iter().map(|n| n.strain).sum()
     }
+}
 
-    fn normalize_belief(&mut self) {
-        if self.nodes.is_empty() {
-            return;
+#[cfg(test)]
+mod field_tests {
+    use super::*;
+
+    #[test]
+    fn all_zero_field_stays_zero_after_step() {
+        let mut f = Field::new(
+            vec!["192.0.2.0/24".into(), "192.0.2.1/32".into()],
+            vec![100.0, 100.0],
+            vec![],
+            FieldConfig::default(),
+        )
+        .unwrap();
+        f.step();
+        f.step();
+        for n in &f.nodes {
+            assert_eq!(n.strain, 0.0);
         }
-        let total = self.total_strain();
-        if total <= f64::EPSILON {
-            let p = 1.0 / self.nodes.len() as f64;
-            for n in &mut self.nodes {
-                n.strain = p;
-            }
-            return;
-        }
-        for n in &mut self.nodes {
-            n.strain /= total;
-        }
+        assert_eq!(f.total_strain(), 0.0);
+        assert_eq!(f.belief_entropy(), 0.0);
+    }
+
+    #[test]
+    fn below_baseline_observation_creates_no_strain() {
+        let mut f = Field::new(
+            vec!["192.0.2.0/24".into()],
+            vec![100.0],
+            vec![],
+            FieldConfig::default(),
+        )
+        .unwrap();
+        f.observe(&[crate::observation::Observation {
+            node: 0,
+            mass: 50.0,
+            confidence: 1.0,
+        }])
+        .unwrap();
+        f.step();
+        assert_eq!(f.nodes[0].strain, 0.0);
     }
 }

@@ -18,15 +18,18 @@ fn test_flow_component_encode_decode_operator() {
     // RFC 8955 Figure 2 numeric operator:
     //   e(0x80) a(0x40) len(bits 5-4) 0(0x08) lt(0x04) gt(0x02) eq(0x01)
     let eq1 = FlowOperator::default(); // equality, 1 octet
-    assert_eq!(eq1.encode(false), 0x01);
+    assert_eq!(eq1.encode(FlowComponentType::Port, false), 0x01);
 
     // equality + 2-octet value, end-of-list set
     let eq2 = FlowOperator {
         operand_len: 2,
         ..FlowOperator::default()
     };
-    assert_eq!(eq2.encode(true), 0x80 | 0x10 | 0x01);
-    assert_eq!(eq2.encode(false), 0x10 | 0x01);
+    assert_eq!(
+        eq2.encode(FlowComponentType::Port, true),
+        0x80 | 0x10 | 0x01
+    );
+    assert_eq!(eq2.encode(FlowComponentType::Port, false), 0x10 | 0x01);
 
     // bitmask (RFC 8955 Figure 3): not(0x02) + match(0x01), 1 octet
     let bm = FlowOperator {
@@ -34,14 +37,14 @@ fn test_flow_component_encode_decode_operator() {
         mask: true,
         ..FlowOperator::default()
     };
-    assert_eq!(bm.encode(false), 0x03);
+    assert_eq!(bm.encode(FlowComponentType::TcpFlags, false), 0x03);
 
     // decode recovers both forms
-    let (d, eol) = FlowOperator::decode(eq2.encode(true), false);
+    let (d, eol) = FlowOperator::decode(eq2.encode(FlowComponentType::Port, true), false);
     assert!(eol);
     assert_eq!(d.operand_len, 2);
     assert!(d.equality);
-    let (d2, _) = FlowOperator::decode(bm.encode(false), true);
+    let (d2, _) = FlowOperator::decode(bm.encode(FlowComponentType::TcpFlags, false), true);
     assert!(d2.not && d2.mask);
 }
 
@@ -410,7 +413,7 @@ fn test_hmac_verify() {
 #[test]
 fn test_config_debug_redacts_peer_key() {
     let cfg = BgpConfig {
-        peer_shared_key: Some(vec![0xAA, 0xBB]),
+        experimental_peer_shared_key: Some(vec![0xAA, 0xBB]),
         ..Default::default()
     };
     let debug = format!("{cfg:?}");

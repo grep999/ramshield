@@ -24,6 +24,19 @@ pub struct TrafficCounters {
     pub capacity_exceeded_ips: AtomicU64,
     /// Process uptime in seconds.
     pub uptime_secs: AtomicU64,
+    /// One-second distinct-IP window for the forecasting action gate.
+    /// Bounded: a source-diversity storm can at most lower-bound the count.
+    unique_window: std::sync::Mutex<UniqueIpWindow>,
+}
+
+#[derive(Debug)]
+struct UniqueIpWindow {
+    started_at: std::time::Instant,
+    ips: std::collections::HashSet<IpAddr>,
+}
+
+impl UniqueIpWindow {
+    const MAX_IPS: usize = 65_536;
 }
 
 impl TrafficCounters {
@@ -39,13 +52,33 @@ impl TrafficCounters {
             used_bytes: AtomicU64::new(0),
             capacity_exceeded_ips: AtomicU64::new(0),
             uptime_secs: AtomicU64::new(0),
+            unique_window: std::sync::Mutex::new(UniqueIpWindow {
+                started_at: std::time::Instant::now(),
+                ips: std::collections::HashSet::new(),
+            }),
         }
     }
 
-    pub fn record_flush(&self, total_events: u64, unique_ips: u64, subnet_counts: &[u64]) {
+    pub fn record_flush(&self, total_events: u64, subnet_counts: &[u64], ips: &[IpAddr]) {
         self.events_last_second
             .store(total_events, Ordering::Relaxed);
-        self.unique_ips_window.store(unique_ips, Ordering::Relaxed);
+        // Distinct IPs across the last one-second window, not the last flush
+        // (F-024). The gate must see the union over the forecasting interval.
+        {
+            let mut window = self.unique_window.lock().unwrap_or_else(|e| e.into_inner());
+            if window.started_at.elapsed() >= std::time::Duration::from_secs(1) {
+                window.ips.clear();
+                window.started_at = std::time::Instant::now();
+            }
+            for ip in ips {
+                if window.ips.len() >= UniqueIpWindow::MAX_IPS {
+                    break;
+                }
+                window.ips.insert(*ip);
+            }
+            self.unique_ips_window
+                .store(window.ips.len() as u64, Ordering::Relaxed);
+        }
         // Snapshot semantics: this flush's counts fully replace the previous
         // window. Only zero the slots BEYOND the incoming range — slots
         // inside the range are about to be overwritten with the new value
@@ -263,5 +296,21 @@ mod threat_queue_tests {
         let before = t.threat_samples_dropped.load(Ordering::Relaxed);
         t.push_threat_samples(vec![("1.2.3.5".parse().unwrap(), 1.0)]);
         assert_eq!(t.threat_samples_dropped.load(Ordering::Relaxed), before + 1);
+    }
+
+    #[test]
+    fn unique_ip_window_unions_multiple_subsecond_flushes() {
+        let t = TrafficCounters::new();
+        for flush in 0..4u32 {
+            let ips: Vec<IpAddr> = (0..5)
+                .map(|i| std::net::Ipv4Addr::new(10, flush as u8, 0, i as u8 + 1).into())
+                .collect();
+            t.record_flush(1, &[], &ips);
+        }
+        assert_eq!(
+            t.unique_ips_window.load(Ordering::Relaxed),
+            20,
+            "four flushes of five distinct IPs are twenty sources over one second"
+        );
     }
 }

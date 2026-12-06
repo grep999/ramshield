@@ -31,16 +31,20 @@ fn decision(target: usize) -> Decision {
     }
 }
 
-fn intent(d: &Decision, ttl: u64, now: u64) -> Intent {
-    Intent::new(d, "evidence", now, ttl).unwrap()
+fn intent(d: &Decision, prefix: &str, ttl: u64, now: u64) -> Intent {
+    let mut i = Intent::new(d, "evidence", now, ttl).unwrap();
+    i.bind_target_prefix(prefix);
+    i
 }
 
 #[test]
 fn rtbh_adapter_emits_update_for_v4_32() {
     let f = field("203.0.113.1/32");
     let d = decision(0);
-    let i = intent(&d, 60, 0);
-    let bytes = to_rtbh(&f, &d, &i, 65001, 65002, 0).unwrap().unwrap();
+    let i = intent(&d, "203.0.113.1/32", 60, 0);
+    let bytes = to_rtbh(&f, &d, &i, "evidence", 65001, 65002, 0)
+        .unwrap()
+        .unwrap();
     assert_eq!(&bytes[..16], &[0xff; 16]);
     assert_eq!(bytes[18], 2);
 }
@@ -49,8 +53,8 @@ fn rtbh_adapter_emits_update_for_v4_32() {
 fn rtbh_adapter_rejects_non_32() {
     let f = field("203.0.113.0/24");
     let d = decision(0);
-    let i = intent(&d, 60, 0);
-    assert!(to_rtbh(&f, &d, &i, 65001, 65002, 0).is_err());
+    let i = intent(&d, "203.0.113.0/24", 60, 0);
+    assert!(to_rtbh(&f, &d, &i, "evidence", 65001, 65002, 0).is_err());
 }
 
 #[test]
@@ -70,8 +74,12 @@ fn non_rtbh_decision_is_noop() {
         confidence: 1.0,
         entropy: 0.0,
     };
-    let i = intent(&d, 60, 0);
-    assert!(to_rtbh(&f, &d, &i, 65001, 65002, 0).unwrap().is_none());
+    let i = intent(&d, "203.0.113.1/32", 60, 0);
+    assert!(
+        to_rtbh(&f, &d, &i, "evidence", 65001, 65002, 0)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -90,12 +98,12 @@ fn flowspec_explicit_rule_emits_nlri() {
         confidence: 1.0,
         entropy: 0.0,
     };
-    let i = intent(&d, 60, 0);
+    let i = intent(&d, "203.0.113.1/32", 60, 0);
     let rule = FlowRule {
         dest_prefix: "198.51.100.0/24",
         ports: &[53],
     };
-    let bytes = to_flowspec(&rule, &d, &i, 0).unwrap().unwrap();
+    let bytes = to_flowspec(&rule, &d, &i, "evidence", 0).unwrap().unwrap();
     assert_eq!(bytes[1], 1); // DestPrefix component
 }
 
@@ -103,8 +111,8 @@ fn flowspec_explicit_rule_emits_nlri() {
 fn expired_intent_is_rejected() {
     let f = field("203.0.113.1/32");
     let d = decision(0);
-    let i = intent(&d, 60, 0);
-    assert!(to_rtbh(&f, &d, &i, 65001, 65002, 60).is_err());
+    let i = intent(&d, "203.0.113.1/32", 60, 0);
+    assert!(to_rtbh(&f, &d, &i, "evidence", 65001, 65002, 60).is_err());
 }
 
 #[test]
@@ -125,6 +133,29 @@ fn mismatched_intent_is_rejected() {
         confidence: 1.0,
         entropy: 0.0,
     };
-    let i = Intent::new(&other, "other", 0, 60).unwrap();
-    assert!(to_rtbh(&f, &d, &i, 65001, 65002, 0).is_err());
+    let mut i = Intent::new(&other, "other", 0, 60).unwrap();
+    i.bind_target_prefix("203.0.113.1/32");
+    assert!(to_rtbh(&f, &d, &i, "other", 65001, 65002, 0).is_err());
+}
+
+#[test]
+fn intent_rejects_changed_prefix_decision_and_evidence() {
+    let mut f = field("203.0.113.1/32");
+    let d = decision(0);
+    let i = intent(&d, "203.0.113.1/32", 60, 0);
+
+    f.nodes[0].prefix = "198.51.100.9/32".into();
+    assert!(to_rtbh(&f, &d, &i, "evidence", 65001, 65002, 0).is_err());
+    f.nodes[0].prefix = "203.0.113.1/32".into();
+
+    let mut changed = d.clone();
+    changed.score += 0.5;
+    assert!(to_rtbh(&f, &changed, &i, "evidence", 65001, 65002, 0).is_err());
+    changed = d.clone();
+    changed.confidence = 0.5;
+    assert!(to_rtbh(&f, &changed, &i, "evidence", 65001, 65002, 0).is_err());
+    changed = d.clone();
+    changed.entropy = 0.5;
+    assert!(to_rtbh(&f, &changed, &i, "evidence", 65001, 65002, 0).is_err());
+    assert!(to_rtbh(&f, &d, &i, "new-evidence", 65001, 65002, 0).is_err());
 }

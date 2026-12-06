@@ -85,17 +85,14 @@ pub async fn serve(engine: Arc<Engine>, addr: &str, cfg: &Config) -> Result<(), 
         .with_state(app_state.clone())
         // CORS must be OUTERMOST layer (applied first in chain) so that
         // preflight OPTIONS and Origin/Referer checks run before auth middleware.
-        // Auth on → same-origin only. Open dashboard (loopback, no password)
-        // keeps permissive CORS for local tooling.
+        // No cross-origin access by default, authenticated or not (F-030).
+        // Local tools use same-origin requests; add an explicit allowlist here
+        // only when a trusted origin is configured.
         .layer(axum_mw::from_fn_with_state(
             app_state.clone(),
             auth::require_auth,
         ))
-        .layer(if app_state.auth.enabled() {
-            CorsLayer::new()
-        } else {
-            CorsLayer::permissive()
-        });
+        .layer(CorsLayer::new());
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -463,6 +460,30 @@ async fn api_set_config(
         .as_ref()
         .and_then(|d| d.admin_password_hash.clone());
     let dashboard_supplied = patch.dashboard.is_some();
+    if let Some(v) = &patch.dashboard {
+        let current = &state.engine.config.load().dashboard;
+        // F-029: these settings are copied into AuthState at startup and
+        // have no live propagation path. Reject the patch instead of
+        // returning success while the old policy stays enforced.
+        let restart_required = v.session_ttl_secs != current.session_ttl_secs
+            || v.max_login_attempts != current.max_login_attempts
+            || v.max_password_length != current.max_password_length
+            || v.trusted_proxies != current.trusted_proxies
+            || v.cookie_secure != current.cookie_secure
+            || v.argon2_parallelism != current.argon2_parallelism
+            || v.max_tracked_failures != current.max_tracked_failures
+            || v.tls_enabled != current.tls_enabled;
+        if restart_required {
+            warn!("config patch rejected: a dashboard authentication setting requires a restart");
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ConfigResponse {
+                    ok: false,
+                    config: ConfigView::from_config(&state.engine.config.load()),
+                }),
+            );
+        }
+    }
     if let Some(v) = patch.dashboard {
         if v.require_auth_for_config
             && !state.engine.config.load().dashboard.require_auth_for_config

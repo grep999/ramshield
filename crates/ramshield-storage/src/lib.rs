@@ -108,6 +108,8 @@ pub struct Store {
     /// F-19: exact key count for the cardinality ceiling (the DashMap len()
     /// scan cannot be called while holding a shard lock).
     subnet_index_len: Arc<AtomicUsize>,
+    /// Hard admission ceiling for the subnet aggregate table (F-021).
+    subnet_table_len: Arc<AtomicUsize>,
     /// P0 index: currently-blocked IPs. Maintained during insert/remove/evict
     /// to make `get_all_blocked_ips` O(B) instead of O(N) on XDP reconcile.
     /// B = number of blocked IPs (typically 50-200), N = total store size (100k+).
@@ -147,6 +149,11 @@ pub struct Store {
 type DashSet<T> = DashMap<T, (), ahash::RandomState>;
 
 impl Store {
+    /// Admission counter for the subnet aggregate table.
+    pub fn subnet_table_counter(&self) -> &AtomicUsize {
+        &self.subnet_table_len
+    }
+
     pub fn new(shard_count: usize) -> Self {
         let shards = shard_count.next_power_of_two();
         tracing::debug!("Store::new - Initializing store with {} shards", shards);
@@ -164,6 +171,7 @@ impl Store {
                 32,
             )),
             subnet_index_len: Arc::new(AtomicUsize::new(0)),
+            subnet_table_len: Arc::new(AtomicUsize::new(0)),
             blocked_set: Arc::new(DashSet::with_hasher_and_shard_amount(
                 ahash::RandomState::new(),
                 32,

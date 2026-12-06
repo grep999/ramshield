@@ -205,7 +205,6 @@ impl EnforcementService {
                     }
                     // mesh_purge_ticks is owned by the real purge site
                     // (coordinator maintenance sweep), not this tick loop.
-                    if self.shutdown.load(Ordering::Acquire) { break; }
                 }
                 cmd = command_rx.recv() => {
                     match cmd {
@@ -218,6 +217,12 @@ impl EnforcementService {
                 }
             }
             if self.shutdown.load(Ordering::Acquire) {
+                // F-027: drain commands already accepted before exiting.
+                while let Ok(cmd) = command_rx.try_recv() {
+                    if let Err(e) = self.enforce(cmd).await {
+                        error!("Enforcement failed during shutdown drain: {}", e);
+                    }
+                }
                 break;
             }
         }

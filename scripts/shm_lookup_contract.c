@@ -252,13 +252,15 @@ static void test_prefix_boundaries(void)
  * breaks one of the two tests. */
 static void test_key_parity_with_rust(void)
 {
-    CHECK(ramshield_subnet_key(0xC0000200u, 24) == UINT64_C(0xff306298),
+    CHECK(ramshield_subnet_key(0xC0000200u, 24) == UINT64_C(0xb73f8a41e96f3a80),
           "C subnet_key disagrees with the Rust vector (network 192.0.2.0/24)");
-    CHECK(ramshield_subnet_key(0xC0000200u, 0) == UINT64_C(0xab616229),
-          "C subnet_key disagrees with the Rust vector (prefix 0)");
-    CHECK(ramshield_ipv4_subnet_key(0xC6336401u, 24) == UINT64_C(0x7601e635),
+    CHECK(ramshield_subnet_key(0xC0000200u, 0) == UINT64_C(0xe835f38f3e015771),
+          "C subnet_key disagrees with the Rust vector (/0)");
+    CHECK(ramshield_subnet_key(0xC0000200u, 24) != ramshield_subnet_key(0xC0000238u, 32),
+          "distinct canonical prefixes must not share a slot key");
+    CHECK(ramshield_ipv4_subnet_key(0xC6336401u, 24) == UINT64_C(0xe281f370c8800982),
           "C ipv4 subnet_key disagrees with the Rust vector (198.51.100.1/24)");
-    CHECK(ramshield_ipv4_subnet_key(0xC6336401u, 32) == UINT64_C(0x4c38342d),
+    CHECK(ramshield_ipv4_subnet_key(0xC6336401u, 32) == UINT64_C(0xbdbb4c165c4b2b43),
           "C ipv4 subnet_key disagrees with the Rust vector (198.51.100.1/32)");
     CHECK(ramshield_ipv4_subnet_key(0xC6336401u, 0) == 0,
           "a /0 prefix must map to the reserved key 0, not to a usable key");

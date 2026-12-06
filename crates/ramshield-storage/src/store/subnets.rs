@@ -4,6 +4,8 @@ impl Store {
     /// Merge subnet-scale counters from a batch flush (O(subnets in batch)).
     /// Windowed: entries older than `window_ns` reset before adding, so a /24
     /// can't accumulate across windows and false-positive the batch blocker.
+    pub const MAX_SUBNET_TABLE_KEYS: usize = 100_000;
+
     pub fn merge_subnet_window(
         &self,
         key: SubnetKey,
@@ -18,8 +20,25 @@ impl Store {
         // dropped the lock between read and write, so two concurrent
         // callers for the same subnet would both see the same baseline,
         // both compute stale deltas, and lose one update.
-        self.subnet_table
-            .entry(key)
+        //
+        // F-021: a new key is admitted only if the hard table ceiling has
+        // room. Reservation and entry creation happen under the same shard
+        // lock, so concurrent workers cannot both reserve one new key.
+        use dashmap::mapref::entry::Entry;
+        let entry = self.subnet_table.entry(key);
+        if matches!(&entry, Entry::Vacant(_))
+            && self
+                .subnet_table_len
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| (n < Self::MAX_SUBNET_TABLE_KEYS).then_some(n + 1),
+                )
+                .is_err()
+        {
+            return;
+        }
+        entry
             .and_modify(|rec| {
                 // NTP step guard: the clock regressed (wall `now_ns()` is
                 // non-monotonic). Never let a stepped-back timestamp set the
@@ -154,27 +173,32 @@ impl Store {
             // Hard cardinality ceiling: IPv6 prefix hopping can manufacture an
             // unbounded number of /64 keys. Detection continues to operate, but
             // the reverse index refuses new keys once bounded capacity is reached.
-            // F-19: check-then-act on `len()` raced with concurrent inserts.
-            // The counter is the gate, reserved with a CAS before the insert.
-            let is_new = !self.subnet_index.contains_key(&sk);
-            if is_new
-                && self
-                    .subnet_index_len
-                    .try_update(
-                        std::sync::atomic::Ordering::SeqCst,
-                        std::sync::atomic::Ordering::SeqCst,
-                        |n| (n < Self::MAX_SUBNET_INDEX_KEYS).then_some(n + 1),
-                    )
-                    .is_err()
-            {
-                return;
+            // F-18: reserve capacity and create the entry under ONE shard lock;
+            // two workers that both saw `!contains_key` used to reserve twice
+            // for a single map entry.
+            use dashmap::mapref::entry::Entry;
+            match self.subnet_index.entry(sk) {
+                Entry::Occupied(mut e) => {
+                    e.get_mut().insert(ip_key);
+                }
+                Entry::Vacant(v) => {
+                    if self
+                        .subnet_index_len
+                        .try_update(
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                            |n| (n < Self::MAX_SUBNET_INDEX_KEYS).then_some(n + 1),
+                        )
+                        .is_err()
+                    {
+                        return;
+                    }
+                    v.insert(std::collections::HashSet::with_hasher(
+                        ahash::RandomState::new(),
+                    ))
+                    .insert(ip_key);
+                }
             }
-            self.subnet_index
-                .entry(sk)
-                .or_insert_with(
-                    || std::collections::HashSet::with_hasher(ahash::RandomState::new()),
-                )
-                .insert(ip_key);
         }
     }
 }
@@ -199,5 +223,49 @@ mod window_tests {
         store.merge_subnet_window(key, net, 10, None, start + 4_000_000_000);
         let rec = store.subnet_table().get(&key).unwrap();
         assert_eq!(rec.total_rps, 10, "previous window must have been reset");
+    }
+
+    /// F-021: fresh subnet keys are refused once the hard ceiling is reached.
+    #[test]
+    fn subnet_table_hard_caps_fresh_keys() {
+        let store = Store::new(16);
+        let ip = |i: usize| {
+            IpAddr::V4(std::net::Ipv4Addr::new(
+                (i & 0xff) as u8,
+                ((i >> 8) & 0xff) as u8,
+                ((i >> 16) & 0xff) as u8,
+                1,
+            ))
+        };
+        for i in 0..Store::MAX_SUBNET_TABLE_KEYS {
+            let a = ip(i);
+            store.merge_subnet_window(
+                crate::subnet_key_u128(a).unwrap(),
+                IpNetwork::new(a, 24).unwrap(),
+                1,
+                None,
+                1_000_000_000,
+            );
+        }
+        assert_eq!(store.subnet_table().len(), Store::MAX_SUBNET_TABLE_KEYS);
+        let extra = ip(Store::MAX_SUBNET_TABLE_KEYS);
+        store.merge_subnet_window(
+            crate::subnet_key_u128(extra).unwrap(),
+            IpNetwork::new(extra, 24).unwrap(),
+            1,
+            None,
+            1_000_000_000,
+        );
+        assert_eq!(
+            store.subnet_table().len(),
+            Store::MAX_SUBNET_TABLE_KEYS,
+            "admission must be refused at the ceiling"
+        );
+        assert_eq!(
+            store
+                .subnet_table_counter()
+                .load(std::sync::atomic::Ordering::Relaxed),
+            Store::MAX_SUBNET_TABLE_KEYS
+        );
     }
 }

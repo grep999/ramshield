@@ -116,7 +116,13 @@ impl DetectionEngine {
                     .collect();
                 candidates.truncate(st.len().saturating_sub(80_000)); // evict down to 80K
                 for key in candidates {
-                    st.remove(&key);
+                    if st.remove(&key).is_some() {
+                        let _ = self.store.subnet_table_counter().try_update(
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                            |n| n.checked_sub(1),
+                        );
+                    }
                 }
             }
         }
@@ -180,7 +186,10 @@ impl DetectionEngine {
             // The CIDR is one decision. Exact-IP expansion leaves rotating
             // hosts uncovered; the XDP LPM map enforces the complete prefix.
             let now = now_ns();
-            let subnet_tier = self.cgnat_guard.classify_subnet(cidr.addr(), uniq, count);
+            // `count` is event volume over the fixed 4 s subnet window,
+            // not a per-second rate (F-020).
+            let rate = count.saturating_mul(1_000_000_000) / SUBNET_WINDOW_NS.max(1);
+            let subnet_tier = self.cgnat_guard.classify_subnet(cidr.addr(), uniq, rate);
             if subnet_tier == ramshield_cgnat::CGNAT_TIER_BLOCK {
                 // Same admission gate as per-IP blocks: one /24 decision
                 // re-emitted every 500ms tick would otherwise re-do the
@@ -300,6 +309,7 @@ pub(crate) fn shm_subnet_key(sk: u128) -> u64 {
 
 #[cfg(test)]
 mod shm_key_tests {
+    use super::*;
     /// F-015: `sk as u64` was 0 for every IPv6 /64 (the empty-slot sentinel).
     #[test]
     fn v6_subnet_key_is_never_the_reserved_zero() {

@@ -195,7 +195,7 @@ async fn main() -> Result<()> {
     let engine = Arc::new(Engine::new(config.clone(), store.clone(), metrics.clone()));
     // F-18: the engine thread is intentionally detached — process exit covers
     // it; shutdown joins only the detection workers.
-    let _engine_handle = engine
+    let engine_handle = engine
         .clone()
         .start_async()
         .context("failed to start engine pipeline")?;
@@ -283,6 +283,12 @@ async fn main() -> Result<()> {
     let _ = tokio::time::timeout(
         std::time::Duration::from_secs(6),
         tokio::task::spawn_blocking(move || eng.join_workers(std::time::Duration::from_secs(5))),
+    )
+    .await;
+    // F-027: await the engine thread before process exit.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        tokio::task::spawn_blocking(move || engine_handle.join()),
     )
     .await;
 

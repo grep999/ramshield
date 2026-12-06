@@ -527,6 +527,30 @@ fn env_override_non_unicode_synproxy_ports_is_rejected() {
 }
 
 #[test]
+fn zero_batch_channel_capacity_is_rejected() {
+    let mut cfg = Config::default();
+    cfg.detection.batch_channel_capacity = 0;
+    assert!(
+        cfg.validate().is_err(),
+        "rendezvous channel must be rejected"
+    );
+}
+
+#[test]
+fn malformed_dashboard_password_hash_is_rejected() {
+    let mut cfg = Config::default();
+    cfg.dashboard.admin_password_hash = Some("not-a-phc-string".into());
+    assert!(
+        cfg.validate().is_err(),
+        "invalid PHC hash must fail validation"
+    );
+    cfg.dashboard.admin_password_hash = Some(
+        "$argon2id$v=19$m=19456,t=2,p=1$rOGcgxnibWHynWZ0exEH7Q$KM06+4aIAIc2nPNe+jyGekH+zqzAwwYw3JHzgo26b1M".into(),
+    );
+    assert!(cfg.validate().is_ok(), "valid PHC hash must be accepted");
+}
+
+#[test]
 #[serial]
 fn test_batch_channel_capacity_env_override_and_validation() {
     clear_env_vars();

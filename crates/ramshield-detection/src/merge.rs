@@ -8,6 +8,7 @@ impl DetectionEngine {
     /// `stored` is false when a net-new key was refused by the RAM budget —
     /// callers must NOT count the IP as promoted.
     /// `sk`: pre-computed subnet key (avoids redundant `subnet_key_u128` call).
+    #[allow(clippy::too_many_arguments)] // ponytail: explicit flush context; bundle into a struct if a 9th arg appears.
     pub(crate) fn merge_record(
         &self,
         ip: IpAddr,
@@ -16,6 +17,7 @@ impl DetectionEngine {
         ram_lim: usize,
         now: u64,
         sk: Option<SubnetKey>,
+        batch_window_ns: u64,
     ) -> (f64, f32, bool, bool, bool) {
         // P0 fix (round-4 Q3): was get() -> clone -> mutate -> insert(),
         // spanning two shard locks. A block committed by the enforcement
@@ -73,8 +75,9 @@ impl DetectionEngine {
                 let inst_rps = if span_ns > 0 {
                     ip_agg.count as f64 / (span_ns as f64 / 1e9)
                 } else {
-                    // whole batch inside one clock tick: assume 1s granularity floor
-                    ip_agg.count as f64
+                    // Identical event timestamps (production report_connections):
+                    // use the flush's measured interval, not an assumed 1 s.
+                    ip_agg.count as f64 * 1e9 / batch_window_ns.max(1) as f64
                 };
                 rec.ewma_rps = ewma(rec.ewma_rps, inst_rps);
 

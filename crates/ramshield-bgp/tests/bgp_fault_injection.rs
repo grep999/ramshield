@@ -130,7 +130,7 @@ fn header_rejects_malformed() {
 #[test]
 fn config_debug_redacts_key() {
     let cfg = BgpConfig {
-        peer_shared_key: Some(vec![0xAA, 0xBB, 0xCC]),
+        experimental_peer_shared_key: Some(vec![0xAA, 0xBB, 0xCC]),
         ..Default::default()
     };
     let debug = format!("{cfg:?}");
@@ -162,7 +162,7 @@ fn config_from_toml_parses_optional_fields() {
     assert_eq!(cfg.peer_port, 179);
     assert_eq!(cfg.hold_time, 90);
     assert_eq!(cfg.connect_retry_time, 120);
-    assert!(cfg.peer_shared_key.is_none());
+    assert!(cfg.experimental_peer_shared_key.is_none());
 }
 
 /// Verify BgpConfig from_toml parses HMAC key.
@@ -173,8 +173,11 @@ fn config_from_toml_parses_hmac_key() {
         peer_asn = 174
         peer_ip = "192.0.2.1"
         router_id = 3221225985
-        peer_shared_key = "aabbccdd"
+        experimental_peer_shared_key = "aabbccdd"
     "#;
     let cfg = BgpConfig::from_toml(toml_str).unwrap();
-    assert_eq!(cfg.peer_shared_key, Some(vec![0xAA, 0xBB, 0xCC, 0xDD]));
+    assert_eq!(
+        cfg.experimental_peer_shared_key,
+        Some(vec![0xAA, 0xBB, 0xCC, 0xDD])
+    );
 }

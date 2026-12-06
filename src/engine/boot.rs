@@ -911,6 +911,13 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
             // future before its own drain path runs. Await the drain here so
             // in-flight IPC handlers finish instead of being cut off.
             server.drain_connections().await;
+            // F-027: the actor drains its queue and exits; wait for it so
+            // process exit cannot abandon accepted commands.
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                &mut enforcement_handle,
+            )
+            .await;
         }
     }
     // F-013: always drain, including the server.start() branch.

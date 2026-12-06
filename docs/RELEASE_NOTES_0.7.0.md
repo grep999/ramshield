@@ -1,6 +1,6 @@
 # RamShield 0.7.0 — BGP egress, XDP verifier hardening, mesh reliability
 
-**Status:** Unreleased (current master `fa162208`)
+**Status:** Unreleased (current master `fa162208` at time of writing; `cbe6c459` now)
 
 ## What changed
 

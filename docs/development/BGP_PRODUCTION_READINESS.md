@@ -40,7 +40,7 @@ one peer. It does not import routes, calculate routing tables, or modify
 the kernel FIB. Route reflection, iBGP, and multi-session are out of scope.
 
 B3. **Authentication boundary.** HMAC-SHA256 authenticates the BGP message
-payload. The key is configured via `peer_shared_key` in TOML (hex-encoded).
+payload. The key is configured via `experimental_peer_shared_key` in TOML (hex-encoded).
 The current implementation does not negotiate TCP-AO (RFC 5925) or TCP-MD5.
 Changing that is an owner decision and is out of scope here.
 

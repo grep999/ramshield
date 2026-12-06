@@ -30,8 +30,11 @@ const MAX_CLOCK_SKEW_MS: u64 = 30_000;
 const MAX_SYNC_FRAME_ENTRIES: usize = 16;
 pub(crate) const MAX_RECOVERY_ENTRIES: usize = 65_536;
 const MAX_RECOVERY_TOTAL_ENTRIES: usize = 65_536;
-const MAX_RECOVERY_FRAMES: usize = 8_192;
-const MAX_RECOVERY_TOTAL_FRAMES: usize = 8_192;
+// A valid maximum snapshot is MAX_RECOVERY_ENTRIES / MAX_SYNC_FRAME_ENTRIES
+// frames. Anything larger cannot describe a legal transfer and only reserves
+// receiver memory (F-038).
+const MAX_RECOVERY_FRAMES: usize = MAX_RECOVERY_ENTRIES.div_ceil(MAX_SYNC_FRAME_ENTRIES);
+const MAX_RECOVERY_TOTAL_FRAMES: usize = MAX_RECOVERY_FRAMES;
 const MAX_INCOMING_QUEUE: usize = 2048;
 const MAX_PEER_READERS: usize = 256;
 const MAX_READERS_PER_IP: usize = 4;
@@ -451,7 +454,13 @@ fn record_recovery_frame(
     };
     let added = blocks.len().saturating_add(unblocks.len());
     let total_entries: usize = sessions.values().map(|session| session.entry_count).sum();
-    let total_frames: usize = sessions.values().map(|session| session.frames.len()).sum();
+    // Count RECEIVED frames, not declared slots: a peer that sends one frame
+    // declaring a large transfer must not reserve the global frame budget
+    // (F-038).
+    let total_frames: usize = sessions
+        .values()
+        .map(|session| session.frames.iter().filter(|slot| slot.is_some()).count())
+        .sum();
 
     if let Some(current) = sessions.get_mut(&sender_node_id) {
         if current.generation == generation && current.recovery_id == recovery_id {
@@ -467,6 +476,7 @@ fn record_recovery_frame(
             }
             if current.entry_count.saturating_add(added) > MAX_RECOVERY_ENTRIES
                 || total_entries.saturating_add(added) > MAX_RECOVERY_TOTAL_ENTRIES
+                || total_frames.saturating_add(1) > MAX_RECOVERY_TOTAL_FRAMES
             {
                 return false;
             }
@@ -490,16 +500,13 @@ fn record_recovery_frame(
         .unwrap_or(0);
     let old_frames = sessions
         .get(&sender_node_id)
-        .map(|s| s.frames.len())
+        .map(|s| s.frames.iter().filter(|slot| slot.is_some()).count())
         .unwrap_or(0);
     if total_entries
         .saturating_sub(old_entries)
         .saturating_add(added)
         > MAX_RECOVERY_TOTAL_ENTRIES
-        || total_frames
-            .saturating_sub(old_frames)
-            .saturating_add(frame_count_usize)
-            > MAX_RECOVERY_TOTAL_FRAMES
+        || total_frames.saturating_sub(old_frames).saturating_add(1) > MAX_RECOVERY_TOTAL_FRAMES
     {
         return false;
     }
@@ -1762,7 +1769,17 @@ fn canonical_snapshot(mut snapshot: AworsetSnapshot) -> Result<AworsetSnapshot, 
 }
 
 fn canonical_snapshot_digest(snapshot: &AworsetSnapshot) -> std::io::Result<String> {
-    let canonical = canonical_snapshot(snapshot.clone())
+    // F-037: the digest covers exactly the replicated wire projection
+    // (blocks + unblocks). Sender-local tombstone epochs and peer
+    // acknowledgments are rebuilt by the receiver through its own merges and
+    // are not transmitted, so hashing them would make every completion fail
+    // the moment unblock/ack state exists.
+    let projection = AworsetSnapshot {
+        blocks: snapshot.blocks.clone(),
+        unblocks: snapshot.unblocks.clone(),
+        ..AworsetSnapshot::default()
+    };
+    let canonical = canonical_snapshot(projection)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     let encoded = serde_json::to_vec(&canonical).map_err(std::io::Error::other)?;
     let mut digest = Sha256::new();
@@ -1901,12 +1918,10 @@ fn now_ms() -> u64 {
 /// Number of recent frame nonces remembered per peer. A replay cache only
 /// has to outlive the acceptance window: a nonce older than
 /// MAX_CLOCK_SKEW_MS can never pass the timestamp check anyway.
-/// Documented limit: 4096 nonces per peer inside the 30 s skew window;
-/// once full, further unique nonces from that peer are rejected as replay
-/// until stale entries age out (see `ReplayCache::insert`). Raising this
-/// or moving to a per-peer sequence counter is the upgrade path once the
-/// peer protocol supports it.
-const MAX_REPLAY_CACHE: usize = 4096;
+/// F-036: capacity must cover every legal recovery frame, the trailing
+/// Complete frame, and concurrent ordinary traffic. MAX_RECOVERY_FRAMES
+/// alone is not enough: the completion frame used to be the 4097th nonce.
+const MAX_REPLAY_CACHE: usize = MAX_RECOVERY_FRAMES + 4_096;
 
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -2754,6 +2769,10 @@ mod frame_tests {
             let receiver_state = Arc::new(AworsetBlocklist::new(2));
             let ip = IpAddr::V6(Ipv6Addr::from(0xfeedbeefu128));
             sender_state.record_ban(ip, 60_000, 2);
+            // F-037: an unblock creates tombstone metadata and a peer
+            // acknowledgment. The completion digest must still match, because
+            // that metadata is local and never travels on the wire.
+            sender_state.record_unban(ip);
             let (sender, receiver, _sender_addr, receiver_addr) =
                 bind_pair(sender_state.clone(), receiver_state.clone()).await;
             sender
@@ -2801,7 +2820,14 @@ mod frame_tests {
                 sender.recovery_completion_pending(receiver_addr).await,
                 "proof must remain gated until cursor owner consumes boundary"
             );
-            assert!(receiver_state.is_blocked(&ip, now_ms()));
+            // The snapshot carries both a block and its tombstone; the
+            // receiver applies the unblock, so the address must be cleared
+            // and the tombstone metadata must arrive.
+            assert!(!receiver_state.is_blocked(&ip, now_ms()));
+            assert!(
+                !receiver_state.export_snapshot().tombstone_epochs.is_empty(),
+                "the unblock tombstone must survive recovery"
+            );
             sender
                 .acknowledge_recovery_cursor(receiver_addr, completed.0, completed.1)
                 .await;
@@ -2975,6 +3001,54 @@ mod frame_tests {
     /// A captured frame must not be accepted twice inside the skew window.
     /// The timestamp check alone admits it: the MAC is valid and the clock
     /// has not moved. This is the regression test for the replay defence.
+    /// F-037: the recovery digest must cover only the replicated projection.
+    /// Sender-local tombstone/ack metadata must not change it.
+    #[test]
+    fn recovery_digest_ignores_sender_local_metadata() {
+        use crate::aworset::AworsetSnapshot;
+        let dot = ClusterDot {
+            node_id: 7,
+            incarnation: uuid::Uuid::from_u128(7),
+            counter: 3,
+        };
+        let block = ClusterBlockDelta {
+            ip: IpAddr::V6(Ipv6Addr::from(1u128)),
+            dot,
+            created_at_ms: 1_000,
+            expires_at_ms: u64::MAX,
+            tier: 1,
+        };
+        let unblock = ClusterUnblockDelta {
+            ip: IpAddr::V6(Ipv6Addr::from(1u128)),
+            dot,
+        };
+        let mut with_metadata = AworsetSnapshot {
+            blocks: vec![block.clone()],
+            unblocks: vec![unblock.clone()],
+            tombstone_epochs: vec![((unblock.ip, dot.node_id, dot.incarnation), 9)],
+            tombstone_peer_epochs: vec![(
+                (unblock.ip, dot.node_id, dot.incarnation),
+                vec![(2u32, 4u64)],
+            )],
+            peer_acks: vec![(2u32, 4u64, 17u64)],
+        };
+        let without_metadata = AworsetSnapshot {
+            blocks: vec![block],
+            unblocks: vec![unblock],
+            ..AworsetSnapshot::default()
+        };
+        assert_eq!(
+            super::canonical_snapshot_digest(&with_metadata).expect("digest"),
+            super::canonical_snapshot_digest(&without_metadata).expect("digest"),
+            "sender-local checkpoint metadata must not be part of the wire digest"
+        );
+        with_metadata.peer_acks.push((3u32, 1u64, 0u64));
+        assert_eq!(
+            super::canonical_snapshot_digest(&with_metadata).expect("digest"),
+            super::canonical_snapshot_digest(&without_metadata).expect("digest"),
+        );
+    }
+
     #[test]
     fn replay_cache_rejects_a_duplicated_nonce() {
         let mut cache = super::ReplayCache::default();
@@ -3212,21 +3286,65 @@ mod frame_tests {
     }
 }
 
-/// F-020: snapshot cap that leaves room for the authenticated Complete frame.
+/// Snapshot cap: the legal maximum recovery transfer (F-020/F-036). The
+/// replay cache is sized to hold every frame plus the Complete frame.
 pub(crate) fn recovery_snapshot_cap() -> usize {
-    (MAX_REPLAY_CACHE - 1) * MAX_SYNC_FRAME_ENTRIES
+    MAX_RECOVERY_ENTRIES
 }
 
 #[cfg(test)]
 mod recovery_cap_tests {
     use super::recovery_snapshot_cap;
     use super::{MAX_RECOVERY_ENTRIES, MAX_REPLAY_CACHE, MAX_SYNC_FRAME_ENTRIES};
-    /// F-020: the snapshot cap leaves room for the Complete frame.
+    /// F-036: every legal recovery frame plus the Complete frame must fit
+    /// in the replay cache, or the completion nonce is rejected.
     #[test]
     fn snapshot_cap_reserves_the_completion_frame() {
         let max_snapshot = recovery_snapshot_cap();
-        assert_eq!(max_snapshot, 65_520);
+        assert_eq!(max_snapshot, MAX_RECOVERY_ENTRIES);
         assert!(max_snapshot / MAX_SYNC_FRAME_ENTRIES + 1 <= MAX_REPLAY_CACHE);
-        assert!(max_snapshot < MAX_RECOVERY_ENTRIES);
+    }
+
+    /// F-038: one peer's declared frame count must not reserve the global
+    /// frame budget for frames that never arrived.
+    #[test]
+    fn declared_frame_count_does_not_reserve_the_global_budget() {
+        use super::{RecoveryAssembly, record_recovery_frame};
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex as StdMutex};
+        let sessions: Arc<StdMutex<HashMap<u32, RecoveryAssembly>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        let frames = super::MAX_RECOVERY_TOTAL_FRAMES as u32;
+        assert!(
+            record_recovery_frame(
+                &sessions,
+                7,
+                1,
+                uuid::Uuid::nil(),
+                10,
+                &"a".repeat(64),
+                0,
+                frames,
+                &[],
+                &[]
+            ),
+            "the first frame of a maximum declaration is legal"
+        );
+        // A second peer must still be able to start its own recovery.
+        assert!(
+            record_recovery_frame(
+                &sessions,
+                8,
+                1,
+                uuid::Uuid::nil(),
+                11,
+                &"b".repeat(64),
+                0,
+                1,
+                &[],
+                &[]
+            ),
+            "one incomplete transfer must not block another peer's session"
+        );
     }
 }
