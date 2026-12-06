@@ -82,9 +82,9 @@ Every row is an individual normative requirement. The ID is permanent; changing 
 
 | ID | Source invariant | Normative statement | Initial status |
 |---|---:|---|---|
-| CGN-001 | 1 | Rule identity is canonical and family-aware; a hash collision cannot overwrite a different prefix. | UNVERIFIED |
+| CGN-001 | 1 | Rule identity is canonical and family-aware; a hash collision cannot overwrite a different prefix. | VIOLATED — same cross-family key collision. |
 | CGN-002 | 2 | Hash is a lookup accelerator only; compare full identity or detect collision. | UNVERIFIED |
-| CGN-003 | 3 | IPv4 and IPv6 occupy distinct key namespaces. | UNVERIFIED |
+| CGN-003 | 3 | IPv4 and IPv6 occupy distinct key namespaces. | VIOLATED — namespaces are not disjoint. |
 | CGN-004 | 4 | Tier/flags reflect actual classification; SHARED_INFRA is set only when traffic is actually shared infrastructure. | UNVERIFIED |
 | CGN-005 | 5 | Expiry unit and clock domain are shared by Rust publisher and C consumer; epoch-ms writer requires epoch-ms reader. | UNVERIFIED |
 | CGN-006 | 6 | Expired rules are absent; clock mismatch cannot make rules immortal. | UNVERIFIED |
@@ -287,9 +287,9 @@ Every row is an individual normative requirement. The ID is permanent; changing 
 | XDP-003 | 3 | Parsing bounds-checks Ethernet/VLAN, IPv4/IPv6 extensions, fragmentation and transport headers. | UNVERIFIED |
 | XDP-004 | 4 | Non-first fragments are classified consistently with autonomous budgets; protocol-specific limits cannot be bypassed by fragment shape. | UNVERIFIED |
 | XDP-005 | 5 | v4/v6 capacity counters match independent map limits. | UNVERIFIED |
-| XDP-006 | 6 | Resident counters equal actual map occupancy after boot/update/refresh/delete/eviction/reconcile. | UNVERIFIED |
+| XDP-006 | 6 | Resident counters equal actual map occupancy after boot/update/refresh/delete/eviction/reconcile. | VIOLATED — enumeration failure is collapsed to zero. |
 | XDP-007 | 7 | Counter increments only on a new resident key; refresh is not new admission. | UNVERIFIED |
-| XDP-008 | 8 | Lookup error is not a missing key; propagate map errors. | UNVERIFIED |
+| XDP-008 | 8 | Lookup error is not a missing key; propagate map errors. | VIOLATED — map enumeration error is swallowed as zero. |
 | XDP-009 | 9 | Reconcile is idempotent, updates counters and accepts exact-capacity correct map. | UNVERIFIED |
 | XDP-010 | 10 | LRU eviction is expected; userspace desired state survives and periodic reconcile repairs it. | UNVERIFIED |
 | XDP-011 | 11 | Attach/config failure follows fallback policy and is visible in readiness. | UNVERIFIED |
