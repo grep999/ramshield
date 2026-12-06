@@ -32,7 +32,7 @@ pub struct IpBlockSnapshot {
 
 /// Snapshot of enforcement state at a given LSN.
 /// On recovery: load snapshot, then replay WAL entries > lsn.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct CheckpointSnapshot {
     pub lsn: u64,
     pub ts_ns: u64,
@@ -338,7 +338,22 @@ pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Result
                 }
                 _ => None,
             };
-            store.insert(snap_ip.ip, Value::IpRecord(rec), None, ram_lim)?;
+            // RS-AUD-002: a mid-restore capacity failure must not leave
+            // partially restored snapshot records behind — boot falls back to
+            // full replay with NO seed, so the replay cleanup has no seed IPs
+            // and a stale record (unblocked in the WAL tail) would survive.
+            // Clear everything restored so far before propagating the error.
+            if let Err(e) = store.insert(snap_ip.ip, Value::IpRecord(rec), None, ram_lim) {
+                for ip in &snapshot_blocked_ips {
+                    store.remove(ip);
+                }
+                for c in snap.active_cidrs.iter().filter(|c| {
+                    !matches!(classify(c.expires_at_ns, now_ns), ExpiryVerdict::Expired)
+                }) {
+                    store.remove_active_cidr(&c.network);
+                }
+                return Err(e);
+            }
         }
     }
     for c in snap.active_cidrs.iter() {
@@ -346,7 +361,11 @@ pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Result
         if matches!(verdict, ExpiryVerdict::Expired) {
             continue;
         }
-        store.active_cidrs.insert(c.network, ());
+        // RS-AUD-003: route through the bounded admission method so the
+        // active_cidrs_len counter matches the restored set (a direct insert
+        // left the counter at 0 while the set was non-empty, defeating the
+        // MAX_ACTIVE_CIDRS ceiling after restart).
+        let _ = store.insert_active_cidr(c.network);
         if let (ExpiryVerdict::Live { .. }, Some(deadline)) = (&verdict, c.expires_at_ns) {
             cidr_expirations.push((c.network, deadline));
         }
@@ -596,6 +615,107 @@ mod tests {
         let restored = restore_from_snapshot(&store2, &snap).unwrap();
         assert!(store2.get(&ip).unwrap().is_blocked());
         assert!(restored.ip_expirations.is_empty(), "permanent → no re-arm");
+    }
+
+    /// RS-AUD-003: snapshot CIDR restore must maintain active_cidrs_len.
+    #[test]
+    fn snapshot_restore_maintains_cidr_counter() {
+        let store = Store::new(16);
+        let snap = CheckpointSnapshot {
+            active_cidrs: vec![CidrSnapshot {
+                network: net([10, 0, 0, 0]),
+                expires_at_ns: None,
+            }],
+            ..CheckpointSnapshot::default()
+        };
+        restore_from_snapshot(&store, &snap).unwrap();
+        assert_eq!(
+            store
+                .active_cidrs_len
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "counter must equal the restored set size"
+        );
+    }
+
+    /// RS-AUD-002: a mid-restore capacity failure leaves no partial records.
+    #[test]
+    fn failed_restore_cleans_partial_records() {
+        let store = Store::new(16);
+        store
+            .traffic
+            .ram_limit_mb
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        // Pre-fill to the RAM ceiling so the snapshot insert fails.
+        let mut i = 0u32;
+        while store
+            .insert(
+                IpAddr::from([10, 1, (i >> 8) as u8, i as u8]),
+                Value::IpRecord(StorageIpRecord {
+                    ip: IpAddr::from([10, 1, (i >> 8) as u8, i as u8]),
+                    request_count: 0,
+                    ewma_rps: 0.0,
+                    cusum_s: 0.0,
+                    baseline_rps: 0.0,
+                    prev_sample_hot: false,
+                    sample_count: 0,
+                    relative_breach_streak: 0,
+                    pulse_samples_in_window: 0,
+                    pulse_window_start_ns: 0,
+                    first_seen_ns: 0,
+                    last_seen_ns: 0,
+                    bytes_in: 0,
+                    status_dist: [0; 5],
+                    proto_fingerprint: 0,
+                    threat_score: 0.0,
+                    block_state: StorageBlockState::Clean,
+                    variance: 0.1,
+                    last_bucket_ns: 0,
+                    last_flush_ns: 0,
+                    adaptive_sample_count: 0,
+                    recovery_count: 0,
+                    bucket_accum_pps: 0.0,
+                    detector_mode: 0,
+                }),
+                None,
+                1 << 20,
+            )
+            .is_ok()
+        {
+            i += 1;
+        }
+        // Free exactly one slot so the FIRST snapshot insert succeeds and the
+        // second fails — the partial-restore case the cleanup must handle.
+        let freed = IpAddr::from([10, 1, ((i - 1) >> 8) as u8, (i - 1) as u8]);
+        store.remove(&freed);
+        let snap = CheckpointSnapshot {
+            blocked_ips: vec![
+                IpBlockSnapshot {
+                    ip: IpAddr::from([10, 9, 9, 1]),
+                    reason: "manual".into(),
+                    since_ns: 0,
+                    expires_at_ns: None,
+                },
+                IpBlockSnapshot {
+                    ip: IpAddr::from([10, 9, 9, 2]),
+                    reason: "manual".into(),
+                    since_ns: 0,
+                    expires_at_ns: None,
+                },
+            ],
+            ..CheckpointSnapshot::default()
+        };
+        assert!(
+            restore_from_snapshot(&store, &snap).is_err(),
+            "restore must fail at capacity"
+        );
+        for ip in ["10.9.9.1", "10.9.9.2"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(
+                !matches!(store.get(&ip), Some(Value::IpRecord(r)) if matches!(r.block_state, StorageBlockState::Blocked { .. })),
+                "partial restore left {ip} blocked"
+            );
+        }
     }
 }
 
