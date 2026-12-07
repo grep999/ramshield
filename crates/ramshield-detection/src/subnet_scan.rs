@@ -249,6 +249,28 @@ impl DetectionEngine {
                 // key into 64 bits so each /64 gets a distinct non-zero key.
                 std::net::IpAddr::V6(_) => shm_subnet_key(sk),
             };
+            // F-INV-010: canonical identity accompanies the probe key. The
+            // probe key alone cannot distinguish IPv6 prefixes that share a
+            // hash, nor can a 64-bit hash be injective over the full IPv6
+            // space, so the published rule carries family + prefix_len +
+            // canonical network for identity-aware lookup and publication.
+            let identity = match cidr.addr() {
+                std::net::IpAddr::V4(net) => ramshield_cgnat::shm::RuleIdentity {
+                    family: 4,
+                    prefix_len: cidr.prefix_len(),
+                    net_hi: 0,
+                    net_lo: u32::from(net) as u64,
+                },
+                std::net::IpAddr::V6(net) => {
+                    let raw = u128::from(net);
+                    ramshield_cgnat::shm::RuleIdentity {
+                        family: 6,
+                        prefix_len: cidr.prefix_len(),
+                        net_hi: (raw >> 64) as u64,
+                        net_lo: raw as u64,
+                    }
+                }
+            };
             if subnet_tier != ramshield_cgnat::CGNAT_TIER_ALLOW {
                 if shm_key == 0 {
                     // Key 0 is the SHM table's reserved empty-slot sentinel, so
@@ -273,8 +295,9 @@ impl DetectionEngine {
                              userspace enforcement remains authoritative"
                         );
                     });
-                } else if self.shm_table.publish_rule(
+                } else if self.shm_table.publish_rule_identified(
                     shm_key,
+                    identity,
                     cfg.detection.subnet_burst_ttl_secs * 1000,
                     subnet_tier,
                     0,
@@ -314,17 +337,19 @@ impl DetectionEngine {
 pub(crate) fn shm_subnet_key(sk: u128) -> u64 {
     // Extract the 64-bit prefix (upper 64 bits for IPv6 /64).
     let prefix = (sk >> 64) as u64;
-    // F-017: Tag IPv6 with bit 16 so its key space is disjoint from IPv4.
-    // IPv4 subnet_key packs (network << 32 | prefix_len) into u64:
-    // bits 0-7 = prefix_len, bits 8-31 = 0 (always), bits 32-63 = network.
-    // Bit 16 is therefore always 0 for IPv4. Setting it to 1 for every IPv6
-    // key guarantees the two families never share a pre-splitmix64 value, and
-    // since splitmix64 is a bijection, never share a final key either.
-    // The old XOR with 0x06_00_00_00_00_00_00 only toggled bits 61-62, which
-    // IPv4's network address can also set — so an IPv6 whose upper 64 bits
-    // matched (network<<32|prefix_len)^0x06_.... collided with that IPv4 subnet.
-    let prefix = prefix | 0x0000_0000_0001_0000u64;
-    // Apply splitmix64 finalizer.
+    // Apply splitmix64 finalizer. It is a bijection on u64, so distinct IPv6
+    // prefixes map to distinct probe keys — bit 16 (and every other bit) is
+    // preserved. Do NOT OR a family tag here: bit 16 is part of the IPv6
+    // prefix and OR-ing it destroys that bit, making two prefixes that differ
+    // only at bit 16 alias to the same probe key.
+    //
+    // A 64-bit probe key cannot be collision-free over the full IPv6 space,
+    // nor can it be disjoint from the IPv4 probe space losslessly. Probe-key
+    // collisions are therefore resolved by canonical identity, not by the
+    // hash: publication and lookup bind client_hash to family + prefix_len +
+    // canonical network (RuleIdentity / ShmRuleEntry::identity_*). Cross-family
+    // probe collisions are fine — identity_meta (family byte) distinguishes
+    // IPv4 from IPv6 keyed rules at lookup time.
     let mut h = prefix;
     h ^= h >> 30;
     h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -352,12 +377,12 @@ mod shm_key_tests {
     /// RS-AUD-005: regression test for IPv6 subnet key injectivity.
     /// The old implementation (`rotate_left(17) | 1`) caused distinct /64 prefixes
     /// to collide (e.g. 2001:db8::/64 and 2001:8db8::/64). The new
-    /// splitmix64 finalizer preserves injectivity.
+    /// splitmix64 finalizer preserves injectivity over the full 64-bit prefix.
     #[test]
     fn v6_subnet_key_injective() {
-        // 2001:db8::/64  → prefix = 0x2001_0db8 in upper 64 bits
+        // 2001:db8::/64  → prefix = 0x2001_0db8_0000_0000 in upper 64 bits
         let sk1: u128 = 0x2001_0db8_0000_0000_0000_0000_0000_0000;
-        // 2001:8db8::/64 → prefix = 0x2001_8db8 in upper 64 bits
+        // 2001:8db8::/64 → prefix = 0x2001_8db8_0000_0000 in upper 64 bits
         let sk2: u128 = 0x2001_8db8_0000_0000_0000_0000_0000_0000;
         let k1 = shm_subnet_key(sk1);
         let k2 = shm_subnet_key(sk2);
@@ -367,49 +392,23 @@ mod shm_key_tests {
         assert_ne!(k1, 0);
         assert_ne!(k2, 0);
     }
-    /// P1: IPv4/IPv6 shm key domains must be disjoint. IPv4 packs
-    /// `(network << 32 | prefix_len)` where bits 8-31 are always 0, so bit 16
-    /// is always 0 for IPv4. IPv6 sets bit 16, so the two pre-splitmix64
-    /// domains never overlap, and since splitmix64 is a bijection, the final
-    /// keys never collide either.
-    ///
-    /// Concrete collision under the old XOR marker: IPv6 0018:0000::/64
-    /// (upper 64 = 0x0018_0000_0000_0000) XOR 0x06_00_00_00_00_00_00 =
-    /// 0x0618_0000_0000_0000, which equals IPv4 6.24.0.0/0 packed as
-    /// (0x0618_0000 << 32 | 0). The bit-16 tag breaks this.
+
+    /// F-INV-010 regression: the exact defect. Two IPv6 prefixes that differ
+    /// only at bit 16 of the upper 64 bits must NOT alias. The old
+    /// `prefix | 0x1_0000` family tag forced both to the same pre-splitmix64
+    /// value (bit 16 set, original bit 16 lost); the tag is now gone, so
+    /// splitmix64 preserves the difference.
     #[test]
-    fn v6_key_space_disjoint_from_v4() {
-        use ramshield_cgnat::shm::subnet_key as v4_key;
-        // IPv4 6.24.0.0/0: packed pre-value = 0x0618_0000_0000_0000, bit 16 = 0
-        let v4 = v4_key(0x0618_0000, 0);
-        // IPv6 0018:0000::/64: upper 64 = 0x0018_0000_0000_0000. With the old
-        // XOR marker this pre-value became 0x0618_0000_0000_0000 (same as v4).
-        // With the bit-16 tag it is 0x0018_0000_0001_0000 — bit 16 = 1.
-        let sk: u128 = 0x0018_0000_0000_0000_0000_0000_0000_0000;
-        let v6 = shm_subnet_key(sk);
-        assert_ne!(v4, v6, "IPv6 key must not collide with IPv4 key");
-    }
-    /// P1: no IPv6 key may equal any IPv4 key for a range of inputs.
-    /// Spot-check several IPv4 / IPv6 pairs that the old XOR marker could
-    /// have aliased.
-    #[test]
-    fn v6_key_space_disjoint_from_v4_spot_checks() {
-        use ramshield_cgnat::shm::subnet_key as v4_key;
-        let cases: &[(u32, u8, u128)] = &[
-            // IPv4 10.0.0.0/24 vs IPv6 000a:0000::/64
-            (0x0a00_0000, 24, 0x000a_0000_0000_0000_0000_0000_0000_0000),
-            // IPv4 192.168.1.0/24 vs IPv6 00c0:a800::/64
-            (0xc0_a8_01_00, 24, 0x00c0_a800_0000_0000_0000_0000_0000_0000),
-            // IPv4 0.0.0.0/0 vs IPv6 0000:0000::/64
-            (0x0000_0000, 0, 0x0000_0000_0000_0000_0000_0000_0000_0000),
-        ];
-        for (network, prefix_len, sk) in cases {
-            let v4 = v4_key(*network, *prefix_len);
-            let v6 = shm_subnet_key(*sk);
-            assert_ne!(
-                v4, v6,
-                "IPv6 key for {sk:032x} must not collide with IPv4 {network:08x}/{prefix_len}"
-            );
-        }
+    fn v6_bit16_prefixes_do_not_alias() {
+        // upper 64 bits: 0x2001_0db8_0000_0000  (bit 16 = 0)
+        let a: u128 = 0x2001_0db8_0000_0000_0000_0000_0000_0000;
+        // upper 64 bits: 0x2001_0db8_0001_0000  (bit 16 = 1)
+        let b: u128 = 0x2001_0db8_0001_0000_0000_0000_0000_0000;
+        assert_ne!(a, b, "test inputs must differ");
+        assert_ne!(
+            shm_subnet_key(a),
+            shm_subnet_key(b),
+            "prefixes differing only at bit 16 must map to distinct SHM keys"
+        );
     }
 }
