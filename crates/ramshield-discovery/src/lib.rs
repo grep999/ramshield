@@ -447,11 +447,7 @@ impl Discovery {
     /// prove provenance — it relies on the caller's correct usage.
     /// RS-AUD-027: validate that the completed window is not in the future
     /// relative to now_hour to prevent retention poisoning.
-    pub fn record_completed_window(
-        &mut self,
-        ctx: RecordCompletedWindowCtx,
-        now_hour: u64,
-    ) {
+    pub fn record_completed_window(&mut self, ctx: RecordCompletedWindowCtx, now_hour: u64) {
         if ctx.hour_utc > now_hour + 1 {
             return;
         }
@@ -809,16 +805,19 @@ mod tests {
         let p = path();
         let mut d = Discovery::open(&p, DiscoveryConfig::default()).unwrap();
         d.observe(sample(1_700_000_000));
-        d.record_completed_window(crate::RecordCompletedWindowCtx {
-            service_id: ServiceId::new(1),
-            direction: TrafficDirection::Ingress,
-            hour_utc: 100,
-            packets: 3,
-            bytes: 64,
-            quality: crate::ObservationQuality::Clean,
-            source_key: None,
-            dest_key: None,
-        }, 100);
+        d.record_completed_window(
+            crate::RecordCompletedWindowCtx {
+                service_id: ServiceId::new(1),
+                direction: TrafficDirection::Ingress,
+                hour_utc: 100,
+                packets: 3,
+                bytes: 64,
+                quality: crate::ObservationQuality::Clean,
+                source_key: None,
+                dest_key: None,
+            },
+            100,
+        );
         let s = d.snapshot();
         assert_eq!(s.observations_accepted, 1);
         assert_eq!(s.hours[0].packets, 3);
@@ -869,16 +868,19 @@ mod tests {
             event.destination_port = Some(port);
             d.observe(event);
         }
-        d.record_completed_window(crate::RecordCompletedWindowCtx {
-            service_id: ServiceId::new(1),
-            direction: TrafficDirection::Ingress,
-            hour_utc: 200,
-            packets: 99,
-            bytes: 6400,
-            quality: crate::ObservationQuality::Clean,
-            source_key: None,
-            dest_key: None,
-        }, 200);
+        d.record_completed_window(
+            crate::RecordCompletedWindowCtx {
+                service_id: ServiceId::new(1),
+                direction: TrafficDirection::Ingress,
+                hour_utc: 200,
+                packets: 99,
+                bytes: 6400,
+                quality: crate::ObservationQuality::Clean,
+                source_key: None,
+                dest_key: None,
+            },
+            200,
+        );
         let s = d.snapshot();
         assert!(s.hours[0].top_ports.len() <= 2);
         assert!(s.hours.len() <= 24);
@@ -912,16 +914,19 @@ mod tests {
         }
         // Record completed windows for first MAX_SERVICES
         for id in 0..MAX_SERVICES {
-            d.record_completed_window(crate::RecordCompletedWindowCtx {
-                service_id: ServiceId::new((id + 1) as u64),
-                direction: TrafficDirection::Ingress,
-                hour_utc: 100,
-                packets: 1,
-                bytes: 64,
-                quality: crate::ObservationQuality::Clean,
-                source_key: None,
-                dest_key: None,
-            }, 100);
+            d.record_completed_window(
+                crate::RecordCompletedWindowCtx {
+                    service_id: ServiceId::new((id + 1) as u64),
+                    direction: TrafficDirection::Ingress,
+                    hour_utc: 100,
+                    packets: 1,
+                    bytes: 64,
+                    quality: crate::ObservationQuality::Clean,
+                    source_key: None,
+                    dest_key: None,
+                },
+                100,
+            );
         }
         assert_eq!(d.service_profiles.len(), MAX_SERVICES);
         assert_eq!(d.state.accepted, MAX_SERVICES as u64 + 1);
@@ -934,16 +939,19 @@ mod tests {
         let p = path();
         let mut d = Discovery::open(&p, DiscoveryConfig::default()).unwrap();
         for key in 0..12u64 {
-            d.record_completed_window(crate::RecordCompletedWindowCtx {
-                service_id: ServiceId::new(9),
-                direction: TrafficDirection::Ingress,
-                hour_utc: 100,
-                packets: 10,
-                bytes: 640,
-                quality: crate::ObservationQuality::Clean,
-                source_key: Some(key + 1),
-                dest_key: Some(key + 100),
-            }, 100);
+            d.record_completed_window(
+                crate::RecordCompletedWindowCtx {
+                    service_id: ServiceId::new(9),
+                    direction: TrafficDirection::Ingress,
+                    hour_utc: 100,
+                    packets: 10,
+                    bytes: 640,
+                    quality: crate::ObservationQuality::Clean,
+                    source_key: Some(key + 1),
+                    dest_key: Some(key + 100),
+                },
+                100,
+            );
         }
         let report = d
             .assess_service(ServiceId::new(9), TrafficDirection::Ingress, 100)
@@ -970,16 +978,19 @@ mod tests {
         let p = path();
         let mut d = Discovery::open(&p, DiscoveryConfig::default()).unwrap();
         for key in 0..12u64 {
-            d.record_completed_window(crate::RecordCompletedWindowCtx {
-                service_id: ServiceId::new(10),
-                direction: TrafficDirection::Unknown,
-                hour_utc: 100,
-                packets: 10,
-                bytes: 640,
-                quality: crate::ObservationQuality::Clean,
-                source_key: Some(key + 1),
-                dest_key: Some(key + 100),
-            }, 100);
+            d.record_completed_window(
+                crate::RecordCompletedWindowCtx {
+                    service_id: ServiceId::new(10),
+                    direction: TrafficDirection::Unknown,
+                    hour_utc: 100,
+                    packets: 10,
+                    bytes: 640,
+                    quality: crate::ObservationQuality::Clean,
+                    source_key: Some(key + 1),
+                    dest_key: Some(key + 100),
+                },
+                100,
+            );
         }
         let report = d
             .assess_service(ServiceId::new(10), TrafficDirection::Unknown, 100)
@@ -1245,16 +1256,19 @@ mod tests {
         for _ in 0..5 {
             disc.observe(sample.clone());
         }
-        disc.record_completed_window(crate::RecordCompletedWindowCtx {
-            service_id: svc,
-            direction: TrafficDirection::Ingress,
-            hour_utc: sample.timestamp_secs / 3600,
-            packets: 500,
-            bytes: 50_000,
-            quality: crate::ObservationQuality::Clean,
-            source_key: Some(1),
-            dest_key: Some(2),
-        }, sample.timestamp_secs / 3600);
+        disc.record_completed_window(
+            crate::RecordCompletedWindowCtx {
+                service_id: svc,
+                direction: TrafficDirection::Ingress,
+                hour_utc: sample.timestamp_secs / 3600,
+                packets: 500,
+                bytes: 50_000,
+                quality: crate::ObservationQuality::Clean,
+                source_key: Some(1),
+                dest_key: Some(2),
+            },
+            sample.timestamp_secs / 3600,
+        );
         disc.flush().unwrap();
 
         let disc2 = Discovery::open(&path, config).unwrap();
@@ -1328,16 +1342,19 @@ mod tests {
         let mut d = Discovery::open(&p, config).unwrap();
         let svc = ServiceId::new(1);
         for hour in 0..200u64 {
-            d.record_completed_window(crate::RecordCompletedWindowCtx {
-                service_id: svc,
-                direction: TrafficDirection::Ingress,
-                hour_utc: 10_000 + hour,
-                packets: 1,
-                bytes: 64,
-                quality: crate::ObservationQuality::Clean,
-                source_key: None,
-                dest_key: None,
-            }, 10_000 + hour);
+            d.record_completed_window(
+                crate::RecordCompletedWindowCtx {
+                    service_id: svc,
+                    direction: TrafficDirection::Ingress,
+                    hour_utc: 10_000 + hour,
+                    packets: 1,
+                    bytes: 64,
+                    quality: crate::ObservationQuality::Clean,
+                    source_key: None,
+                    dest_key: None,
+                },
+                10_000 + hour,
+            );
         }
         // The map must be bounded by the 24-hour retention window, not 200.
         let retention = d.config.bucket_count();
@@ -1372,16 +1389,19 @@ mod tests {
         // Try to record for more distinct services than MAX_SERVICES (64).
         for i in 0..70u64 {
             let svc = ServiceId::new(i);
-            d.record_completed_window(crate::RecordCompletedWindowCtx {
-                service_id: svc,
-                direction: TrafficDirection::Ingress,
-                hour_utc: 10_000,
-                packets: 1,
-                bytes: 64,
-                quality: crate::ObservationQuality::Clean,
-                source_key: None,
-                dest_key: None,
-            }, 10_000);
+            d.record_completed_window(
+                crate::RecordCompletedWindowCtx {
+                    service_id: svc,
+                    direction: TrafficDirection::Ingress,
+                    hour_utc: 10_000,
+                    packets: 1,
+                    bytes: 64,
+                    quality: crate::ObservationQuality::Clean,
+                    source_key: None,
+                    dest_key: None,
+                },
+                10_000,
+            );
         }
         // Only 64 services should be admitted; the rest silently dropped.
         let recorded_count: usize = d.recorded_windows.values().map(|set| set.len()).sum();
@@ -1417,28 +1437,34 @@ mod tests {
         let mut d = Discovery::open(&p, config).unwrap();
         let svc = ServiceId::new(1);
         // Record a new window at hour 100.
-        d.record_completed_window(crate::RecordCompletedWindowCtx {
-            service_id: svc,
-            direction: TrafficDirection::Ingress,
-            hour_utc: 100,
-            packets: 1,
-            bytes: 64,
-            quality: crate::ObservationQuality::Clean,
-            source_key: None,
-            dest_key: None,
-        }, 100);
+        d.record_completed_window(
+            crate::RecordCompletedWindowCtx {
+                service_id: svc,
+                direction: TrafficDirection::Ingress,
+                hour_utc: 100,
+                packets: 1,
+                bytes: 64,
+                quality: crate::ObservationQuality::Clean,
+                source_key: None,
+                dest_key: None,
+            },
+            100,
+        );
         // Record a very old window (hour 0) — should NOT move the retention
         // horizon backwards, so hour 100 must stay.
-        d.record_completed_window(crate::RecordCompletedWindowCtx {
-            service_id: svc,
-            direction: TrafficDirection::Ingress,
-            hour_utc: 0,
-            packets: 1,
-            bytes: 64,
-            quality: crate::ObservationQuality::Clean,
-            source_key: None,
-            dest_key: None,
-        }, 100);
+        d.record_completed_window(
+            crate::RecordCompletedWindowCtx {
+                service_id: svc,
+                direction: TrafficDirection::Ingress,
+                hour_utc: 0,
+                packets: 1,
+                bytes: 64,
+                quality: crate::ObservationQuality::Clean,
+                source_key: None,
+                dest_key: None,
+            },
+            100,
+        );
         // The retention horizon is based on the newest hour (100), so 100
         // must still be present.
         assert!(
@@ -1488,8 +1514,8 @@ mod tests {
         let p = path();
         let mut d = Discovery::open(&p, DiscoveryConfig::default()).unwrap();
         let ctx = mk_ctx(1, TrafficDirection::Ingress, 100, 10);
-                d.record_completed_window(ctx.clone(), 100);
-                let after_first = d
+        d.record_completed_window(ctx.clone(), 100);
+        let after_first = d
             .service_profiles
             .get(&ServiceId::new(1))
             .and_then(|s| {
@@ -1570,8 +1596,8 @@ mod tests {
             max_ports_per_hour: 256,
         };
         let mut d = Discovery::open(&p, config).unwrap();
-                // Insert at hour 0, then jump forward far enough that many buckets expire.
-                d.record_completed_window(mk_ctx(1, TrafficDirection::Ingress, 0, 1), 0);
+        // Insert at hour 0, then jump forward far enough that many buckets expire.
+        d.record_completed_window(mk_ctx(1, TrafficDirection::Ingress, 0, 1), 0);
         assert!(d.recorded_windows.contains_key(&0));
         d.record_completed_window(mk_ctx(1, TrafficDirection::Ingress, 1000, 1), 1000);
         // All buckets older than 1000 - 23 = 977 are gone.
