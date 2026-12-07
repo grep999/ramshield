@@ -1639,3 +1639,56 @@ async fn cidr_block_at_ceiling_is_rejected() {
         "CIDR block at the active ceiling must fail, not diverge"
     );
 }
+
+/// F-INV-013: CRDT merge failure after WAL sync must report committed=true.
+/// The WAL record is durable (append_mesh_wal already synced), so the result
+/// must say committed=true, applied=false, with an error — not committed=false.
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn crdt_merge_failure_reports_committed_true() {
+    use ramshield_mesh::aworset::AworsetBlocklist;
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_crdt_fail_{}_{}",
+        std::process::id(),
+        "merge"
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("dir"),
+            false,
+            ramshield_types::Durability::GroupCommit,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("wal"),
+    );
+    // node_id=0 → prepare_ban emits dot with node_id=0 → merge_delta rejects.
+    let mesh = Arc::new(AworsetBlocklist::new(0));
+    let mut s = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+    let target: IpAddr = "203.0.113.50".parse().expect("ip");
+    let result = s
+        .enforce(block_cmd(target, 60))
+        .await
+        .expect("enforce call");
+    assert!(
+        result.committed,
+        "CRDT merge failure after WAL sync must report committed=true"
+    );
+    assert!(
+        !result.applied,
+        "CRDT merge failure must report applied=false"
+    );
+    assert!(
+        result.error.as_deref() == Some("CRDT merge failed"),
+        "error must name the failure"
+    );
+    assert!(
+        result.wal_lsn.unwrap_or(0) >= 1,
+        "WAL record must be durable (lsn={})",
+        result.wal_lsn.unwrap_or(0)
+    );
+}
