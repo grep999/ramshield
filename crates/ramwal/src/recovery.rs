@@ -409,17 +409,17 @@ pub fn scan_dir(dir: &str, repair: bool) -> Result<RecoveryReport, Error> {
         // F-007: a missing MIDDLE segment leaves a monotonic-but-gapped
         // history the record check alone cannot see. Only the oldest
         // retained index may be > 1 (prefix retention).
-        if let Some(prev_idx) = prev_seg_idx {
-            if segment_id != prev_idx + 1 {
-                return Err(Error::Corruption {
-                    segment: segment_id,
-                    offset: 0,
-                    reason: Corruption::SegmentGap {
-                        previous: prev_idx,
-                        current: segment_id,
-                    },
-                });
-            }
+        if let Some(prev_idx) = prev_seg_idx
+            && segment_id != prev_idx + 1
+        {
+            return Err(Error::Corruption {
+                segment: segment_id,
+                offset: 0,
+                reason: Corruption::SegmentGap {
+                    previous: prev_idx,
+                    current: segment_id,
+                },
+            });
         }
         prev_seg_idx = Some(segment_id);
         let orig_len = std::fs::metadata(seg).map_err(Error::from_io)?.len();
