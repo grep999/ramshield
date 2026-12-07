@@ -954,14 +954,31 @@ impl XdpApplier for AyaXdpApplier {
         // not stay at the initial zero). Compute both before publishing either
         // so a map failure on one family leaves the previous consistent pair
         // intact rather than mixed-generation counters (ENF-016 / XDP-006).
+        // Each iteration item carries a Result; propagate per-item errors
+        // instead of silently dropping them so a partial scan cannot publish
+        // an undercounted total (F-002).
         let resident_v4 = self.with_map("BLOCKLIST", |m| {
-            Ok(m.iter()
-                .filter_map(|r| r.ok().map(|(k, _)| k))
-                .filter(|k| matches!(IpAddr::from(k), IpAddr::V4(_)))
-                .count())
+            let mut count = 0usize;
+            for item in m.iter() {
+                let (k, _v) = match item {
+                    Ok(pair) => pair,
+                    Err(e) => return Err(e),
+                };
+                if matches!(IpAddr::from(&k), IpAddr::V4(_)) {
+                    count += 1;
+                }
+            }
+            Ok(count)
         })?;
         let resident_v6 = self.with_map("BLOCKLIST6", |m| {
-            Ok(m.iter().filter_map(|r| r.ok().map(|(k, _)| k)).count())
+            let mut count = 0usize;
+            for item in m.iter() {
+                match item {
+                    Ok(_) => count += 1,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(count)
         })?;
         self.resident_v4 = resident_v4;
         self.resident_v6 = resident_v6;
