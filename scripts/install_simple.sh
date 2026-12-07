@@ -61,11 +61,18 @@ if [ "$DRY_RUN" = "1" ]; then
   exit 0
 fi
 
-curl -fsSL --retry 5 "$BASE/$BINARY" -o /tmp/ramshield.tar.gz || die "failed to download binary"
+curl -fsSL --retry 5 --proto '=https' "$BASE/$BINARY" -o "/tmp/$BINARY" || die "failed to download binary"
+# F-INV-015 / OPS-004: verify the archive against its published checksum before
+# extracting or installing. The release workflow emits a per-artifact .sha256;
+# without this an attacker-controlled or corrupted archive installs unchecked.
+curl -fsSL --retry 5 --proto '=https' "$BASE/$BINARY.sha256" -o "/tmp/$BINARY.sha256" \
+  || die "failed to download checksum for $BINARY"
+# .sha256 names the archive as $BINARY; verify in /tmp where both live.
+(cd /tmp && sha256sum -c "$BINARY.sha256") || die "artifact checksum verification failed"
 
 # Extract and install
-TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
-tar -xzf /tmp/ramshield.tar.gz -C "$TMP"
+TMP=$(mktemp -d); trap 'rm -rf "$TMP" /tmp/"$BINARY" /tmp/"$BINARY.sha256"' EXIT
+tar -xzf "/tmp/$BINARY" -C "$TMP"
 BIN="$TMP/ramshield"
 [ -x "$BIN" ] || die "downloaded binary not executable"
 
