@@ -1,8 +1,8 @@
 # RamShield Invariants Index
 
-**Baseline:** current `master` at `9969832673f633d451640f2b3c989dd7cb3026a4`  
-**Documentation refresh:** 2026-12-06  
-**Scope:** 22 module, runtime, and system invariant documents.
+**Baseline:** current `master` at `6acfb5aff6f5364cd4fec6da18336f1231e2ce1d`  
+**Documentation refresh:** 2026-12-07  
+**Scope:** 23 invariant-bearing documents, plus the index and legacy reference.
 
 This index is the entry point for the invariant specification. The documents define intended contracts and boundaries; they do not by themselves prove that the current implementation satisfies those contracts. Every claim must be classified and traced to source and tests as described in [INVARIANTS_CURRENT_STATE.md](INVARIANTS_CURRENT_STATE.md).
 
@@ -32,6 +32,12 @@ This index is the entry point for the invariant specification. The documents def
 | XDP | [ramshield-xdp](../crates/ramshield-xdp/INVARIANTS.md) | BPF artifact behavior, packet parsing, map ABI, and dataplane verdict semantics. |
 | WAL | [ramwal](../crates/ramwal/INVARIANTS.md) | Append ordering, durability barriers, segment lifecycle, recovery, and checkpoint interaction. |
 
+## Root library facade
+
+| Module | Document | Responsibility |
+|---|---|---|
+| Root library facade | [Library facade](../src/INVARIANTS.md) | Public re-exports, feature availability, panic-hook lifecycle and facade utility boundaries. |
+
 ## Daemon and runtime contracts
 
 | Module | Document | Responsibility |
@@ -45,6 +51,8 @@ This index is the entry point for the invariant specification. The documents def
 
 ## Review and evidence
 
+- [Canonical 329-ID catalogue](INVARIANTS_CATALOG.md) — stable IDs and module/system/operational/transition inventory.
+- [2026-12-07 stabilization record](INVARIANT_STABILIZATION_2026-12-07.md) — exact-SHA findings and stabilization order.
 - [Current-state register](INVARIANTS_CURRENT_STATE.md) — baseline, coverage, review statuses, carry-forward findings, and verification limits.
 - [Legacy architectural notes](INVARIANTS.md) — retained for historical context; not the canonical index or proof of current implementation behavior.
 

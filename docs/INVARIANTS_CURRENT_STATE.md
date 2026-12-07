@@ -1,25 +1,27 @@
 # Invariants — Current-State Register
 
 **Repository:** `grep999/ramshield`  
-**Current baseline:** `master` — `9969832673f633d451640f2b3c989dd7cb3026a4`  
-**Baseline date:** 2026-12-06  
-**Documentation branch:** `docs/current-invariants-2026-12-06`  
+**Current baseline:** `master` — `6acfb5aff6f5364cd4fec6da18336f1231e2ce1d`  
+**Baseline date:** 2026-12-07  
+**Documentation branch:** `audit/invariant-stabilization-2026-12-07`  
 **Purpose:** carry the complete invariant map onto the current master baseline and preserve traceability.
 
 ## 1. What this commit changes
 
-This is a documentation-only synchronization against the current master baseline:
+This is an invariant-system synchronization against the current master baseline:
 
-- Adds the 22 module/system/runtime invariant documents listed in [INVARIANTS_INDEX.md](INVARIANTS_INDEX.md).
-- Adds this current-state register.
+- Carries forward the 22 existing module/system/runtime invariant documents and adds the root library facade contract (`src/INVARIANTS.md`), for 23 invariant-bearing documents.
+- Adds this current-state register, the 329-ID catalogue and the 2026-12-07 stabilization evidence record.
 - Replaces the old index with a complete navigable index.
 - Marks the older `docs/INVARIANTS.md` as legacy context rather than a source of current implementation truth.
 - Adds a current-baseline applicability notice to each carried-forward invariant document.
-- Makes no Rust, BPF, configuration, build, deployment, or test-source changes.
+- Makes no Rust, BPF, configuration, or dataplane behavior changes; adds catalogue validation tooling/CI and corrects the review script's failure accumulator.
 
 The invariant text was carried forward from the earlier audit branch at `89d6ed14bf3007c357ffd26ffb4277c9c4395755`. It has **not** been silently represented as fully re-audited against current master.
 
 ## 2. Coverage inventory
+
+The stable ID inventory is maintained in [INVARIANTS_CATALOG.md](INVARIANTS_CATALOG.md): 329 unique IDs across 271 module-local statements, 31 operational statements, 12 system-wide groups and 15 cross-module transitions. See [the 2026-12-07 stabilization record](INVARIANT_STABILIZATION_2026-12-07.md) for exact-SHA revalidation findings.
 
 | # | Domain | Canonical invariant document | Current-baseline status |
 |---:|---|---|---|
@@ -46,8 +48,9 @@ The invariant text was carried forward from the earlier audit branch at `89d6ed1
 | 21 | CLI | `docs/runtime/CLI_INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
 | 22 | Doctor | `docs/runtime/DOCTOR_INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
 | 23 | Entrypoint | `docs/runtime/MAIN_INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
+| 24 | Root library facade | `src/INVARIANTS.md` | SPECIFICATION ADDED — SOURCE CONFORMANCE UNVERIFIED |
 
-The user's 22-item list includes 15 crate documents, the system document, the index, and six daemon/runtime documents. The register has 23 rows because the index is counted as a navigation artifact in addition to the 22 invariant-bearing documents.
+The current canonical inventory includes 23 invariant-bearing documents: 15 crate documents, the system document, six daemon/runtime documents, and the root library facade. The register has 24 rows because the index is counted as a navigation artifact.
 
 ## 3. Cross-module contract map
 
@@ -67,7 +70,7 @@ The user's 22-item list includes 15 crate documents, the system document, the in
 
 ## 4. Carry-forward findings requiring revalidation
 
-The following are observations from the earlier source review at `89d6ed14bf3007c357ffd26ffb4277c9c4395755`. They are deliberately **not** labelled current-master violations until rechecked against `9969832673f633d451640f2b3c989dd7cb3026a4`.
+The following are observations from the earlier source review at `89d6ed14bf3007c357ffd26ffb4277c9c4395755`. They are historical carry-forward items, not current-master classifications. Current source evidence against `6acfb5aff6f5364cd4fec6da18336f1231e2ce1d` is recorded separately in §8 and in `INVARIANT_STABILIZATION_2026-12-07.md`.
 
 | ID | Area | Earlier observation | Current action |
 |---|---|---|---|
@@ -109,15 +112,15 @@ For each invariant, the final audit must record:
 
 ## 6. Verification status
 
-This documentation synchronization does not run or claim to pass Rust tests, clippy, formatting, BPF builds, integration tests, installer tests, or release workflows. It changes documentation only.
+This stabilization branch structurally checks the 329-ID catalogue and canonical index links, and an isolated shell probe confirms the review-gate failure accumulator behaves correctly when the function is not piped. The Python validator passed synthetic positive and duplicate-ID negative fixtures, but has not yet been run against an actual checkout of this branch. The dedicated GitHub Actions workflow has no execution result yet; the complete review pipeline has not been run on this branch. Current-master CI evidence remains pinned to the exact source SHA in the stabilization record.
 
-The next audit pass must use the exact resulting documentation commit as the review reference, revalidate CF-01 through CF-15 against current master code, and then classify every invariant. A test/build result is valid only when tied to the exact source SHA and recorded command/workflow.
+The next audit pass must use the exact current source SHA as the review reference, continue revalidating CF-01 through CF-15, and classify every invariant individually. A test/build result is valid only when tied to the exact source SHA and recorded command/workflow.
 
 ## 7. Completion criterion
 
 The invariant system is complete only when:
 
-1. All 22 invariant-bearing documents are linked from the canonical index.
+1. All 23 invariant-bearing documents are linked from the canonical index.
 2. Every invariant has a stable ID and a falsifiable statement.
 3. Every invariant has an owning module and explicit cross-module transition map.
 4. Every invariant is classified against the exact current source SHA.
@@ -125,3 +128,21 @@ The invariant system is complete only when:
 6. Every `VIOLATED` invariant has a finding and remediation reference.
 7. Every `UNVERIFIED` invariant has a concrete verification task.
 8. Build features and production runtime wiring are distinguished from workspace crate presence.
+
+
+## 8. Current-master stabilization (2026-12-07)
+
+The current baseline is `6acfb5aff6f5364cd4fec6da18336f1231e2ce1d`. The 329-ID catalogue has been carried onto this baseline without renumbering. This is not a full conformance audit.
+
+Current confirmed violations and their invariant mappings:
+
+- **F-INV-010:** IPv6 bit-16 OR tagging aliases distinct prefixes; `DET-008`, `CGN-001`, `CGN-002`.
+- **F-INV-011:** XDP lookup failures are treated as absence; `ENF-017`, `XDP-008`.
+- **F-INV-012:** XDP counters are published non-atomically and reconciliation iterator handling fails compilation; `ENF-016`, `XDP-006`.
+- **F-INV-013:** WAL-durable mesh mutation can be reported as uncommitted; `SYS-003`, `ENF-005`, `ENF-006`, `FLOW-008`; replay/ACK proof remains open for `MSH-010`.
+- **F-INV-014:** review pipeline failure state was lost in a subshell on master; `OPS-027`. The stabilization branch removes that pipeline and adds the catalogue validator gate; full integration validation is pending.
+- **F-INV-015:** quick-start installer installs an unverified release archive; `OPS-004`.
+
+The former cross-family SHM collision is resolved at the pre-mixer namespace level by bit-16 tagging (`CGN-003`), but that change introduces the IPv6 intra-family alias above. The former XDP enumeration error-to-zero behavior was replaced with `?`, but current XDP correctness remains violated for the separate reasons recorded above.
+
+Exact-SHA CI evidence and the full source references are in [INVARIANT_STABILIZATION_2026-12-07.md](INVARIANT_STABILIZATION_2026-12-07.md). All other IDs remain `UNVERIFIED` unless their current-baseline evidence is explicitly recorded in the catalogue. No Rust/BPF/dataplane behavior changed. Support scripts and the catalogue CI workflow were changed; their complete integrated execution remains pending.
