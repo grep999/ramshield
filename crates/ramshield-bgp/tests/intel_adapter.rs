@@ -1,4 +1,4 @@
-use ramshield_bgp::intel::{to_flowspec, to_rtbh, FlowRule};
+use ramshield_bgp::intel::{FlowRule, to_flowspec, to_rtbh};
 use ramshield_bgp_intel::{Action, ActionKind, Decision, Field, FieldConfig, Intent, Observation};
 fn field(prefix: &str) -> Field {
     let mut f = Field::new(

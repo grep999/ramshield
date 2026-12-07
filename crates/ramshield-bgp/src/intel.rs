@@ -3,7 +3,7 @@
 //! RTBH /32 and explicit FlowSpec rules are mapped. FlowSpec is never
 //! inferred from a target node; the caller supplies an authorized rule.
 
-use crate::{announce_rtbh, BgpError, FlowSpecNLRI, Result};
+use crate::{BgpError, FlowSpecNLRI, Result, announce_rtbh};
 use ramshield_bgp_intel::{ActionKind, Decision, Field, Intent};
 use std::net::IpAddr;
 
@@ -35,7 +35,9 @@ pub fn to_flowspec(
     }
     // RS-AUD-026: the intent's authorized prefix and ports are REQUIRED for FlowSpec.
     // An intent without bindings cannot authorize any FlowSpec emission.
-    let intent_prefix = intent.target_prefix.as_deref()
+    let intent_prefix = intent
+        .target_prefix
+        .as_deref()
         .ok_or_else(|| BgpError::Session("FlowSpec intent has no bound target prefix".into()))?;
     if rule.dest_prefix != intent_prefix {
         return Err(BgpError::Session(format!(
@@ -43,7 +45,9 @@ pub fn to_flowspec(
             rule.dest_prefix, intent_prefix
         )));
     }
-    let intent_ports = intent.target_ports.as_deref()
+    let intent_ports = intent
+        .target_ports
+        .as_deref()
         .ok_or_else(|| BgpError::Session("FlowSpec intent has no bound target ports".into()))?;
     if rule.ports != intent_ports {
         return Err(BgpError::Session(format!(
