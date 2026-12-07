@@ -555,11 +555,20 @@ impl EnforcementService {
             None if wal_durability == WalDurability::AlreadyDurable => None,
             None if local_mesh_provenance => None,
             None => self.append_wal(&cmd)?,
-        };
-        #[cfg(not(feature = "mesh"))]
-        let wal_lsn = self.append_wal(&cmd)?;
+            };
+            #[cfg(not(feature = "mesh"))]
+            let wal_lsn = self.append_wal(&cmd)?;
 
-        // Local mesh provenance: persist the CRDT mutation to the WAL before
+            // F-001: an incoming mesh mutation must be durable before any CRDT
+            // merge. append_mesh_wal returns Ok(None) when WAL is disabled —
+            // fail closed instead of merging into the CRDT with no durable record.
+            if incoming_mesh_mutation.is_some() && wal_lsn.is_none() {
+            return Err(EnforcementError::Wal(
+            "mesh mutation requires WAL enabled".into(),
+            ));
+            }
+
+            // Local mesh provenance: persist the CRDT mutation to the WAL before
         // the store mutation, so a WAL failure does not lose the local node's
         // CRDT history. A Block originates exactly one new dot; an Unblock
         // originates NO new dot and journals the real tombstones of the dots
