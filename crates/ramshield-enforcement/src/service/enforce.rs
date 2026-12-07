@@ -601,17 +601,19 @@ impl EnforcementService {
                     let merge_success = mesh.merge_delta(&pending_ban_delta);
                     if !merge_success {
                         // Merge failure is fatal to the durable application contract.
-                        // We must not produce an accepted ACK or cursor advance.
-                        // The WAL record remains, but the CRDT state is invalid.
-                        // Recovery will see the inconsistency and repair via replay.
-                        return EnforceResult {
+                        // We must not produce an accepted ACK or cursor advance on a
+                        // CRDT-rejected state, but the WAL record IS durable (already
+                        // synced by append_mesh_wal). Report committed=true and
+                        // applied=false with an explicit error so callers know
+                        // reconciliation is required rather than silently retrying.
+                        return Ok(EnforceResult {
                             decision_id: cmd.decision_id,
-                            committed: false,
+                            committed: true,
                             applied: false,
-                            wal_lsn: wal_lsn,
+                            wal_lsn,
                             xdp_applied: false,
                             error: Some("CRDT merge failed".into()),
-                        };
+                        });
                     }
                     // Broadcast is fire-and-forget; the spawned future does not
                     // capture the barrier guard, which stays held until the
@@ -689,14 +691,14 @@ impl EnforcementService {
                             tier: *tier,
                         });
                     if !merge_success {
-                        return EnforceResult {
+                        return Ok(EnforceResult {
                             decision_id: cmd.decision_id,
-                            committed: false,
+                            committed: true,
                             applied: false,
                             wal_lsn,
                             xdp_applied: false,
                             error: Some("CRDT merge failed".into()),
-                        };
+                        });
                     }
                 }
                 PendingMeshMutation::Unblock {
@@ -715,14 +717,14 @@ impl EnforcementService {
                             },
                         });
                     if !merge_success {
-                        return EnforceResult {
+                        return Ok(EnforceResult {
                             decision_id: cmd.decision_id,
-                            committed: false,
+                            committed: true,
                             applied: false,
                             wal_lsn,
                             xdp_applied: false,
                             error: Some("CRDT merge failed".into()),
-                        };
+                        });
                     }
                 }
             }
