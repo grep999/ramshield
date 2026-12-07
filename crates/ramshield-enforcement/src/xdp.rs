@@ -85,6 +85,18 @@ impl From<IpAddr> for BlocklistKey {
     }
 }
 
+impl From<&BlocklistKey> for IpAddr {
+    #[inline(always)]
+    fn from(key: &BlocklistKey) -> Self {
+        let bytes = key.as_bytes();
+        if bytes[4..].iter().all(|&b| b == 0) {
+            IpAddr::V4(Ipv4Addr::from([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        } else {
+            IpAddr::V6(Ipv6Addr::from(*bytes))
+        }
+    }
+}
+
 /// Map value = absolute expiry ns on the monotonic clock (same clock as BPF's
 /// bpf_ktime_get_ns; on Linux std::time::Instant is CLOCK_MONOTONIC since
 /// boot). u64::MAX = permanent. P0: the old 1-byte value made aya's try_from
@@ -686,9 +698,15 @@ impl XdpApplier for AyaXdpApplier {
         let value = blocklist_value(now_ns, ttl_seconds);
         // RS-AUD-012: a refresh of an already-present key adds no resident
         // entry. Probe first so the counter tracks real map occupancy.
-        let existed = self
-            .with_map(xdp_map_for(ip), |m| Ok(m.get(&key, 0).is_ok()))
-            .unwrap_or(false);
+        // ENF-017 / XDP-008: distinguish a genuine "not found" from a real
+        // lookup fault. `get().is_ok()` folded both into `false`, so a transient
+        // kernel error was reported as "key absent" — admit_resident then
+        // consumed a slot for a key that may already be resident.
+        let existed = self.with_map(xdp_map_for(ip), |m| match m.get(&key, 0) {
+            Ok(_) => Ok(true),
+            Err(MapError::KeyNotFound) => Ok(false),
+            Err(e) => Err(e),
+        })?;
         // RS-AUD-034: per-family resident count — each map enforces its own capacity.
         {
             let resident_counter = match canonical_ip(ip) {
@@ -933,14 +951,20 @@ impl XdpApplier for AyaXdpApplier {
 
         // Rebuild per-family resident counters from actual map occupancy after
         // reconcile (RS-AUD-034/F2: counters must reflect real map state,
-        // not stay at the initial zero).
-        self.resident_v4 = self.with_map("BLOCKLIST", |m| {
-            m.iter()
-                .map(|(k, _)| k)
+        // not stay at the initial zero). Compute both before publishing either
+        // so a map failure on one family leaves the previous consistent pair
+        // intact rather than mixed-generation counters (ENF-016 / XDP-006).
+        let resident_v4 = self.with_map("BLOCKLIST", |m| {
+            Ok(m.iter()
+                .filter_map(|r| r.ok().map(|(k, _)| k))
                 .filter(|k| matches!(IpAddr::from(k), IpAddr::V4(_)))
-                .count()
+                .count())
         })?;
-        self.resident_v6 = self.with_map("BLOCKLIST6", |m| m.iter().map(|(k, _)| k).count())?;
+        let resident_v6 = self.with_map("BLOCKLIST6", |m| {
+            Ok(m.iter().filter_map(|r| r.ok().map(|(k, _)| k)).count())
+        })?;
+        self.resident_v4 = resident_v4;
+        self.resident_v6 = resident_v6;
 
         Ok(ReconciliationState {
             last_wal_lsn: 0,
