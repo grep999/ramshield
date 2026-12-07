@@ -44,7 +44,14 @@ pub struct ShmRuleEntry {
     pub max_rps: AtomicU16,       // 0 = Block, >0 = Rate Limit
     pub tier: AtomicU8,           // 0: Allow, 1: Challenge (429+JS), 2: XDP Drop, 3: Block
     pub flags: AtomicU8,          // Bit 0: Shared Infrastructure / CGNAT
-    pub _padding: [u8; 20],       // Exact 64-byte slot alignment
+    // F-INV-010: canonical rule identity, stored alongside the probe hash so a
+    /// 64-bit hash collision (or the IPv6 bit-16 family tag) can never turn a
+    /// rule into another rule's rule. Layout keeps the exact 64-byte slot.
+    ///   identity_meta bits: [0..8) family (0 = legacy/no identity, 4 = IPv4,
+    ///   6 = IPv6), [8..16) prefix_len, [16..32) reserved (0).
+    pub identity_meta: AtomicU32, // offset 44
+    pub identity_net_hi: AtomicU64, // offset 48: upper 64 bits of canonical network
+    pub identity_net_lo: AtomicU64, // offset 56: lower 64 bits of canonical network
 }
 
 // Compile-time ABI assertions also run when this crate is cross-compiled. This
@@ -61,7 +68,9 @@ const _: () = {
     assert!(std::mem::offset_of!(ShmRuleEntry, max_rps) == 40);
     assert!(std::mem::offset_of!(ShmRuleEntry, tier) == 42);
     assert!(std::mem::offset_of!(ShmRuleEntry, flags) == 43);
-    assert!(std::mem::offset_of!(ShmRuleEntry, _padding) == 44);
+    assert!(std::mem::offset_of!(ShmRuleEntry, identity_meta) == 44);
+    assert!(std::mem::offset_of!(ShmRuleEntry, identity_net_hi) == 48);
+    assert!(std::mem::offset_of!(ShmRuleEntry, identity_net_lo) == 56);
 };
 
 #[cfg(test)]
@@ -82,7 +91,9 @@ mod abi_asserts {
             max_rps: AtomicU16::new(0),
             tier: AtomicU8::new(0),
             flags: AtomicU8::new(0),
-            _padding: [0; 20],
+            identity_meta: AtomicU32::new(0),
+            identity_net_hi: AtomicU64::new(0),
+            identity_net_lo: AtomicU64::new(0),
         };
         // ptr::addr_of! on a field of a let-bound value works because the value
         // lives for the duration of the statement.
@@ -101,7 +112,9 @@ mod abi_asserts {
             max_rps: AtomicU16::new(0),
             tier: AtomicU8::new(0),
             flags: AtomicU8::new(0),
-            _padding: [0; 20],
+            identity_meta: AtomicU32::new(0),
+            identity_net_hi: AtomicU64::new(0),
+            identity_net_lo: AtomicU64::new(0),
         };
         // ptr::addr_of! on a field of a let-bound value works because the value
         // lives for the duration of the statement.
@@ -115,6 +128,52 @@ fn splitmix64(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+/// Canonical rule identity for F-INV-010.
+///
+/// The 64-bit `client_hash` is only a probe index; this struct stores
+/// family + prefix_len + canonical network so a probe-hash collision
+/// (such as two IPv6 /64 prefixes differing at bit 16) cannot turn
+/// one rule into another. A stored identity of 0 means legacy hash-only
+/// matching; any other value enables identity-aware lookup.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RuleIdentity {
+    /// 0 = legacy / no identity (hash-only matching); 4 = IPv4; 6 = IPv6.
+    pub family: u8,
+    /// Prefix length in bits.
+    pub prefix_len: u8,
+    /// Upper 64 bits of the 128-bit canonical network (0 for IPv4).
+    pub net_hi: u64,
+    /// Lower 64 bits of the 128-bit canonical network (IPv4 network in low 32).
+    pub net_lo: u64,
+}
+
+impl RuleIdentity {
+    /// No identity: hash-only matching, for legacy publishers and tests.
+    pub const NONE: RuleIdentity = RuleIdentity {
+        family: 0,
+        prefix_len: 0,
+        net_hi: 0,
+        net_lo: 0,
+    };
+
+    /// Packed identity word for `ShmRuleEntry::identity_meta`:
+    /// bits [0..8) family, [8..16) prefix_len, [16..32) reserved.
+    #[inline]
+    pub fn meta(&self) -> u32 {
+        (self.family as u32) | ((self.prefix_len as u32) << 8)
+    }
+
+    /// Whether a slot holding `stored` can be reused for `self`.
+    ///
+    /// Legacy identity 0 (either side) is hash-only and always compatible.
+    /// Two keyed identities are compatible only when they are identical, so a
+    /// probe-hash collision with a *different* canonical rule never clobbers it.
+    #[inline]
+    pub fn compatible_with(&self, stored: RuleIdentity) -> bool {
+        stored.family == 0 || self.family == 0 || *self == stored
+    }
 }
 
 pub struct ShmTableManager {
@@ -308,9 +367,38 @@ impl ShmTableManager {
     /// Critical ordering: `client_hash` and every other payload field are
     /// written ONLY while `seq` is odd. Readers that observe an even `seq`
     /// therefore never see a mixed-generation snapshot.
+    /// Publish a rule with the default (hash-only) identity. Thin wrapper over
+    /// [`publish_rule_identified`](Self::publish_rule_identified) for callers
+    /// that have no canonical prefix identity.
     pub fn publish_rule(
         &self,
         client_hash: u64,
+        ttl_ms: u64,
+        tier: u8,
+        max_rps: u16,
+        is_shared: bool,
+    ) -> bool {
+        self.publish_rule_identified(
+            client_hash,
+            RuleIdentity::NONE,
+            ttl_ms,
+            tier,
+            max_rps,
+            is_shared,
+        )
+    }
+
+    /// Publish a rule with canonical identity, preventing two rules that
+    /// hash-collide (e.g. two IPv6 /64 prefixes differing only at bit 16) from
+    /// aliasing each other in the shared-memory table.
+    ///
+    /// Same writer protocol as `publish_rule`, but Phase 1 additionally checks
+    /// that an existing slot's stored identity is compatible with the requested
+    /// identity, and Phase 5 stores the identity fields.
+    pub fn publish_rule_identified(
+        &self,
+        client_hash: u64,
+        identity: RuleIdentity,
         ttl_ms: u64,
         tier: u8,
         max_rps: u16,
@@ -333,11 +421,24 @@ impl ShmTableManager {
         let mut selected = None;
 
         // Phase 1: prefer an existing rule for this hash (canonical probe order).
+        // Reuse only when stored identity is compatible with requested identity
+        // (legacy identity 0 matches; different keyed identity => hash collision).
         for probe in 0..SHM_PROBE_LIMIT {
             let slot = self.get_slot(primary.wrapping_add(probe));
-            if slot.client_hash.load(Ordering::Acquire) == client_hash {
-                selected = Some(slot);
-                break;
+            let existing_hash = slot.client_hash.load(Ordering::Acquire);
+            if existing_hash == client_hash {
+                let stored = RuleIdentity {
+                    family: (slot.identity_meta.load(Ordering::Relaxed) & 0xff) as u8,
+                    prefix_len: ((slot.identity_meta.load(Ordering::Relaxed) >> 8) & 0xff) as u8,
+                    net_hi: slot.identity_net_hi.load(Ordering::Relaxed),
+                    net_lo: slot.identity_net_lo.load(Ordering::Relaxed),
+                };
+                if identity.compatible_with(stored) {
+                    selected = Some(slot);
+                    break;
+                }
+                // Hash collision with a different canonical rule: keep probing for
+                // a free/expired slot rather than clobbering the live rule.
             }
         }
         // Phase 2: first free (0) or expired slot.
@@ -386,7 +487,15 @@ impl ShmTableManager {
         // refreshed this slot between our probe and the CAS.
         let existing = slot.client_hash.load(Ordering::Acquire);
         let expires = slot.expires_at_ms.load(Ordering::Acquire);
-        let claimable = existing == 0 || existing == client_hash || expires <= now_ms;
+        let stored = RuleIdentity {
+            family: (slot.identity_meta.load(Ordering::Relaxed) & 0xff) as u8,
+            prefix_len: ((slot.identity_meta.load(Ordering::Relaxed) >> 8) & 0xff) as u8,
+            net_hi: slot.identity_net_hi.load(Ordering::Relaxed),
+            net_lo: slot.identity_net_lo.load(Ordering::Relaxed),
+        };
+        let claimable = existing == 0
+            || expires <= now_ms
+            || (existing == client_hash && identity.compatible_with(stored));
         if !claimable {
             // Release writer lock without mutating payload (seq odd → even).
             slot.seq.fetch_add(1, Ordering::Release);
@@ -410,6 +519,12 @@ impl ShmTableManager {
         slot.flags.store(flags, Ordering::Relaxed);
         slot.expires_at_ms
             .store(now_ms.saturating_add(ttl_ms), Ordering::Relaxed);
+        // F-INV-010: store canonical identity alongside the probe hash.
+        slot.identity_meta.store(identity.meta(), Ordering::Relaxed);
+        slot.identity_net_hi
+            .store(identity.net_hi, Ordering::Relaxed);
+        slot.identity_net_lo
+            .store(identity.net_lo, Ordering::Relaxed);
 
         // Phase 6: publish stable snapshot. Release fence ensures all payload
         // stores are globally visible before the even seq is observed.
@@ -497,6 +612,80 @@ mod tests {
                 .client_hash
                 .load(Ordering::Acquire),
             b
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// F-INV-010: rules sharing a probe hash but differing in canonical
+    /// identity must coexist. Without identity-aware publication, a rule
+    /// whose probe key collides with another silently clobbers it; with it,
+    /// each rule keeps its own slot and its own family/prefix/network.
+    #[test]
+    fn identity_aware_publish_preserves_hash_collisions() {
+        let path = std::env::temp_dir().join(format!(
+            "ramshield-shm-identity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let manager = ShmTableManager::open_or_create(&path).unwrap();
+        let hash = 7u64;
+        // Same probe hash, three distinct canonical rules:
+        //   IPv4 10.0.0.0/24, IPv6 2001:db8::/64, IPv6 2001:db8:0:1::/64
+        //   (the two IPv6 prefixes differ only at bit 16 of the upper 64 bits).
+        let v4 = RuleIdentity {
+            family: 4,
+            prefix_len: 24,
+            net_hi: 0,
+            net_lo: 0x0a00_0000,
+        };
+        let v6a = RuleIdentity {
+            family: 6,
+            prefix_len: 64,
+            net_hi: 0x2001_0db8_0000_0000,
+            net_lo: 0,
+        };
+        let v6b = RuleIdentity {
+            family: 6,
+            prefix_len: 64,
+            net_hi: 0x2001_0db8_0001_0000,
+            net_lo: 0,
+        };
+        assert_ne!(v6a, v6b, "bit-16 prefixes must have distinct identities");
+        assert!(manager.publish_rule_identified(hash, v4, 60_000, 2, 0, false));
+        assert!(manager.publish_rule_identified(hash, v6a, 60_000, 1, 0, false));
+        assert!(manager.publish_rule_identified(hash, v6b, 60_000, 3, 0, false));
+
+        // Each lands in a different probe slot with its own identity intact.
+        let expected = [v4, v6a, v6b];
+        let tiers = [2u8, 1, 3];
+        for (i, ident) in expected.iter().enumerate() {
+            let slot = manager.get_slot(hash as usize + i);
+            assert_eq!(slot.client_hash.load(Ordering::Acquire), hash);
+            let stored = RuleIdentity {
+                family: (slot.identity_meta.load(Ordering::Relaxed) & 0xff) as u8,
+                prefix_len: ((slot.identity_meta.load(Ordering::Relaxed) >> 8) & 0xff) as u8,
+                net_hi: slot.identity_net_hi.load(Ordering::Relaxed),
+                net_lo: slot.identity_net_lo.load(Ordering::Relaxed),
+            };
+            assert_eq!(stored, *ident, "slot {i} lost its canonical identity");
+            assert_eq!(slot.tier.load(Ordering::Acquire), tiers[i]);
+        }
+
+        // Re-publishing v4 refreshes only its own slot, never v6b's.
+        assert!(manager.publish_rule_identified(hash, v4, 60_000, 3, 0, false));
+        assert_eq!(
+            manager.get_slot(hash as usize).tier.load(Ordering::Acquire),
+            3
+        );
+        assert_eq!(
+            manager
+                .get_slot(hash as usize + 2)
+                .tier
+                .load(Ordering::Acquire),
+            3
         );
         let _ = std::fs::remove_file(path);
     }

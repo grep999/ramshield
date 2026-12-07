@@ -23,6 +23,25 @@ ramshield_subnet_key(uint32_t network, uint8_t prefix_len)
     return h;
 }
 
+/* Same as ramshield_subnet_key but operates on a full 64-bit prefix
+ * extracted from the upper 64 bits of an IPv6 /64 network address. This
+ * matches the Rust `shm_subnet_key` implementation for IPv6 probes. */
+static inline uint64_t
+ramshield_ipv6_subnet_key(uint64_t prefix_hi)
+{
+    uint64_t h = prefix_hi;
+    h ^= h >> 30;
+    h *= UINT64_C(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    h *= UINT64_C(0x94d049bb133111eb);
+    h ^= h >> 31;
+    /* Match Rust: key 0 is the empty-slot sentinel, never a valid probe. */
+    if (h == 0) {
+        h = 1;
+    }
+    return h;
+}
+
 static inline uint64_t
 ramshield_ipv4_subnet_key(uint32_t client_ip, uint8_t prefix_len)
 {
@@ -52,7 +71,16 @@ typedef struct __attribute__((aligned(64))) {
     _Atomic uint16_t max_rps;       /* offset 40 */
     _Atomic uint8_t  tier;          /* offset 42 */
     _Atomic uint8_t  flags;         /* offset 43 */
-    uint8_t          _padding[20];  /* offset 44..64 */
+    /* F-INV-010: canonical rule identity. identity_meta bits:
+     *   [0..8) family (0 = legacy/no identity, 4 = IPv4, 6 = IPv6)
+     *   [8..16) prefix_len
+     *   [16..32) reserved (must be 0)
+     * identity_net_hi/lo hold the canonical network as a 128-bit big-endian
+     * value (hi = upper 64, lo = lower 64). For IPv4 the network is in lo and
+     * hi is 0. A rule matches only when hash AND identity match. */
+    _Atomic uint32_t identity_meta; /* offset 44 */
+    _Atomic uint64_t identity_net_hi; /* offset 48 */
+    _Atomic uint64_t identity_net_lo; /* offset 56 */
 } RamshieldShmRuleEntry;
 
 _Static_assert(_Alignof(RamshieldShmRuleEntry) == 64,
@@ -67,7 +95,9 @@ _Static_assert(offsetof(RamshieldShmRuleEntry, challenge_seed_hi) == 32, "challe
 _Static_assert(offsetof(RamshieldShmRuleEntry, max_rps) == 40, "max_rps offset changed");
 _Static_assert(offsetof(RamshieldShmRuleEntry, tier) == 42, "tier offset changed");
 _Static_assert(offsetof(RamshieldShmRuleEntry, flags) == 43, "flags offset changed");
-_Static_assert(offsetof(RamshieldShmRuleEntry, _padding) == 44, "padding offset changed");
+_Static_assert(offsetof(RamshieldShmRuleEntry, identity_meta) == 44, "identity_meta offset changed");
+_Static_assert(offsetof(RamshieldShmRuleEntry, identity_net_hi) == 48, "identity_net_hi offset changed");
+_Static_assert(offsetof(RamshieldShmRuleEntry, identity_net_lo) == 56, "identity_net_lo offset changed");
 
 typedef struct {
     uint64_t client_hash;
@@ -129,6 +159,17 @@ _Static_assert(RAMSHIELD_SHM_CONTENDED == 2,
 _Static_assert(RAMSHIELD_SHM_INVALID == 3,
                "the INVALID value is part of the published contract");
 
+/* Forward decl: identity-aware reader defined below. */
+static inline RamshieldShmLookup
+ramshield_shm_read_ex_identity(const RamshieldShmRuleEntry *table,
+                               uint64_t hash,
+                               uint64_t now_ms,
+                               RamshieldShmRuleSnapshot *out,
+                               uint32_t family,
+                               uint8_t prefix_len,
+                               uint64_t net_hi,
+                               uint64_t net_lo);
+
 /*
  * Read a coherent rule snapshot. The caller must use the copied snapshot,
  * never retain a pointer into the mmap: a writer may begin immediately after
@@ -157,6 +198,48 @@ ramshield_shm_read_ex(const RamshieldShmRuleEntry *table,
     if (table == NULL || hash == 0) {
         return RAMSHIELD_SHM_INVALID;
     }
+    /* Legacy path: no identity to compare, so only the hash is matched.
+     * Prefer ramshield_shm_read_ipv4_ex (and the identity-aware IPv6
+     * equivalent) which binds the lookup to a canonical prefix. */
+    return ramshield_shm_read_ex_identity(
+        table, hash, now_ms, out, /*family=*/0, /*prefix_len=*/0,
+        /*net_hi=*/0, /*net_lo=*/0);
+}
+
+/* Canonical identity comparison. Legacy slots (meta==0) match any lookup for
+ * the same hash so old tables remain readable; a keyed lookup (want_meta!=0)
+ * never matches a different keyed identity. */
+static inline bool
+ramshield_identity_matches(uint32_t slot_meta,
+                           uint64_t slot_net_hi,
+                           uint64_t slot_net_lo,
+                           uint32_t want_meta,
+                           uint64_t want_net_hi,
+                           uint64_t want_net_lo)
+{
+    if (want_meta == 0 || slot_meta == 0) {
+        return true; /* legacy or unkeyed: hash-only */
+    }
+    return slot_meta == want_meta &&
+           slot_net_hi == want_net_hi &&
+           slot_net_lo == want_net_lo;
+}
+
+static inline RamshieldShmLookup
+ramshield_shm_read_ex_identity(const RamshieldShmRuleEntry *table,
+                               uint64_t hash,
+                               uint64_t now_ms,
+                               RamshieldShmRuleSnapshot *out,
+                               uint32_t family,
+                               uint8_t prefix_len,
+                               uint64_t net_hi,
+                               uint64_t net_lo)
+{
+    if (table == NULL || hash == 0) {
+        return RAMSHIELD_SHM_INVALID;
+    }
+    uint32_t want_meta = family == 0 ? 0u
+                                     : ((uint32_t)family | ((uint32_t)prefix_len << 8));
     uint32_t primary = (uint32_t)(hash & (RAMSHIELD_SHM_TABLE_CAPACITY - 1));
     bool contended = false;
 
@@ -181,13 +264,18 @@ ramshield_shm_read_ex(const RamshieldShmRuleEntry *table,
              * a reader never observes a mix of two writer generations. */
             uint64_t challenge_seed_lo = atomic_load_explicit(&entry->challenge_seed_lo, memory_order_relaxed);
             uint64_t challenge_seed_hi = atomic_load_explicit(&entry->challenge_seed_hi, memory_order_relaxed);
+            uint32_t identity_meta = atomic_load_explicit(&entry->identity_meta, memory_order_relaxed);
+            uint64_t identity_net_hi = atomic_load_explicit(&entry->identity_net_hi, memory_order_relaxed);
+            uint64_t identity_net_lo = atomic_load_explicit(&entry->identity_net_lo, memory_order_relaxed);
 
             atomic_thread_fence(memory_order_acquire);
             uint32_t after = atomic_load_explicit(&entry->seq, memory_order_acquire);
             if (before != after || (after & 1u)) continue;
 
             coherent = true;
-            if (client_hash == hash && expires_at_ms > now_ms) {
+            if (client_hash == hash && expires_at_ms > now_ms &&
+                ramshield_identity_matches(identity_meta, identity_net_hi, identity_net_lo,
+                                           want_meta, net_hi, net_lo)) {
                 if (out != NULL) {
                     out->client_hash = client_hash;
                     out->expires_at_ms = expires_at_ms;
@@ -262,37 +350,48 @@ ramshield_shm_read(const RamshieldShmRuleEntry *table,
 }
 
 /*
- * IPv4 lookup with an explicit result.
+ * IPv4 lookup with an explicit result, identity-aware per F-INV-010.
  *
  * A prefix length the table cannot represent is a policy error, not a
  * lookup: it must not be routed into the table as key 0, which is the
  * empty-slot sentinel and would degenerate into a silent miss.
+ *
+ * The lookup is identity-aware: net_lo identifies the canonical IPv4 network
+ * address, and family=4 prevents a legacy or IPv6 keyed lookup from matching.
  */
-static inline RamshieldShmLookup
-ramshield_shm_read_ipv4_ex(const RamshieldShmRuleEntry *table,
-                           uint32_t client_ip,
-                           uint8_t prefix_len,
-                           uint64_t now_ms,
-                           RamshieldShmRuleSnapshot *out)
-{
+ static inline RamshieldShmLookup
+ ramshield_shm_read_ipv4_ex(const RamshieldShmRuleEntry *table,
+                            uint32_t client_ip,
+                            uint8_t prefix_len,
+                            uint64_t now_ms,
+                            RamshieldShmRuleSnapshot *out)
+ {
     /* Reject before the lookup, not during it.
-     *
-     * prefix_len == 0 is rejected because a /0 prefix masks to network 0,
-     * which hashes to key 0 -- and key 0 is the reserved empty-slot
-     * sentinel. A rule for a /0 prefix could be published but never found,
-     * so the lookup must say the input is not representable rather than
-     * return a silent miss.
-     *
-     * prefix_len > 32 is not an IPv4 prefix at all. */
+    *
+    * prefix_len == 0 is rejected because a /0 prefix masks to network 0,
+    * which hashes to key 0 -- and key 0 is the reserved empty-slot
+    * sentinel. A rule for a /0 prefix could be published but never found,
+    * so the lookup must say the input is not representable rather than
+    * return a silent miss.
+    *
+    * prefix_len > 32 is not an IPv4 prefix at all. */
     if (prefix_len == 0 || prefix_len > 32) {
         return RAMSHIELD_SHM_INVALID;
     }
-    return ramshield_shm_read_ex(
-        table,
-        ramshield_ipv4_subnet_key(client_ip, prefix_len),
-        now_ms,
-        out);
-}
+    /* Mask client_ip to the canonical network address for the given prefix
+     * length, so that identity comparison uses the network base rather than
+     * the raw client IP (which may have non-zero host bits). */
+    uint64_t net_lo = prefix_len == 32
+        ? (uint64_t)client_ip
+        : (uint64_t)(client_ip & ~((1u << (32 - prefix_len)) - 1));
+    uint64_t hash = ramshield_ipv4_subnet_key(client_ip, prefix_len);
+    return ramshield_shm_read_ex_identity(
+        table, hash, now_ms, out,
+        /*family=*/4,              /* IPv4 family tag */
+        /*prefix_len=*/prefix_len,
+        /*net_hi=*/0,              /* upper 64 bits zero for IPv4 */
+        net_lo);                    /* lower 32 bits = network address */
+ }
 
 /* Compatibility wrapper: see ramshield_shm_read. */
 static inline bool
@@ -303,6 +402,51 @@ ramshield_shm_read_ipv4(const RamshieldShmRuleEntry *table,
                         RamshieldShmRuleSnapshot *out)
 {
     return ramshield_shm_read_ipv4_ex(table, client_ip, prefix_len, now_ms, out)
+           == RAMSHIELD_SHM_FOUND;
+}
+
+/* IPv6 lookup with an explicit result, identity-aware per F-INV-010.
+ *
+ * `prefix` is the 128-bit IPv6 network address to look up, split as the
+ * upper and lower 64-bit halves (`net_hi`, `net_lo`). The family tag (6)
+ * and prefix length are carried in identity_meta, so a lookup never matches
+ * a rule with a different canonical prefix or a different address family,
+ * even when the 64-bit probe hash collides.
+ *
+ * A prefix length the table cannot represent (0 or > 128) is a policy error,
+ * not a lookup, and is rejected as INVALID exactly like the IPv4 reader.
+ */
+static inline RamshieldShmLookup
+ramshield_shm_read_ipv6_ex(const RamshieldShmRuleEntry *table,
+                           uint64_t net_hi,
+                           uint64_t net_lo,
+                           uint8_t prefix_len,
+                           uint64_t now_ms,
+                           RamshieldShmRuleSnapshot *out)
+{
+    if (prefix_len == 0 || prefix_len > 128) {
+        return RAMSHIELD_SHM_INVALID;
+    }
+    /* Probe hash is the family-tagged 64-bit fold; the canonical prefix is
+     * carried separately so distinct /64s (or other prefix lengths) that
+     * fold to the same probe key are still resolved by identity. */
+    uint64_t hash = ramshield_ipv6_subnet_key(net_hi);
+    return ramshield_shm_read_ex_identity(
+        table, hash, now_ms, out,
+        /*family=*/6, /* prefix length */ prefix_len,
+        net_hi, net_lo);
+}
+
+/* Compatibility wrapper: see ramshield_shm_read. */
+static inline bool
+ramshield_shm_read_ipv6(const RamshieldShmRuleEntry *table,
+                        uint64_t net_hi,
+                        uint64_t net_lo,
+                        uint8_t prefix_len,
+                        uint64_t now_ms,
+                        RamshieldShmRuleSnapshot *out)
+{
+    return ramshield_shm_read_ipv6_ex(table, net_hi, net_lo, prefix_len, now_ms, out)
            == RAMSHIELD_SHM_FOUND;
 }
 
