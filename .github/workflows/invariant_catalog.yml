@@ -1,0 +1,41 @@
+name: Invariant Catalogue
+
+on:
+  push:
+    paths:
+      - 'crates/**/INVARIANTS.md'
+      - 'docs/INVARIANTS*.md'
+      - 'docs/GENERAL_ABOVE_MODULE_INVARIANTS.md'
+      - 'docs/INVARIANT_STABILIZATION_*.md'
+      - 'docs/runtime/*_INVARIANTS.md'
+      - 'src/INVARIANTS.md'
+      - 'src/**/INVARIANTS.md'
+      - 'scripts/validate_invariant_catalog.py'
+      - 'scripts/review_pipeline.sh'
+      - '.github/workflows/invariant_catalog.yml'
+  pull_request:
+    paths:
+      - 'crates/**/INVARIANTS.md'
+      - 'docs/INVARIANTS*.md'
+      - 'docs/GENERAL_ABOVE_MODULE_INVARIANTS.md'
+      - 'docs/INVARIANT_STABILIZATION_*.md'
+      - 'docs/runtime/*_INVARIANTS.md'
+      - 'src/**/INVARIANTS.md'
+      - 'scripts/validate_invariant_catalog.py'
+      - 'scripts/review_pipeline.sh'
+      - '.github/workflows/invariant_catalog.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  invariant-catalog:
+    name: Validate stable invariant inventory
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout exact source revision
+        uses: actions/checkout@v4
+      - name: Validate catalogue IDs, counts, links and baseline
+        run: python3 scripts/validate_invariant_catalog.py
+      - name: Validate review pipeline shell syntax
+        run: bash -n scripts/review_pipeline.sh

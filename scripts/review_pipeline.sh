@@ -11,6 +11,7 @@ REPORT="$REPORT_DIR/review-$STAMP.log"
 FAIL=0
 
 run() {
+  # This function mutates the parent-shell FAIL accumulator; never invoke it in a pipeline.
   local name=$1; shift
   printf '\n[%s] %s\n' "$name" "$*" | tee -a "$REPORT"
   if "$@" >>"$REPORT" 2>&1; then
@@ -48,6 +49,7 @@ else
   printf '[SKIP] keystore-jsonl-current: no metric-keystore.jsonl\n' | tee -a "$REPORT"
 fi
 run python-syntax python3 -m py_compile scripts/*.py
+run invariant-catalog python3 scripts/validate_invariant_catalog.py
 run rustfmt cargo fmt --all -- --check
 run cargo-check cargo check --workspace --locked --all-targets --features full
 run clippy cargo clippy --workspace --locked --all-targets --features full -- -D warnings
@@ -57,7 +59,7 @@ if [[ -f scripts/validate_config_contract.py ]]; then
 else
   printf '[SKIP] config-contract: no validate_config_contract.py\n' | tee -a "$REPORT"
 fi
-run release-metadata bash -c 'cd "$ROOT" && fgrep -q "version = " Cargo.toml && echo "version defined"' | tee -a "$REPORT"
+run release-metadata grep -q "version = " Cargo.toml
 
 if [[ "${REVIEW_LIVE:-0}" == 1 ]]; then
   run metrics-smoke python3 scripts/metrics_smoke.py
