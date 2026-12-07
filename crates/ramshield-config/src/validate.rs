@@ -208,6 +208,14 @@ impl Config {
             if self.mesh.auth_key.trim().is_empty() {
                 anyhow::bail!("mesh.auth_key must be non-empty when mesh is enabled");
             }
+            // RS-AUD-001: mesh mutations require durable WAL before CRDT merge.
+            // Without WAL, append_mesh_wal returns None and recovery cannot
+            // reconstruct the local node's CRDT history (F-INV-013).
+            if !self.wal.enabled {
+                anyhow::bail!(
+                    "wal.enabled must be true when mesh is enabled — mesh mutations require durable WAL before CRDT merge"
+                );
+            }
             let key = hex::decode(self.mesh.auth_key.trim())
                 .map_err(|_| anyhow::anyhow!("mesh.auth_key must be hex"))?;
             if key.len() < 16 {
@@ -622,6 +630,8 @@ mod mesh_peer_identity_tests {
         config.mesh.peer_node_ids = vec![2];
         config.mesh.peer_auth_keys = vec!["22".repeat(32)];
         config.mesh.auth_key = "11".repeat(32);
+        // Mesh requires durable WAL (validated); enable to reach mesh checks.
+        config.wal.enabled = true;
         config
     }
 
@@ -706,5 +716,43 @@ mod ipc_key_tests {
             role: KeyRole::Admin,
         }];
         assert!(config.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod wal_mesh_tests {
+    use super::*;
+
+    fn mesh_config() -> Config {
+        let mut config = Config::default();
+        config.mesh.enabled = true;
+        config.mesh.node_id = 1;
+        config.mesh.listen_addr = "127.0.0.1:7900".into();
+        config.mesh.auth_key = "11".repeat(32);
+        config
+    }
+
+    #[test]
+    fn mesh_enabled_requires_wal_enabled() {
+        let mut config = mesh_config();
+        config.wal.enabled = false;
+        assert!(
+            config.validate().is_err(),
+            "mesh enabled with wal disabled must fail"
+        );
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("wal.enabled must be true")
+        );
+    }
+
+    #[test]
+    fn mesh_enabled_with_wal_enabled_passes() {
+        let mut config = mesh_config();
+        config.wal.enabled = true;
+        config.validate().expect("mesh+wal should validate");
     }
 }
