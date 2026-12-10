@@ -14,6 +14,23 @@ FROM rustlang/rust:nightly-2026-08-29 AS builder
 ARG RAMSHIELD_VERSION
 WORKDIR /build
 
+# ramshield-xdp/build.rs panics without bpf-linker (no placeholder ELF is
+# written), so the builder needs it before any cargo invocation — including the
+# dependency-cache layer below. Archive pinned by SHA-256 and verified before
+# extraction, same pin as .github/workflows/release.yml.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl zstd ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL -o /tmp/bpf-linker.tar.zst \
+         https://github.com/aya-rs/bpf-linker/releases/download/v0.11.1/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
+    && echo "e058a6aecc9e65fa4c977b298a8e4b738424d7629769fd352eed409fb57e16e8  /tmp/bpf-linker.tar.zst" \
+         | sha256sum -c - \
+    && tar --zstd -xf /tmp/bpf-linker.tar.zst -C /tmp \
+    && mv /tmp/bpf-linker /usr/local/bin/ \
+    && rm /tmp/bpf-linker.tar.zst \
+    && bpf-linker --version
+RUN rustup component add rust-src
+
 # Cache dep layer first.
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates

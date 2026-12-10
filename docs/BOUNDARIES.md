@@ -12,7 +12,9 @@ RamShield is a self-hosted, single-node L3/L4 ingress defense. It is not a cloud
 ## Out of scope
 
 - HTTP/2, L7 routing, bot management, WAF rules.
-- Anycast, BGP FlowSpec/RTBH, upstream scrubbing.
+- Anycast and upstream scrubbing. A BGP RTBH/FlowSpec speaker exists behind
+  `--features bgp`, but it has no real-peer interop evidence, so upstream
+  escalation is not part of the one-host defense claim.
 - Attacks that saturate the ISP uplink before the host.
 - Multi-node mesh as a requirement for one-host defense.
 - A community threat-intelligence feed.
@@ -20,6 +22,8 @@ RamShield is a self-hosted, single-node L3/L4 ingress defense. It is not a cloud
 ## Evidence boundary
 
 The attack demo is a userspace simulation. Public numbers are historical single-run E1 unless raw data and repeated sessions are published. "Promoted" is the correct demo verb; "blocked" is reserved for the good-IP observation sentence.
+
+This section is machine-enforced: `scripts/claim_guard.sh` fails CI when README.md carries a perf number, a glyph negative about a third party, a fleet-signal claim, or an install pin that disagrees with the newest tag.
 
 ## Failure boundary
 

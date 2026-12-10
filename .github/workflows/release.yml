@@ -6,6 +6,7 @@ permissions:
   contents: write
   id-token: write
   attestations: write
+  packages: write
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -68,6 +69,16 @@ jobs:
           set -euo pipefail
           sha256sum ramshield-*.tar.gz > SHA256SUMS
           for f in ramshield-*.tar.gz; do sha256sum "$f" > "$f.sha256"; done
+          # Asset feature manifest: installers ship `--features full` binaries and
+          # gave users no way to see which features that means for this tag.
+          {
+            echo "version: ${GITHUB_REF_NAME#v}"
+            echo "commit: ${GITHUB_SHA}"
+            echo "cargo-features: full (default = none)"
+            echo "rustc: $(rustc --version)"
+            echo "targets: x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu"
+            echo "verify: sha256sum -c <archive>.sha256; cosign verify-blob --certificate-identity-regexp '^https://github.com/grep999/ramshield/.github/workflows/release.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' --certificate-oidc-issuer https://token.actions.githubusercontent.com"
+          } > BUILD_INFO.txt
       - name: Sign release archives
         env: {COSIGN_YES: 'true'}
         shell: bash
@@ -90,5 +101,38 @@ jobs:
             ramshield-*.tar.gz.sha256
             ramshield-*.spdx.json
             SHA256SUMS
+            BUILD_INFO.txt
             config.baseline.toml
             LICENSE
+
+  # Makes `docker pull ghcr.io/grep999/ramshield:<tag>` real. The image is a
+  # second build of the same source (Containerfile, nightly + bpf-linker), so it
+  # is deliberately independent of the tarball job: a Docker failure must not
+  # block the signed release, and vice versa.
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    needs: release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            RAMSHIELD_VERSION=${{ github.ref_name }}
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+            ghcr.io/${{ github.repository }}:latest
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}

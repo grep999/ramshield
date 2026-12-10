@@ -1,0 +1,33 @@
+# RamShield in one container.
+#
+#   docker compose up -d --build
+#   curl -fsS http://127.0.0.1:9999/healthz
+#
+# XDP inside a container only reaches `skb` (generic) mode, and only with the
+# three capabilities below; the kernel driver hook belongs to the host NIC.
+# For the packet-rate path, use the systemd install on the host instead.
+services:
+  ramshield:
+    build:
+      context: .
+      dockerfile: Containerfile
+      args:
+        RAMSHIELD_VERSION: "0.7.0"
+    image: ghcr.io/grep999/ramshield:0.7.0 # published by the release workflow; `docker compose pull` after the first tag
+    command: ["--config", "/etc/ramshield/config.toml"]
+    ports:
+      - "127.0.0.1:9999:9999" # dashboard; IPC 7890 stays inside the container
+    volumes:
+      - ./config.baseline.toml:/etc/ramshield/config.toml:ro
+      - ramshield-state:/var/lib/ramshield
+    cap_add: [NET_ADMIN, BPF, PERFMON]
+    read_only: true
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+
+volumes:
+  ramshield-state:
+
+# No healthcheck: the runtime image is distroless and ships no shell or curl.
+# Query http://127.0.0.1:9999/healthz from the host instead.

@@ -40,6 +40,20 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+  claim-guard:
+    name: Claim guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # fetch-depth 0 so `git tag` is available for the install-pin check.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: README must not publish unverified claims
+        run: ./scripts/claim_guard.sh
+      - name: Claim guard catches a seeded violation
+        run: ./scripts/claim_guard.sh --self-test
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
