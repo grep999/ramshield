@@ -29,10 +29,33 @@ echo "-- A-030 fmt --"
 cargo fmt --all -- --check
 
 echo "-- A-016 tpacket --"
-if cargo test --locked engine::native::tpacket_tests -- --nocapture >/dev/null 2>&1; then
+# F-03: only a genuinely absent target (platform-gated out, 0 tests matched) is
+# a skip. A non-zero cargo exit is a real failure and fails the gate.
+if ! TPACKET_OUT=$(cargo test --locked engine::native::tpacket_tests -- --nocapture 2>&1); then
+  echo "$TPACKET_OUT" | tail -20
+  echo "FAIL: tpacket tests failed (not skipped)"
+  exit 1
+fi
+# A filter can emit one `test result:` line per binary/doctest. Aggregate
+# across ALL lines with one anchored awk pass (no bc/paste dependency — absent
+# tooling must never turn a real pass into a SKIP): pass if any test passed
+# anywhere; fail if tests ran but only ignored; skip only if all lines 0/0/0.
+read -r passed_total ignored_total < <(printf '%s\n' "$TPACKET_OUT" \
+  | awk '/^test result:/{p+=$4; i+=$8} END{print p+0, i+0}')
+if [ "${passed_total:-0}" -gt 0 ]; then
   echo "tpacket tests passed"
+elif [ "${ignored_total:-0}" -gt 0 ]; then
+  echo "$TPACKET_OUT" | tail -20
+  echo "FAIL: tpacket tests were ignored (zero executed coverage)"
+  exit 1
 else
-  echo "Skipping tpacket test"
+  # On the primary platform a 0/0/0 run means the filter matched nothing —
+  # a broken/renamed target, not a platform skip. Fail closed on Linux.
+  if [ "$(uname -s)" = "Linux" ]; then
+    echo "FAIL: tpacket target absent on Linux (filter broken or renamed)"
+    exit 1
+  fi
+  echo "SKIP: tpacket target absent on this platform (0 tests matched)"
 fi
 
 echo "-- A-031 check --"
