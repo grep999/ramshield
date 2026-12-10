@@ -1640,6 +1640,41 @@ async fn cidr_block_at_ceiling_is_rejected() {
     );
 }
 
+/// F-01: refreshing an already-active CIDR at a full table must be accepted —
+/// it occupies an existing slot, so no new admission is needed (mirrors the IP
+/// path's RS-AUD-006 refresh-at-capacity behaviour).
+#[tokio::test]
+async fn cidr_refresh_at_ceiling_is_accepted() {
+    let mut s = svc(Box::new(DroppingApplier::new()));
+    let mut first: Option<IpNetwork> = None;
+    for i in 0..ramshield_storage::Store::MAX_ACTIVE_CIDRS {
+        let ip = IpAddr::from([10, (i >> 8) as u8, i as u8, 0]);
+        let net = IpNetwork::new(ip, 24).unwrap();
+        if first.is_none() {
+            first = Some(net);
+        }
+        s.store.insert_active_cidr(net);
+    }
+    // Guard against a vacuous test: the fill must actually reach the ceiling.
+    assert_eq!(
+        s.store
+            .active_cidrs_len
+            .load(std::sync::atomic::Ordering::Relaxed),
+        ramshield_storage::Store::MAX_ACTIVE_CIDRS,
+        "test precondition: CIDR table must be full"
+    );
+    // The table is full; refreshing an already-admitted CIDR must succeed.
+    let net = first.expect("at least one inserted");
+    let cmd = EnforceCommand {
+        cidr: Some(net),
+        ..block_cmd(net.addr(), 60)
+    };
+    assert!(
+        s.enforce(cmd).await.is_ok(),
+        "refresh of an existing CIDR at capacity must be accepted"
+    );
+}
+
 /// F-INV-013: CRDT merge failure after WAL sync must report committed=true.
 /// The WAL record is durable (append_mesh_wal already synced), so the result
 /// must say committed=true, applied=false, with an error — not committed=false.

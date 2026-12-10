@@ -517,8 +517,15 @@ impl EnforcementService {
         // be ignored after the WAL append (which would leave a durable CIDR
         // record with no authoritative store state — reconcile/checkpoint then
         // diverge from the dataplane).
+        // F-01: an already-active CIDR is refreshed in place (idempotent insert,
+        // no new slot), so only a NEW CIDR needs the capacity reject — mirroring
+        // the IP path above.
         if !skip_capacity_preflight
             && cmd.cidr.is_some()
+            && !self
+                .store
+                .active_cidrs
+                .contains_key(cmd.cidr.as_ref().unwrap())
             && self
                 .store
                 .active_cidrs_len
