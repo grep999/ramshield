@@ -1,8 +1,8 @@
 # RamShield Code Quality Report — Scored 1–100
 
-**Branch**: `mesh/audit-016-034-remediation`  
-**HEAD**: `d84a8c7aa8040b31bb65210c39626005447f6e78`  
-**Date**: 2026-12-10  
+**Branch**: `mesh/audit-016-034-remediation`
+**HEAD**: `d84a8c7aa8040b31bb65210c39626005447f6e78`
+**Date**: 2026-12-10
 **Scope**: Workspace-wide gates + deep reads of enforcement service, storage WAL, mesh CRDT, boot pipeline. ~67.6K prod LOC across 15 crates.
 
 ---
@@ -42,7 +42,7 @@
 
 #### M-1 · Capacity-check asymmetry: IP vs CIDR
 - **Location**: `crates/ramshield-enforcement/src/service/enforce.rs:494-520`
-- **IP path**: only rejects when entry is **new** (`store.get(&cmd.ip).is_none() && block_capacity_exceeded()`) — re-block at capacity allowed.  
+- **IP path**: only rejects when entry is **new** (`store.get(&cmd.ip).is_none() && block_capacity_exceeded()`) — re-block at capacity allowed.
   **CIDR path**: rejects whenever `active_cidrs_len >= MAX_ACTIVE_CIDRS` with no already-present check — re-blocking an existing CIDR at exactly-full capacity **fails** despite growing nothing.
 - **Impact**: one of the two is wrong; comments justify only IP side. CIDR re-block should be allowed.
 
