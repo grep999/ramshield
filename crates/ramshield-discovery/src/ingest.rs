@@ -104,6 +104,33 @@ impl IngestionEngine {
         })
     }
 
+    /// Wall-clock seconds since the Unix epoch (0 if the clock predates it).
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    /// Shared admission policy for every window entry point (invariant 4):
+    /// the start must be aligned and no further than one window ahead.
+    /// A window past the next boundary cannot be sealed until it ends, so
+    /// admitting it would squat on the bounded pending set (F-02). Bounding to
+    /// `window_seconds` (not a flat 3600) keeps the squat multiplier at 1 for
+    /// any configured window size — a flat hour lets ~60 windows through when
+    /// `window_seconds == 60`.
+    /// `now_secs` is passed in so a batch reads the clock once (no per-event
+    /// syscall, no mid-batch step divergence).
+    fn validate_window(&self, window_start_secs: u64, now_secs: u64) -> Result<(), WindowError> {
+        if !window_start_secs.is_multiple_of(u64::from(self.config.window_seconds)) {
+            return Err(WindowError::InvalidWindow);
+        }
+        if window_start_secs > now_secs.saturating_add(u64::from(self.config.window_seconds)) {
+            return Err(WindowError::InvalidObservation);
+        }
+        Ok(())
+    }
+
     /// Add packet events to an explicitly identified service and direction.
     /// The batch is admitted atomically with respect to pending-capacity limits.
     pub fn record_batch(
@@ -114,21 +141,20 @@ impl IngestionEngine {
     ) -> Result<(), WindowError> {
         let mut staged: BTreeMap<(ServiceId, TrafficDirection, u64), WindowAccumulator> =
             BTreeMap::new();
-        // Reject events with timestamps too far in the future to prevent
-        // pending-capacity exhaustion from a single far-future sample.
-        // Use a 1-hour tolerance measured in seconds.
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let max_future_secs = now_secs + 3_600; // 1 hour tolerance
+        let window_seconds = u64::from(self.config.window_seconds);
+        let now_secs = Self::now_secs();
         for event in events {
             let timestamp_secs = event.timestamp_ns / 1_000_000_000;
-            if timestamp_secs > max_future_secs {
+            // Reject the raw event time too, not just its window start: a ts
+            // just under the next window boundary rounds down to a permitted
+            // window_start while the event itself is up to one window ahead
+            // (F-02 regression guard). Bound matches validate_window's
+            // `now+window_seconds` so the two stay consistent for any ws.
+            if timestamp_secs > now_secs.saturating_add(window_seconds) {
                 return Err(WindowError::InvalidObservation);
             }
-            let window_seconds = u64::from(self.config.window_seconds);
             let window_start = (timestamp_secs / window_seconds) * window_seconds;
+            self.validate_window(window_start, now_secs)?;
             staged
                 .entry((service_id, direction, window_start))
                 .or_default()
@@ -157,9 +183,7 @@ impl IngestionEngine {
         window_start_secs: u64,
         health: CollectorHealth,
     ) -> Result<(), WindowError> {
-        if !window_start_secs.is_multiple_of(u64::from(self.config.window_seconds)) {
-            return Err(WindowError::InvalidWindow);
-        }
+        self.validate_window(window_start_secs, Self::now_secs())?;
         let key = (service_id, direction, window_start_secs);
         self.check_capacity(std::iter::once(&key))?;
         let accumulator = self.pending.entry(key).or_default();
@@ -187,9 +211,7 @@ impl IngestionEngine {
         direction: TrafficDirection,
         window_start_secs: u64,
     ) -> Result<(), WindowError> {
-        if !window_start_secs.is_multiple_of(u64::from(self.config.window_seconds)) {
-            return Err(WindowError::InvalidWindow);
-        }
+        self.validate_window(window_start_secs, Self::now_secs())?;
         let key = (service_id, direction, window_start_secs);
         self.check_capacity(std::iter::once(&key))?;
         let accumulator = self.pending.entry(key).or_default();
@@ -417,6 +439,102 @@ mod tests {
             eng.record_batch(service, TrafficDirection::Ingress, &[far_future_event])
                 .is_err()
         );
+    }
+
+    /// F-02 regression: an event whose raw timestamp is just under the next
+    /// window boundary rounds DOWN to a permitted `window_start`, so checking
+    /// only the window start would admit an event up to one full window ahead
+    /// of the 1-hour bound. The raw timestamp must be rejected directly.
+    /// Deterministic: `now+3601s` always floors to a `window_start` <= now+3600
+    /// (a legal window), so only the raw-timestamp guard can reject it — no
+    /// dependence on where in the current window the clock happens to sit.
+    #[test]
+    fn raw_future_timestamp_within_next_window_is_rejected() {
+        let mut eng = engine(IngestConfig::default());
+        let service = ServiceId::new(9);
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // +60s margin: the engine re-reads the clock after this samples it, so
+        // pin the event well past the bound to avoid a 1s-skew flake where the
+        // later read makes it look admissible.
+        let event = sample_event(
+            Ipv4Addr::new(10, 0, 0, 9).into(),
+            (now_secs + 3_601 + 60) * 1_000_000_000,
+            150,
+        );
+        assert!(
+            eng.record_batch(service, TrafficDirection::Ingress, &[event])
+                .is_err(),
+            "raw timestamp beyond the 1-hour bound must be rejected"
+        );
+    }
+
+    /// F-02 residual: the window-start bound must scale with `window_seconds`,
+    /// not a flat hour. With 60s windows, a window 5 minutes ahead is aligned
+    /// and well under an hour — a flat 3600 bound would admit it (squatting
+    /// ~5 unsealable windows); the per-window bound rejects it.
+    #[test]
+    fn window_start_bound_scales_with_window_seconds() {
+        let mut eng = engine(IngestConfig {
+            window_seconds: 60,
+            ..IngestConfig::default()
+        });
+        let service = ServiceId::new(11);
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // Align 5 minutes ahead to a 60s boundary (still far under an hour).
+        let future_start = ((now_secs + 300) / 60) * 60;
+        assert_eq!(
+            eng.record_empty_window(service, TrafficDirection::Ingress, future_start),
+            Err(WindowError::InvalidObservation),
+            "a window more than one window_seconds ahead must be rejected"
+        );
+    }
+
+    /// A window start aligned but astronomically ahead: it cannot be sealed.
+    fn far_future_window_start() -> u64 {
+        // Align to the default config's window so this stays a valid boundary
+        // if DEFAULT_WINDOW_SECONDS ever changes.
+        let ws = u64::from(DEFAULT_WINDOW_SECONDS);
+        (u64::MAX / ws) * ws
+    }
+
+    #[test]
+    fn future_window_health_is_rejected_without_mutating_pending() {
+        let mut eng = engine(IngestConfig::default());
+        let service = ServiceId::new(20);
+        assert_eq!(
+            eng.record_window_health(
+                service,
+                TrafficDirection::Ingress,
+                far_future_window_start(),
+                CollectorHealth {
+                    capture_drops: 7,
+                    ..CollectorHealth::default()
+                },
+            ),
+            Err(WindowError::InvalidObservation)
+        );
+        assert_eq!(eng.pending_count(), 0);
+    }
+
+    #[test]
+    fn future_empty_window_is_rejected_without_mutating_pending() {
+        let mut eng = engine(IngestConfig::default());
+        let service = ServiceId::new(21);
+        assert_eq!(
+            eng.record_empty_window(
+                service,
+                TrafficDirection::Ingress,
+                far_future_window_start()
+            ),
+            Err(WindowError::InvalidObservation)
+        );
+        assert_eq!(eng.pending_count(), 0);
     }
 
     #[test]
