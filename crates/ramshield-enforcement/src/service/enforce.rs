@@ -520,12 +520,13 @@ impl EnforcementService {
         // F-01: an already-active CIDR is refreshed in place (idempotent insert,
         // no new slot), so only a NEW CIDR needs the capacity reject — mirroring
         // the IP path above.
+        // F-05: use if-let instead of `cmd.cidr.as_ref().unwrap()` (the repo's
+        // no-unwrap gate flags the guarded unwrap). Behaviour is identical:
+        // only evaluate the capacity preflight when this is a CIDR command that
+        // is not already active.
         if !skip_capacity_preflight
-            && cmd.cidr.is_some()
-            && !self
-                .store
-                .active_cidrs
-                .contains_key(cmd.cidr.as_ref().unwrap())
+            && let Some(cidr) = cmd.cidr.as_ref()
+            && !self.store.active_cidrs.contains_key(cidr)
             && self
                 .store
                 .active_cidrs_len
