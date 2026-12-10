@@ -356,6 +356,24 @@ pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Result
             }
         }
     }
+    // F-01: a snapshot may carry more active CIDRs than the Store can admit
+    // (MAX_SNAPSHOT_BYTES is a byte cap, not an entry cap). Rejecting here —
+    // BEFORE mutating the store — means restore_from_snapshot returns Err, and
+    // boot.rs either refuses to start (WAL pruned) or safely full-replays (WAL
+    // intact) instead of silently launching with a truncated CIDR set that the
+    // XDP reconcile would then treat as authoritative. Count only entries that
+    // survive expiry, matching what the loop below actually inserts.
+    let live_cidrs = snap
+        .active_cidrs
+        .iter()
+        .filter(|c| !matches!(classify(c.expires_at_ns, now_ns), ExpiryVerdict::Expired))
+        .count();
+    if live_cidrs > Store::MAX_ACTIVE_CIDRS {
+        return Err(RsError::InvalidState(format!(
+            "snapshot carries {live_cidrs} live active CIDRs, exceeds MAX_ACTIVE_CIDRS ({})",
+            Store::MAX_ACTIVE_CIDRS
+        )));
+    }
     for c in snap.active_cidrs.iter() {
         let verdict = classify(c.expires_at_ns, now_ns);
         if matches!(verdict, ExpiryVerdict::Expired) {
@@ -365,7 +383,17 @@ pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Result
         // active_cidrs_len counter matches the restored set (a direct insert
         // left the counter at 0 while the set was non-empty, defeating the
         // MAX_ACTIVE_CIDRS ceiling after restart).
-        let _ = store.insert_active_cidr(c.network);
+        // F-01: propagate admission failure instead of dropping the prefix
+        // silently. The bound above makes a false return unreachable for a
+        // well-formed snapshot; if it still fires, refuse restore so boot does
+        // not continue with an incomplete authoritative CIDR set.
+        if !store.insert_active_cidr(c.network) {
+            return Err(RsError::InvalidState(format!(
+                "CIDR admission failed during restore at {}, exceeds MAX_ACTIVE_CIDRS ({})",
+                c.network,
+                Store::MAX_ACTIVE_CIDRS
+            )));
+        }
         if let (ExpiryVerdict::Live { .. }, Some(deadline)) = (&verdict, c.expires_at_ns) {
             cidr_expirations.push((c.network, deadline));
         }
@@ -635,6 +663,49 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             1,
             "counter must equal the restored set size"
+        );
+    }
+
+    /// F-01: a snapshot carrying more active CIDRs than the Store can admit
+    /// (MAX_ACTIVE_CIDRS) must be rejected with an error, not silently
+    /// truncated. The old code did `let _ = insert_active_cidr(..)`, dropping
+    /// excess prefixes while startup reported healthy — the restored CIDR set
+    /// (authoritative for XDP reconcile) was incomplete with no signal.
+    #[test]
+    fn oversized_cidr_snapshot_is_rejected() {
+        // MAX_ACTIVE_CIDRS +1 distinct /24s. Build via second/third octet so
+        // every entry is a unique network after /24 masking.
+        let n = Store::MAX_ACTIVE_CIDRS + 1;
+        let mut cidrs = Vec::with_capacity(n);
+        for i in 0..n {
+            let a = 10u8.wrapping_add((i >> 16) as u8);
+            let b = ((i >> 8) & 0xff) as u8;
+            let c = (i & 0xff) as u8;
+            cidrs.push(CidrSnapshot {
+                network: net([a, b, c, 0]),
+                expires_at_ns: None, // permanent → all survive classify()
+            });
+        }
+        let store = Store::new(16);
+        let snap = CheckpointSnapshot {
+            active_cidrs: cidrs,
+            ..CheckpointSnapshot::default()
+        };
+        let err = match restore_from_snapshot(&store, &snap) {
+            Ok(_) => panic!("oversized CIDR snapshot must be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("MAX_ACTIVE_CIDRS"),
+            "error must name the ceiling: {err}"
+        );
+        // Rejected BEFORE mutation: the store must be untouched.
+        assert_eq!(
+            store
+                .active_cidrs_len
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "oversized snapshot must not partially populate the store"
         );
     }
 
