@@ -7,9 +7,48 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
+
+/// AUD-020: hard ceiling on bytes read from any persisted discovery state
+/// file. Oversized or corrupted files are rejected before serde allocates.
+/// The default 90-day bucket list alone is ~10 MB of JSON; ports at the
+/// per-hour cap can triple that, so 64 MiB keeps generous headroom.
+pub(crate) const MAX_PERSISTED_STATE_BYTES: u64 = 64 * 1024 * 1024;
+/// AUD-020: calendar state is a few hundred fixed-size slots; 16 MiB is a
+/// generous ceiling.
+pub(crate) const MAX_CALENDAR_STATE_BYTES: u64 = 16 * 1024 * 1024;
+/// AUD-020: ledger snapshots hold at most `MAX_LEDGER_ENTRIES` observations;
+/// 64 MiB is far above any legal snapshot.
+pub(crate) const MAX_LEDGER_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Read at most `limit` bytes from `path`, rejecting anything larger before
+/// deserialization. Re-checks size against the actual read in case the file
+/// grows between `metadata` and `read_to_end`.
+pub(crate) fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("persisted file is {len} bytes, limit is {limit}"),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(len.min(limit) as usize + 1);
+    // Read limit+1 so growth between metadata and read cannot sneak through.
+    Read::by_ref(&mut file)
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("persisted file grew past the {limit}-byte limit while reading"),
+        ));
+    }
+    Ok(bytes)
+}
 
 mod calendar;
 mod ingest;
@@ -125,12 +164,25 @@ pub struct HealthSample {
 pub struct DiscoveryConfig {
     pub observation_days: u16,
     pub max_ports_per_hour: usize,
+    /// Hard ceiling on worst-case retained metric-profile memory (AUD-018).
+    /// `Discovery::open` rejects configurations whose full-occupancy
+    /// projection (`MetricProfileStore::projected_max_bytes`) exceeds this
+    /// budget instead of growing unbounded.
+    #[serde(default = "default_metric_memory_bytes")]
+    pub max_metric_memory_bytes: usize,
+}
+/// Default metric memory budget: 2 GiB. Covers the 90-day default projection
+/// (~1.35 GiB full occupancy); a 365-day horizon (~5.36 GiB) is rejected.
+pub const DEFAULT_METRIC_MEMORY_BYTES: usize = 2 * 1024 * 1024 * 1024;
+fn default_metric_memory_bytes() -> usize {
+    DEFAULT_METRIC_MEMORY_BYTES
 }
 impl Default for DiscoveryConfig {
     fn default() -> Self {
         Self {
             observation_days: 90,
             max_ports_per_hour: 64,
+            max_metric_memory_bytes: DEFAULT_METRIC_MEMORY_BYTES,
         }
     }
 }
@@ -146,6 +198,12 @@ impl DiscoveryConfig {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "max_ports_per_hour must be 1..=256",
+            ));
+        }
+        if self.max_metric_memory_bytes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_metric_memory_bytes must be > 0",
             ));
         }
         Ok(())
@@ -309,6 +367,44 @@ pub(crate) fn sweep_tmp(path: &Path) {
     }
 }
 
+/// AUD-017: validate a restored dedup ledger before adopting it. A corrupted
+/// future hour would move the retention horizon past the present and silently
+/// block all later learning; an oversized ledger would exceed the same
+/// cardinality bounds the runtime path enforces.
+fn validate_recorded_windows(
+    windows: &BTreeMap<u64, BTreeSet<(ServiceId, TrafficDirection)>>,
+    bucket_count: usize,
+    now_hour: u64,
+) -> io::Result<()> {
+    let bad = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg.to_string());
+    if windows.len() > bucket_count {
+        return Err(bad("recorded windows exceed retention bucket count"));
+    }
+    let mut services = BTreeSet::new();
+    for (hour, set) in windows {
+        // Same clock-skew allowance as record_completed_window().
+        if *hour > now_hour.saturating_add(1) {
+            return Err(bad("recorded windows contain a future hour"));
+        }
+        if set.len() > MAX_SERVICES * 4 {
+            return Err(bad("recorded windows hour exceeds pair cardinality"));
+        }
+        services.extend(set.iter().map(|(svc, _)| *svc));
+    }
+    if services.len() > MAX_SERVICES {
+        return Err(bad("recorded windows exceed service cardinality"));
+    }
+    if let (Some((&oldest, _)), Some((&newest, _))) =
+        (windows.first_key_value(), windows.last_key_value())
+    {
+        let horizon = newest.saturating_sub(bucket_count as u64 - 1);
+        if oldest < horizon {
+            return Err(bad("recorded windows precede the retention horizon"));
+        }
+    }
+    Ok(())
+}
+
 pub struct Discovery {
     config: DiscoveryConfig,
     state: PersistedState,
@@ -337,10 +433,24 @@ pub struct RecordCompletedWindowCtx {
 impl Discovery {
     pub fn open(path: impl AsRef<Path>, config: DiscoveryConfig) -> io::Result<Self> {
         config.validate()?;
+        // AUD-018: refuse to start a configuration whose worst-case metric
+        // memory exceeds the configured budget instead of growing unbounded.
+        let projected =
+            MetricProfileStore::projected_max_bytes(MAX_SERVICES, config.bucket_count() as u64);
+        if projected > config.max_metric_memory_bytes as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "worst-case metric memory {projected} bytes exceeds \
+                     max_metric_memory_bytes ({})",
+                    config.max_metric_memory_bytes
+                ),
+            ));
+        }
         let path = path.as_ref().to_path_buf();
         sweep_tmp(&path);
         let state = if path.exists() {
-            let bytes = fs::read(&path)?;
+            let bytes = read_bounded(&path, MAX_PERSISTED_STATE_BYTES)?;
             let state: PersistedState = serde_json::from_slice(&bytes)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             if state.schema != SCHEMA
@@ -390,6 +500,12 @@ impl Discovery {
                 })?,
                 None => BTreeMap::new(),
             };
+        let now_hour = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_secs()
+            / 3600;
+        validate_recorded_windows(&recorded_windows, config.bucket_count(), now_hour)?;
         Ok(Self {
             config,
             state,
@@ -844,6 +960,7 @@ mod tests {
         let cfg = DiscoveryConfig {
             observation_days: 1,
             max_ports_per_hour: 2,
+            ..DiscoveryConfig::default()
         };
         let mut d = Discovery::open(&p, cfg).unwrap();
         d.observe(sample(200 * 3600));
@@ -861,6 +978,7 @@ mod tests {
         let cfg = DiscoveryConfig {
             observation_days: 1,
             max_ports_per_hour: 2,
+            ..DiscoveryConfig::default()
         };
         let mut d = Discovery::open(&p, cfg).unwrap();
         for port in 1..100 {
@@ -1239,6 +1357,7 @@ mod tests {
         let config = DiscoveryConfig {
             observation_days: 7,
             max_ports_per_hour: 256,
+            ..DiscoveryConfig::default()
         };
         let mut disc = Discovery::open(&path, config.clone()).unwrap();
         let svc = ServiceId::new(42);
@@ -1338,6 +1457,7 @@ mod tests {
         let config = DiscoveryConfig {
             observation_days: 1,
             max_ports_per_hour: 256,
+            ..DiscoveryConfig::default()
         };
         let mut d = Discovery::open(&p, config).unwrap();
         let svc = ServiceId::new(1);
@@ -1384,6 +1504,7 @@ mod tests {
         let config = DiscoveryConfig {
             observation_days: 1,
             max_ports_per_hour: 256,
+            ..DiscoveryConfig::default()
         };
         let mut d = Discovery::open(&p, config).unwrap();
         // Try to record for more distinct services than MAX_SERVICES (64).
@@ -1427,12 +1548,46 @@ mod tests {
         let _ = fs::remove_file(p);
     }
 
+    /// AUD-017: a persisted ledger with a far-future hour must be rejected on
+    /// reopen instead of being adopted (which would push the retention horizon
+    /// past the present and silently block all later learning).
+    #[test]
+    fn restore_rejects_future_recorded_window() {
+        let p = path();
+        let now_hour = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            / 3600;
+        {
+            let mut d = Discovery::open(&p, DiscoveryConfig::default()).unwrap();
+            d.recorded_windows
+                .entry(now_hour + 100_000)
+                .or_default()
+                .insert((ServiceId::new(1), TrafficDirection::Ingress));
+            d.flush().unwrap();
+        }
+        let err = match Discovery::open(&p, DiscoveryConfig::default()) {
+            Ok(_) => panic!("future recorded window must be rejected on restore"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // A clean ledger still admits current observations.
+        let _ = fs::remove_file(&p);
+        let mut d = Discovery::open(&p, DiscoveryConfig::default()).unwrap();
+        d.record_completed_window(mk_ctx(1, TrafficDirection::Ingress, now_hour, 1), now_hour);
+        assert!(d.recorded_windows.contains_key(&now_hour));
+        let _ = fs::remove_file(p);
+    }
+
     #[test]
     fn recorded_windows_old_after_new_does_not_move_horizon() {
         let p = path();
         let config = DiscoveryConfig {
             observation_days: 1,
             max_ports_per_hour: 256,
+            ..DiscoveryConfig::default()
         };
         let mut d = Discovery::open(&p, config).unwrap();
         let svc = ServiceId::new(1);
@@ -1550,6 +1705,7 @@ mod tests {
         let config = DiscoveryConfig {
             observation_days: 1, // 24 buckets
             max_ports_per_hour: 256,
+            ..DiscoveryConfig::default()
         };
         let mut d = Discovery::open(&p, config).unwrap();
         // Newest hour 100, retention 24 => horizon = 100 - 23 = 77 (inclusive).
@@ -1574,6 +1730,7 @@ mod tests {
         let config = DiscoveryConfig {
             observation_days: 1,
             max_ports_per_hour: 256,
+            ..DiscoveryConfig::default()
         };
         let mut d = Discovery::open(&p, config).unwrap();
         d.record_completed_window(mk_ctx(1, TrafficDirection::Ingress, 100, 1), 100);
@@ -1594,6 +1751,7 @@ mod tests {
         let config = DiscoveryConfig {
             observation_days: 1, // 24 buckets
             max_ports_per_hour: 256,
+            ..DiscoveryConfig::default()
         };
         let mut d = Discovery::open(&p, config).unwrap();
         // Insert at hour 0, then jump forward far enough that many buckets expire.
@@ -1680,6 +1838,7 @@ mod tests {
         let config = DiscoveryConfig {
             observation_days: 7,
             max_ports_per_hour: 256,
+            ..DiscoveryConfig::default()
         };
         let res = Discovery::open(&path, config);
         assert!(res.is_err(), "wrong schema should be rejected");
@@ -1870,6 +2029,87 @@ mod tests {
                 egr_before
             );
         }
+        let _ = fs::remove_file(p);
+    }
+
+    #[test]
+    fn metric_budget_admits_default_config() {
+        let projected = MetricProfileStore::projected_max_bytes(
+            MAX_SERVICES,
+            DiscoveryConfig::default().bucket_count() as u64,
+        );
+        assert!(
+            projected <= DEFAULT_METRIC_MEMORY_BYTES as u64,
+            "default budget {DEFAULT_METRIC_MEMORY_BYTES} must cover 90-day \
+             projection {projected}"
+        );
+        let p = path();
+        Discovery::open(&p, DiscoveryConfig::default()).unwrap();
+        let _ = fs::remove_file(p);
+    }
+
+    #[test]
+    fn metric_budget_rejects_over_budget_retention() {
+        let p = path();
+        let config = DiscoveryConfig {
+            observation_days: 365,
+            ..DiscoveryConfig::default()
+        };
+        let err = match Discovery::open(&p, config) {
+            Ok(_) => panic!("365-day horizon must exceed the default metric budget"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // An explicit budget large enough admits the same retention.
+        let p2 = path();
+        let config = DiscoveryConfig {
+            observation_days: 365,
+            max_metric_memory_bytes: 16 * 1024 * 1024 * 1024,
+            ..DiscoveryConfig::default()
+        };
+        Discovery::open(&p2, config).unwrap();
+        let _ = fs::remove_file(p);
+        let _ = fs::remove_file(p2);
+    }
+
+    #[test]
+    fn metric_budget_zero_is_rejected() {
+        let p = path();
+        let config = DiscoveryConfig {
+            max_metric_memory_bytes: 0,
+            ..DiscoveryConfig::default()
+        };
+        let err = match Discovery::open(&p, config) {
+            Ok(_) => panic!("zero metric budget must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let _ = fs::remove_file(p);
+    }
+
+    #[test]
+    fn read_bounded_rejects_oversized_file() {
+        let p = path();
+        fs::write(&p, b"0123456789").unwrap();
+        let err = read_bounded(&p, 4).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(read_bounded(&p, 10).unwrap().len(), 10);
+        let _ = fs::remove_file(p);
+    }
+
+    #[test]
+    fn discovery_open_rejects_oversized_state_file() {
+        // Sparse file: large metadata length, no real allocation.
+        let p = path();
+        File::create(&p)
+            .unwrap()
+            .set_len(MAX_PERSISTED_STATE_BYTES + 1)
+            .unwrap();
+        let err = match Discovery::open(&p, DiscoveryConfig::default()) {
+            Ok(_) => panic!("oversized state file must be rejected before parsing"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let _ = fs::remove_file(p);
     }
 }

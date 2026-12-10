@@ -62,7 +62,7 @@ fn restore_mesh_crdt_from_wal(
     min_lsn: u64,
 ) -> std::io::Result<()> {
     use ramshield_mesh::aworset::{ClusterBlockDelta, ClusterDot, ClusterUnblockDelta};
-    use ramshield_storage::wal::{MeshMutationAction, WalEntry};
+    use ramshield_storage::wal::{MeshMutationAction, MeshMutationEvent, WalEntry};
 
     let replay = match min_lsn {
         0 => wal.replay(),
@@ -72,62 +72,108 @@ fn restore_mesh_crdt_from_wal(
         .map_err(|error| std::io::Error::other(format!("mesh WAL replay failed: {error}")))?;
     let mut restored = 0usize;
     for entry in entries {
-        let WalEntry::MeshMutation {
-            schema_version,
-            origin_node_id,
-            origin_incarnation,
-            origin_counter,
-            ip,
-            action,
-            created_at_ms,
-            expires_at_ms,
-            tier,
-            ..
-        } = entry
-        else {
-            continue;
+        // AUD-013: expand both mesh record shapes to one event per dot. A local
+        // unblock is journaled as MeshUnblockBatch (one atomic durability unit,
+        // F-02); ignoring it left the CRDT block dot alive after restart while
+        // the Store was already unblocked, so anti-entropy resurrected the block.
+        let events: Vec<MeshMutationEvent> = match entry {
+            WalEntry::MeshMutation {
+                schema_version,
+                origin_node_id,
+                origin_incarnation,
+                origin_counter,
+                ip,
+                action,
+                created_at_ms,
+                expires_at_ms,
+                tier,
+                ..
+            } => vec![MeshMutationEvent {
+                schema_version,
+                origin_node_id,
+                origin_incarnation,
+                origin_counter,
+                ip,
+                action,
+                created_at_ms,
+                expires_at_ms,
+                tier,
+            }],
+            WalEntry::MeshUnblockBatch {
+                schema_version,
+                ip,
+                dots,
+                ..
+            } => dots
+                .into_iter()
+                .map(|dot| MeshMutationEvent {
+                    schema_version,
+                    origin_node_id: dot.node_id,
+                    origin_incarnation: dot.incarnation,
+                    origin_counter: dot.counter,
+                    ip: ip.clone(),
+                    action: MeshMutationAction::Unblock,
+                    created_at_ms: 0,
+                    expires_at_ms: None,
+                    tier: 0,
+                })
+                .collect(),
+            _ => continue,
         };
-        if schema_version != 1 || origin_node_id == 0 || origin_counter == 0 {
-            return Err(std::io::Error::other(format!(
-                "unsupported mesh WAL event: schema={schema_version}, node={origin_node_id}, counter={origin_counter}"
-            )));
-        }
-        let ip: std::net::IpAddr = ip.parse().map_err(|error| {
-            std::io::Error::other(format!("invalid IP in mesh WAL event: {error}"))
-        })?;
-        if ip.is_unspecified() {
-            return Err(std::io::Error::other("unspecified IP in mesh WAL event"));
-        }
-        let incarnation = uuid::Uuid::parse_str(&origin_incarnation).map_err(|error| {
-            std::io::Error::other(format!(
-                "invalid origin incarnation in mesh WAL event: {error}"
-            ))
-        })?;
-        if incarnation.is_nil() {
-            return Err(std::io::Error::other(
-                "nil origin incarnation in mesh WAL event",
-            ));
-        }
-        let dot = ClusterDot {
-            node_id: origin_node_id,
-            incarnation,
-            counter: origin_counter,
-        };
-        match action {
-            MeshMutationAction::Block => {
-                mesh.merge_delta(&ClusterBlockDelta {
-                    ip,
-                    dot,
-                    created_at_ms,
-                    expires_at_ms: expires_at_ms.unwrap_or(u64::MAX),
-                    tier,
-                });
+        for event in events {
+            let MeshMutationEvent {
+                schema_version,
+                origin_node_id,
+                origin_incarnation,
+                origin_counter,
+                ip,
+                action,
+                created_at_ms,
+                expires_at_ms,
+                tier,
+            } = event;
+            if schema_version != 1 || origin_node_id == 0 || origin_counter == 0 {
+                return Err(std::io::Error::other(format!(
+                    "unsupported mesh WAL event: schema={schema_version}, node={origin_node_id}, counter={origin_counter}"
+                )));
             }
-            MeshMutationAction::Unblock => {
-                mesh.merge_unblock_delta(&ClusterUnblockDelta { ip, dot });
+            let ip: std::net::IpAddr = ip.parse().map_err(|error| {
+                std::io::Error::other(format!("invalid IP in mesh WAL event: {error}"))
+            })?;
+            if ip.is_unspecified() {
+                return Err(std::io::Error::other("unspecified IP in mesh WAL event"));
             }
+            let incarnation = uuid::Uuid::parse_str(&origin_incarnation).map_err(|error| {
+                std::io::Error::other(format!(
+                    "invalid origin incarnation in mesh WAL event: {error}"
+                ))
+            })?;
+            if incarnation.is_nil() {
+                return Err(std::io::Error::other(
+                    "nil origin incarnation in mesh WAL event",
+                ));
+            }
+            let dot = ClusterDot {
+                node_id: origin_node_id,
+                incarnation,
+                counter: origin_counter,
+            };
+            match action {
+                MeshMutationAction::Block => {
+                    mesh.merge_delta(&ClusterBlockDelta {
+                        ip,
+                        dot,
+                        created_at_ms,
+                        expires_at_ms: expires_at_ms.unwrap_or(u64::MAX),
+                        tier,
+                    });
+                }
+                MeshMutationAction::Unblock => {
+                    mesh.merge_unblock_delta(&ClusterUnblockDelta { ip, dot });
+                }
+            }
+            restored += 1;
         }
-        restored += 1;
     }
     tracing::info!(
         restored,
@@ -956,5 +1002,112 @@ mod recovery_boundary_tests {
     fn missing_snapshot_requires_full_history() {
         assert_eq!(required_wal_oldest(false, 1000), 1);
         assert_eq!(required_wal_oldest(true, 1000), 1001);
+    }
+
+    /// AUD-013: MeshUnblockBatch must restore CRDT tombstone on replay;
+    /// else old block dot resurrects after restart (anti-entropy).
+    #[cfg(feature = "mesh")]
+    #[test]
+    fn mesh_unblock_batch_restores_crdt_tombstone() {
+        use super::restore_mesh_crdt_from_wal;
+        use ramshield_mesh::aworset::AworsetBlocklist;
+        use ramshield_storage::wal::{MeshDot, MeshMutationAction, Wal, WalEntry};
+        use std::net::IpAddr;
+        use std::sync::Arc;
+
+        let dir =
+            std::env::temp_dir().join(format!("rs_boot_{}_mesh_unblock_batch", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let wal = Arc::new(
+            Wal::open(
+                dir.to_str().expect("dir"),
+                false,
+                ramshield_types::Durability::None,
+                64 * 1024 * 1024,
+                0,
+            )
+            .expect("wal"),
+        );
+
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let inc = "00000000-0000-0000-0000-000000000001".to_string();
+        let inc2 = "00000000-0000-0000-0000-000000000002".to_string();
+
+        wal.append(&WalEntry::MeshMutation {
+            schema_version: 1,
+            origin_node_id: 1,
+            origin_incarnation: inc.clone(),
+            origin_counter: 1,
+            ip: ip.to_string(),
+            action: MeshMutationAction::Block,
+            created_at_ms: 1000,
+            expires_at_ms: None,
+            tier: 0,
+            signature: None,
+            ts_ns: 1000,
+        })
+        .expect("append block");
+        // Same IP blocked by a second origin: the aworset keeps both dots, so
+        // the unblock batch must carry and remove both or one survives.
+        wal.append(&WalEntry::MeshMutation {
+            schema_version: 1,
+            origin_node_id: 2,
+            origin_incarnation: inc2.clone(),
+            origin_counter: 1,
+            ip: ip.to_string(),
+            action: MeshMutationAction::Block,
+            created_at_ms: 1100,
+            expires_at_ms: None,
+            tier: 0,
+            signature: None,
+            ts_ns: 1100,
+        })
+        .expect("append block 2");
+
+        // Two dots from different nodes in one batch: the expansion loop must
+        // emit one Unblock event per dot, not just the first.
+        wal.append(&WalEntry::MeshUnblockBatch {
+            schema_version: 1,
+            ip: ip.to_string(),
+            dots: vec![
+                MeshDot {
+                    node_id: 1,
+                    incarnation: inc,
+                    counter: 1,
+                },
+                MeshDot {
+                    node_id: 2,
+                    incarnation: inc2,
+                    counter: 1,
+                },
+            ],
+            ts_ns: 2000,
+        })
+        .expect("append unblock batch");
+
+        // `Durability::None` maps to Buffered: bytes stay in the userspace
+        // buffer until flush, while `replay` reads the segments from disk.
+        wal.flush().expect("flush buffered appends");
+
+        let mesh = Arc::new(AworsetBlocklist::new(1));
+        restore_mesh_crdt_from_wal(&mesh, &wal, 0).expect("restore");
+
+        assert!(
+            !mesh.is_blocked(&ip, 3000),
+            "both dots' tombstones must win over block"
+        );
+        let snap = mesh.export_snapshot();
+        assert_eq!(
+            snap.unblocks.iter().filter(|d| d.ip == ip).count(),
+            2,
+            "snapshot must keep one unblock delta per dot"
+        );
+        assert!(
+            !mesh.is_blocked(&ip, 4000),
+            "replayed blocks must not resurrect"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

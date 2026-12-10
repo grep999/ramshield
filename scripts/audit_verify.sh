@@ -32,7 +32,15 @@ check_grep() { # check_grep <desc> <pattern> <path...> (passes when found)
 }
 check_absent() { # check_absent <desc> <pattern> <path...> (passes when NOT found)
     local desc="$1" pat="$2"; shift 2
-    if rg -q -- "$pat" "$@"; then bad "$desc"; else ok "$desc"; fi
+    # AUD-030: ripgrep exit 0=match, 1=no match, 2=error. A search error is
+    # UNVERIFIED, never a PASS.
+    local rc=0
+    rg -q -- "$pat" "$@" 2>/dev/null || rc=$?
+    case "$rc" in
+        0) bad "$desc" ;;
+        1) ok "$desc" ;;
+        *) bad "$desc (search error rc=$rc)" ;;
+    esac
 }
 
 echo "=== 1. BUILD GATE ==="
@@ -46,12 +54,22 @@ fi
 echo "=== 2. TEST GATE ==="
 if ! $QUICK; then
     OUT=$(cargo test --workspace --locked --features full 2>&1)
-    if echo "$OUT" | grep -qE "test result: FAILED|failures:"; then
-        bad "cargo test: 0 failures"
+    TEST_RC=$?
+    # AUD-030: command exit status is the primary signal. Output greps alone
+    # turn toolchain/compile failures into false PASS.
+    if [ "$TEST_RC" -ne 0 ]; then
+        bad "cargo test exited with status $TEST_RC"
+        echo "$OUT" | tail -5
+    elif echo "$OUT" | grep -qE "test result: FAILED|failures:"; then
+        bad "cargo test reported failures"
         echo "$OUT" | grep -E "test result: FAILED|failures:" | head -5
     else
         P=$(echo "$OUT" | awk '/test result: ok/ {p+=$4} END {print p+0}')
-        ok "cargo test: $P passed, 0 failed"
+        if [ "$P" -gt 0 ]; then
+            ok "cargo test: $P passed, 0 failed"
+        else
+            bad "cargo test produced no verified passing tests"
+        fi
     fi
 else
     echo "  (skipped --quick)"
@@ -81,13 +99,16 @@ COUNT=$(printf '%s\n' "$FILTERED" | grep -c . || true)
 if [ "$COUNT" -eq 0 ]; then ok "no unwrap/expect in prod code"; else bad "no unwrap/expect in prod code ($COUNT hits)"; printf '%s\n' "$FILTERED" | head -10; fi
 
 echo "=== 6. SECRETS HYGIENE ==="
-# config.prod.toml not tracked
-git_result=$(git ls-files "config.prod.toml" 2>/dev/null)
-if [ -z "$git_result" ]; then
-    ok "config.prod.toml not tracked"
-else
-    bad "config.prod.toml tracked (security risk)"
-fi
+# AUD-030: git ls-files failure ("cannot open git index") is UNVERIFIED,
+# never proof that the file is untracked. Its rc is 0 when tracked, 1 when
+# no path matched, >1 on error.
+git ls-files --error-unmatch -- "config.prod.toml" >/dev/null 2>&1
+GIT_RC=$?
+case "$GIT_RC" in
+    0) bad "config.prod.toml tracked (security risk)" ;;
+    1) ok "config.prod.toml not tracked" ;;
+    *) bad "config.prod.toml tracking UNVERIFIED (git ls-files rc=$GIT_RC)" ;;
+esac
 # deadbeef fixtures
 if rg -l "deadbeef" src/ crates/ tests/ 2>/dev/null | grep -q .; then
     bad "deadbeef fixtures present"
@@ -155,8 +176,16 @@ check_absent "no println in prod lib" "println!" src/lib.rs src/engine/ crates/*
 
 echo "=== 11. GIT STATE ==="
 if [ -z "$(git status --short)" ]; then ok "worktree clean"; else bad "worktree clean"; git status --short | head -5; fi
-LOCAL=$(git rev-parse HEAD)
-if git ls-remote grep999 master 2>/dev/null | grep -q "$LOCAL"; then ok "master pushed to grep999"; else bad "master pushed to grep999"; fi
+# AUD-030: verify rev-parse succeeded before trusting its (possibly empty)
+# output; an empty LOCAL would make the ls-remote grep fail closed, but a
+# rev-parse error must be reported as UNVERIFIED, not a clean comparison.
+if ! LOCAL=$(git rev-parse HEAD 2>/dev/null) || [ -z "$LOCAL" ]; then
+    bad "git rev-parse HEAD UNVERIFIED; cannot compare remote SHA"
+elif git ls-remote grep999 master 2>/dev/null | grep -q "$LOCAL"; then
+    ok "master pushed to grep999"
+else
+    bad "master pushed to grep999"
+fi
 
 echo ""
 echo "=========================================="

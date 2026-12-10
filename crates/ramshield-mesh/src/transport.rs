@@ -782,7 +782,29 @@ impl MeshHandle {
             }
         };
         let now = self.sync_epoch.elapsed();
-        if let Some(state) = self.sync_states.lock().await.get_mut(&peer)
+        let incoming = snapshot_bytes(&snapshot);
+        let mut states = self.sync_states.lock().await;
+        // AUD-016: per-peer entry caps are insufficient. A fleet-wide
+        // recovery must also fit one fixed aggregate byte budget, or
+        // MAX_CONFIGURED_PEERS peers pinning maximum snapshots exhausts
+        // memory. Exclude the target peer's own slot: it is replaced below.
+        let retained: usize = states
+            .iter()
+            .filter(|(addr, _)| **addr != peer)
+            .filter_map(|(_, state)| state.recovery_snapshot.as_deref())
+            .map(snapshot_bytes)
+            .fold(0, usize::saturating_add);
+        if retained.saturating_add(incoming) > MAX_RECOVERY_SNAPSHOT_BYTES {
+            warn!(
+                peer = %peer,
+                retained,
+                incoming,
+                budget = MAX_RECOVERY_SNAPSHOT_BYTES,
+                "aggregate recovery snapshot budget exhausted; cursor remains pinned"
+            );
+            return;
+        }
+        if let Some(state) = states.get_mut(&peer)
             && state.recovery_boundary_lsn.is_none()
             && state.completed_recovery.is_none()
         {
@@ -3292,10 +3314,86 @@ pub(crate) fn recovery_snapshot_cap() -> usize {
     MAX_RECOVERY_ENTRIES
 }
 
+/// AUD-016: fixed aggregate ceiling on sender-side recovery snapshots
+/// retained across all peers. 64 MiB is 8 maximum-size snapshots; more
+/// concurrent recoveries than that are deferred (cursor stays pinned)
+/// rather than allowing unbounded retention.
+pub(crate) const MAX_RECOVERY_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Conservative in-memory size estimate of a retained snapshot. Exact
+/// allocations vary with allocator overhead; the constants deliberately
+/// over-estimate so the budget check is conservative.
+pub(crate) fn snapshot_bytes(snapshot: &AworsetSnapshot) -> usize {
+    const BLOCK_BYTES: usize = 128;
+    const UNBLOCK_BYTES: usize = 64;
+    const TOMBSTONE_EPOCH_BYTES: usize = 64;
+    const PEER_ACK_BYTES: usize = 24;
+    snapshot
+        .blocks
+        .len()
+        .saturating_mul(BLOCK_BYTES)
+        .saturating_add(snapshot.unblocks.len().saturating_mul(UNBLOCK_BYTES))
+        .saturating_add(
+            snapshot
+                .tombstone_epochs
+                .len()
+                .saturating_mul(TOMBSTONE_EPOCH_BYTES),
+        )
+        .saturating_add(
+            snapshot
+                .tombstone_peer_epochs
+                .iter()
+                .map(|(_, peers)| peers.len().saturating_mul(PEER_ACK_BYTES))
+                .fold(0, usize::saturating_add),
+        )
+        .saturating_add(snapshot.peer_acks.len().saturating_mul(PEER_ACK_BYTES))
+}
+
 #[cfg(test)]
 mod recovery_cap_tests {
     use super::recovery_snapshot_cap;
-    use super::{MAX_RECOVERY_ENTRIES, MAX_REPLAY_CACHE, MAX_SYNC_FRAME_ENTRIES};
+    use super::{
+        MAX_CONFIGURED_PEERS, MAX_RECOVERY_ENTRIES, MAX_RECOVERY_SNAPSHOT_BYTES, MAX_REPLAY_CACHE,
+        MAX_SYNC_FRAME_ENTRIES, snapshot_bytes,
+    };
+    use crate::aworset::{ClusterBlockDelta, ClusterDot};
+
+    /// AUD-016: per-peer caps alone are insufficient. A fleet-wide recovery
+    /// must fit one fixed aggregate budget, so a maximum-size snapshot at
+    /// every configured peer cannot be retained simultaneously.
+    #[test]
+    fn aggregate_recovery_budget_is_below_fleet_maximum() {
+        let mut snapshot = super::AworsetSnapshot {
+            blocks: Vec::new(),
+            unblocks: Vec::new(),
+            tombstone_epochs: Vec::new(),
+            tombstone_peer_epochs: Vec::new(),
+            peer_acks: Vec::new(),
+        };
+        // MAX_RECOVERY_ENTRIES blocks is the per-peer maximum.
+        snapshot.blocks = (0..MAX_RECOVERY_ENTRIES)
+            .map(|index| ClusterBlockDelta {
+                ip: std::net::IpAddr::from([10, 0, (index >> 8) as u8, index as u8]),
+                dot: ClusterDot {
+                    node_id: 1,
+                    incarnation: uuid::Uuid::nil(),
+                    counter: index as u64 + 1,
+                },
+                created_at_ms: 0,
+                expires_at_ms: u64::MAX,
+                tier: 0,
+            })
+            .collect();
+        let per_snapshot = snapshot_bytes(&snapshot);
+        assert!(
+            per_snapshot > MAX_RECOVERY_SNAPSHOT_BYTES / MAX_CONFIGURED_PEERS,
+            "per-snapshot estimate {per_snapshot} must exceed the per-peer share of the budget"
+        );
+        assert!(
+            per_snapshot.saturating_mul(MAX_CONFIGURED_PEERS) > MAX_RECOVERY_SNAPSHOT_BYTES,
+            "fleet maximum must exceed the aggregate budget, proving the budget bounds retention"
+        );
+    }
     /// F-036: every legal recovery frame plus the Complete frame must fit
     /// in the replay cache, or the completion nonce is rejected.
     #[test]

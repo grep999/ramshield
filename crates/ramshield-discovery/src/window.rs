@@ -266,7 +266,8 @@ impl WindowLedger {
         if !path.exists() {
             return Err(WindowError::Io("persistence file not found".into()));
         }
-        let bytes = fs::read(path).map_err(|e| WindowError::Io(e.to_string()))?;
+        let bytes = crate::read_bounded(path, crate::MAX_LEDGER_SNAPSHOT_BYTES)
+            .map_err(|e| WindowError::Io(e.to_string()))?;
         let envelope: PersistenceEnvelope =
             serde_json::from_slice(&bytes).map_err(|e| WindowError::Io(e.to_string()))?;
         if envelope.version != PERSISTENCE_VERSION {
@@ -839,5 +840,27 @@ mod tests {
             WindowLedger::reopen(&p, 8),
             Err(WindowError::Io(_))
         ));
+    }
+
+    /// AUD-020: a snapshot larger than the byte ceiling must be rejected
+    /// before deserialization, not read into memory.
+    #[test]
+    fn reopen_rejects_oversized_snapshot() {
+        let p = std::env::temp_dir().join(format!(
+            "oversized_ledger_{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::File::create(&p)
+            .unwrap()
+            .set_len(crate::MAX_LEDGER_SNAPSHOT_BYTES + 1)
+            .unwrap();
+        assert!(matches!(
+            WindowLedger::reopen(&p, 8),
+            Err(WindowError::Io(_))
+        ));
+        let _ = std::fs::remove_file(&p);
     }
 }

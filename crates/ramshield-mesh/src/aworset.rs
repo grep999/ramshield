@@ -425,6 +425,29 @@ impl AworsetBlocklist {
         {
             return false;
         }
+        // AUD-015: same-dot same-counter payload conflict. The dot counter
+        // is the immutable operation identity. Two deltas with the same
+        // (ip, node, incarnation, counter) MUST carry identical payload.
+        // A same-counter payload disagreement is an integrity violation:
+        // reject the conflicting representation and preserve the previously
+        // accepted state. Returning false prevents divergence (the existing
+        // state remains authoritative).
+        if let Some(existing_entry) = self.entries.get(&key) {
+            let (existing_seq, existing_created, existing_exp, existing_tier) =
+                *existing_entry.value();
+            if delta.dot.counter == existing_seq
+                && (delta.created_at_ms != existing_created
+                    || delta.expires_at_ms != existing_exp
+                    || delta.tier != existing_tier)
+            {
+                tracing::warn!(
+                    ip = %delta.ip,
+                    counter = %delta.dot.counter,
+                    "AUD-015: same-counter payload conflict; rejecting to preserve divergence safety"
+                );
+                return false;
+            }
+        }
 
         let mut inserted = false;
         self.entries
@@ -1201,6 +1224,57 @@ mod tests {
         let mut d3 = d2.clone();
         d3.dot.counter -= 1;
         assert!(!a.merge_delta(&d3), "lower counter must be rejected");
+    }
+
+    /// AUD-015: a dot is an immutable operation identity. Two deltas carrying
+    /// the same (ip, node, incarnation, counter) but divergent payload are an
+    /// integrity violation: the second must be rejected and the first-accepted
+    /// state preserved, in both merge orders, so replicas never diverge on
+    /// expiry/tier metadata for one identity.
+    #[test]
+    fn same_counter_payload_conflict_is_rejected_in_both_orders() {
+        let ip: IpAddr = "203.0.113.42".parse().unwrap();
+        let incarnation = Uuid::new_v4();
+        let mk = |expires_at_ms: u64, tier: u8| ClusterBlockDelta {
+            ip,
+            dot: ClusterDot {
+                node_id: 7,
+                incarnation,
+                counter: 100,
+            },
+            created_at_ms: 1_000,
+            expires_at_ms,
+            tier,
+        };
+        let a = mk(2_000, 1);
+        let b = mk(9_999, 2); // same identity, divergent expiry + tier
+
+        let forward = AworsetBlocklist::new(90);
+        assert!(forward.merge_delta(&a));
+        assert!(
+            !forward.merge_delta(&b),
+            "divergent same-counter payload must be rejected"
+        );
+        {
+            let f = forward.entries.get(&(ip, 7, incarnation)).unwrap();
+            assert_eq!(f.value().2, 2_000, "first-accepted expiry preserved");
+            assert_eq!(f.value().3, 1, "first-accepted tier preserved");
+        } // Ref dropped here: a live DashMap read guard across merge_delta would deadlock
+
+        let reverse = AworsetBlocklist::new(91);
+        assert!(reverse.merge_delta(&b));
+        assert!(
+            !reverse.merge_delta(&a),
+            "divergent same-counter payload must be rejected"
+        );
+        {
+            let r = reverse.entries.get(&(ip, 7, incarnation)).unwrap();
+            assert_eq!(r.value().2, 9_999, "first-accepted expiry preserved");
+            assert_eq!(r.value().3, 2, "first-accepted tier preserved");
+        }
+
+        // An identical re-delivery is an idempotent no-op, not a conflict.
+        assert!(!forward.merge_delta(&a));
     }
     #[test]
     fn concurrent_bans_converge_independent_of_merge_order() {

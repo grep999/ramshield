@@ -11,7 +11,7 @@
 set -uo pipefail
 IFS=$'\n\t'
 
-PASS=0; FAIL=0; MANUAL=0; WARN=0
+PASS=0; FAIL=0; MANUAL=0; WARN=0; STRUCTURAL=0
 RESULTS=()
 
 green() { printf '  \033[32m%s\033[0m %s\n' "✅" "$*"; }
@@ -22,6 +22,10 @@ pass()  { PASS=$((PASS+1)); green "$1"; RESULTS+=("PASS|$1"); }
 warn2() { WARN=$((WARN+1)); warn "$1"; RESULTS+=("WARN|$1"); }
 fail()  { FAIL=$((FAIL+1)); red "$1"; RESULTS+=("FAIL|$1"); }
 manual(){ MANUAL=$((MANUAL+1)); gray "$1"; RESULTS+=("MANUAL|$1"); }
+# AUD-032: a source grep proves only that code/test text EXISTS. It is
+# structural evidence, never a test-executed/test-passed claim. Kept in its
+# own bucket so it can never turn an unexecuted test into green.
+structural() { STRUCTURAL=$((STRUCTURAL+1)); warn "structural evidence only: $1"; RESULTS+=("STRUCTURAL|$1"); }
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || { echo "FATAL: cannot cd to repo root"; exit 99; }
@@ -52,54 +56,57 @@ fi
 # ── 3. IPv4 ──────────────────────────────────────────────────────────────
 echo "--- #3 IPv4 ---"
 N4=$(grep -rlE "fn .*ipv4|fn .*v4\(|127\.0\.0\.1" "$ROOT"/crates/*/tests/ "$ROOT"/tests/ 2>/dev/null | wc -l)
-[ "$N4" -ge 2 ] && pass "IPv4 coverage present ($N4 test files)" || warn2 "no explicit v4 tests found"
+[ "$N4" -ge 2 ] && structural "IPv4 test files present ($N4)" || warn2 "no explicit v4 tests found"
 
 # ── 4. IPv6 ──────────────────────────────────────────────────────────────
 echo "--- #4 IPv6 ---"
 N6=$(grep -rlE "fn .*v6|fn .*ipv6" "$ROOT"/crates/*/tests/ "$ROOT"/tests/ 2>/dev/null | wc -l)
-[ "$N6" -ge 2 ] && pass "IPv6 ($N6 test files)" || fail "IPv6 tests missing"
+[ "$N6" -ge 2 ] && structural "IPv6 test files present ($N6)" || fail "IPv6 tests missing"
 
 # ── 5. CIDR ──────────────────────────────────────────────────────────────
 echo "--- #5 CIDR ---"
 NC=$(grep -rhE "fn .*cidr" "$ROOT"/crates/*/tests/ "$ROOT"/tests/ 2>/dev/null | wc -l)
-[ "$NC" -ge 3 ] && pass "CIDR ($NC test functions)" || fail "CIDR tests missing ($NC)"
+[ "$NC" -ge 3 ] && structural "CIDR test functions present ($NC)" || fail "CIDR tests missing ($NC)"
 
 # ── 6. WAL ───────────────────────────────────────────────────────────────
 echo "--- #6 WAL ---"
 # Capture first: `cargo test | grep -q` under pipefail races — grep exits on
 # match, cargo takes SIGPIPE, the pipeline reports failure and a passing WAL
 # suite is reported as failed.
-WAL_OUT=$(cargo test -p ramwal --locked --test recovery_test 2>&1 || true)
-if grep -q "ramwal tests.*ok" <<<"$WAL_OUT"; then
-    pass "WAL tests pass"
-elif $QUICK; then
+# AUD-032: exit status is the authority for "tests passed", not output text.
+if $QUICK; then
     warn2 "WAL tests skipped (--quick)"
 else
-    fail "WAL test failure — check cargo test -p ramwal"
+    WAL_OUT=$(cargo test -p ramwal --locked --test recovery_test 2>&1)
+    if [ $? -eq 0 ] && grep -q "test result: ok" <<<"$WAL_OUT"; then
+        pass "WAL tests pass (exit 0)"
+    else
+        fail "WAL test failure — check cargo test -p ramwal"
+    fi
 fi
 
 # ── 7. SIGKILL recovery ──────────────────────────────────────────────────
 echo "--- #7 SIGKILL recovery ---"
 NRS=$(grep -c "fn " "$ROOT"/tests/recovery_restart.rs 2>/dev/null || echo 0)
-[ "$NRS" -ge 5 ] && pass "recovery_restart.rs: $NRS test functions" || warn2 "recovery_restart.rs sparse ($NRS tests)"
+[ "$NRS" -ge 5 ] && structural "recovery_restart.rs: $NRS test functions present" || warn2 "recovery_restart.rs sparse ($NRS tests)"
 
 # ── 8. Corrupted tail ────────────────────────────────────────────────────
 echo "--- #8 Corrupted tail ---"
 TAIL_TESTS=$(grep -cE "partial_header|truncate_|repair_segment" "$ROOT"/crates/ramwal/tests/recovery_test.rs 2>/dev/null)
-[ "${TAIL_TESTS:-0}" -ge 2 ] && pass "corrupted-tail tests present ($TAIL_TESTS)" || warn2 "corrupted-tail coverage check failed"
+[ "${TAIL_TESTS:-0}" -ge 2 ] && structural "corrupted-tail test names present ($TAIL_TESTS)" || warn2 "corrupted-tail coverage check failed"
 
 # ── 9. Historical corruption ─────────────────────────────────────────────
 echo "--- #9 Historical corruption ---"
 HC_TESTS=$(grep -cE "crc_mismatch|corrupt_magic|golden_corrupt" "$ROOT"/crates/ramwal/tests/recovery_test.rs 2>/dev/null)
-[ "${HC_TESTS:-0}" -ge 2 ] && pass "historical corruption tests ($HC_TESTS)" || warn2 "historical corruption coverage thin"
+[ "${HC_TESTS:-0}" -ge 2 ] && structural "historical corruption test names present ($HC_TESTS)" || warn2 "historical corruption coverage thin"
 
 # ── 10. Disk full ────────────────────────────────────────────────────────
 echo "--- #10 Disk full ---"
 # Require an actual test exercising ENOSPC, not just source handling.
 if grep -rE "fail_next_diskfull|disk_full_append" "$ROOT"/crates/ramwal/tests/recovery_test.rs 2>/dev/null | grep -q "fn disk_full\|fail_next_diskfull"; then
-    pass "disk-full e2e test present (ENOSPC seam → DiskFull)"
+    structural "disk-full e2e test name present (ENOSPC seam → DiskFull)"
 elif grep -rqE "ENOSPC|disk_full|no_space" "$ROOT"/crates/*/tests/ "$ROOT"/tests/ 2>/dev/null; then
-    pass "disk-full e2e test present"
+    structural "disk-full test reference present"
 elif grep -rqE "ENOSPC|StorageFull|OutOfSpace" "$ROOT"/crates/ramwal/src/ 2>/dev/null; then
     fail "disk-full: error type defined but NO e2e test exercises it"
 else
@@ -109,22 +116,22 @@ fi
 # ── 11. Checkpoint ───────────────────────────────────────────────────────
 echo "--- #11 Checkpoint ---"
 CK_TESTS=$(grep -cE "fn .*checkpoint" "$ROOT"/tests/recovery_restart.rs 2>/dev/null || echo 0)
-[ "$CK_TESTS" -ge 5 ] && pass "checkpoint: $CK_TESTS test functions" || warn2 "checkpoint tests low ($CK_TESTS)"
+[ "$CK_TESTS" -ge 5 ] && structural "checkpoint test functions present ($CK_TESTS)" || warn2 "checkpoint tests low ($CK_TESTS)"
 
 # ── 12. Retention ────────────────────────────────────────────────────────
 echo "--- #12 Retention ---"
 RT_TESTS=$(grep -cE "retention" "$ROOT"/crates/ramwal/tests/recovery_test.rs 2>/dev/null || echo 0)
-[ "$RT_TESTS" -ge 2 ] && pass "retention: $RT_TESTS tests" || fail "retention tests missing"
+[ "$RT_TESTS" -ge 2 ] && structural "retention test references present ($RT_TESTS)" || fail "retention tests missing"
 
 # ── 13. IPC authentication ───────────────────────────────────────────────
 echo "--- #13 IPC authentication ---"
 NIP=$(grep -rl "auth_verify\|auth_rejects\|fn .*auth" "$ROOT"/crates/ramshield-protocol/ 2>/dev/null | wc -l)
-[ "$NIP" -ge 2 ] && pass "IPC auth ($NIP files)" || fail "IPC auth coverage weak"
+[ "$NIP" -ge 2 ] && structural "IPC auth references present ($NIP files)" || fail "IPC auth coverage weak"
 
 # ── 14. Replay protection ────────────────────────────────────────────────
 echo "--- #14 Replay protection ---"
 NRP=$(grep -rl "replay_outside_window\|replay_store" "$ROOT"/crates/ 2>/dev/null | wc -l)
-[ "$NRP" -ge 2 ] && pass "replay protection ($NRP files)" || fail "replay protection coverage missing"
+[ "$NRP" -ge 2 ] && structural "replay protection references present ($NRP files)" || fail "replay protection coverage missing"
 
 # ── 15. Public dashboard TLS proxy ───────────────────────────────────────
 echo "--- #15 Public dashboard (TLS proxy) ---"
@@ -153,16 +160,20 @@ echo ""
 echo "================================"
 echo " Summary"
 echo "================================"
-echo "  ✅ Pass:   $PASS"
+echo "  ✅ Pass:   $PASS (executed + verified)"
 echo "  ⚠️ Warn:    $WARN"
+echo "  🔍 Structural evidence only: $STRUCTURAL (not a test-PASS claim)"
 echo "  ❌ Fail:   $FAIL"
 echo "  ➖ Manual: $MANUAL"
-echo "  Total:     $((PASS+WARN+FAIL+MANUAL))"
+echo "  Total:     $((PASS+WARN+STRUCTURAL+FAIL+MANUAL))"
 echo ""
 
 if $JSON; then
-    jq -n --argjson pass "$PASS" --argjson warn "$WARN" --argjson fail "$FAIL" --argjson manual "$MANUAL" \
-        '{pass: $pass, warn: $warn, fail: $fail, manual: $manual, rows: []}'
+    # AUD-032: expose structural evidence explicitly; it is not TEST PASSED.
+    jq -n --argjson pass "$PASS" --argjson warn "$WARN" --argjson fail "$FAIL" \
+        --argjson manual "$MANUAL" --argjson structural "$STRUCTURAL" \
+        '{pass: $pass, warn: $warn, fail: $fail, manual: $manual,
+          structural_evidence_only: $structural, rows: []}'
 fi
 
 exit $FAIL

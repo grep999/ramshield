@@ -50,6 +50,9 @@ struct WindowAccumulator {
     bytes: u64,
     truncated_packets: u64,
     health: CollectorHealth,
+    /// AUD-019: whether the collector explicitly reported health for this
+    /// window. Zero counters alone do not prove zero loss.
+    health_reported: bool,
     zero_traffic_complete: bool,
 }
 
@@ -74,6 +77,7 @@ impl WindowAccumulator {
             .ingest_drops
             .saturating_add(other.health.ingest_drops);
         self.health.malformed = self.health.malformed.saturating_add(other.health.malformed);
+        self.health_reported |= other.health_reported;
         self.zero_traffic_complete |= other.zero_traffic_complete;
     }
 }
@@ -171,6 +175,7 @@ impl IngestionEngine {
             .health
             .malformed
             .saturating_add(health.malformed);
+        accumulator.health_reported = true;
         Ok(())
     }
 
@@ -242,17 +247,7 @@ impl IngestionEngine {
                 window_start_secs,
                 window_seconds: self.config.window_seconds,
             };
-            let state = if accumulator.packets == 0
-                && accumulator.health.is_clean()
-                && !accumulator.zero_traffic_complete
-            {
-                WindowState::Missing {
-                    reason: MissingReason::NoTelemetry,
-                }
-            } else if accumulator.health.capture_drops > 0
-                || accumulator.health.ingest_drops > 0
-                || accumulator.health.malformed > 0
-            {
+            let state = if accumulator.health_reported && !accumulator.health.is_clean() {
                 WindowState::Degraded {
                     packets: accumulator.packets,
                     captured_bytes: accumulator.bytes,
@@ -261,6 +256,23 @@ impl IngestionEngine {
                     capture_drops: accumulator.health.capture_drops,
                     ingest_drops: accumulator.health.ingest_drops,
                     malformed: accumulator.health.malformed,
+                }
+            } else if accumulator.packets == 0 && !accumulator.zero_traffic_complete {
+                WindowState::Missing {
+                    reason: MissingReason::NoTelemetry,
+                }
+            } else if !accumulator.health_reported {
+                // AUD-019: traffic observed but the collector never reported
+                // loss counters. Unknown health is not verified zero loss, so
+                // this window must never be classified as clean.
+                WindowState::Degraded {
+                    packets: accumulator.packets,
+                    captured_bytes: accumulator.bytes,
+                    wire_bytes: accumulator.bytes,
+                    truncated_packets: 0,
+                    capture_drops: 0,
+                    ingest_drops: 0,
+                    malformed: 0,
                 }
             } else {
                 WindowState::Observed {
@@ -357,6 +369,21 @@ mod tests {
             .unwrap();
         eng.record_batch(service, TrafficDirection::Egress, &[event])
             .unwrap();
+        // The collector must report health before a window may be clean.
+        eng.record_window_health(
+            service,
+            TrafficDirection::Ingress,
+            0,
+            CollectorHealth::default(),
+        )
+        .unwrap();
+        eng.record_window_health(
+            service,
+            TrafficDirection::Egress,
+            0,
+            CollectorHealth::default(),
+        )
+        .unwrap();
         assert_eq!(eng.seal_completed(3_600).unwrap().len(), 2);
         assert!(matches!(
             eng.ledger().get(&key(service, TrafficDirection::Ingress)),
@@ -413,6 +440,13 @@ mod tests {
         let service = ServiceId::new(15);
         eng.record_empty_window(service, TrafficDirection::Ingress, 0)
             .unwrap();
+        eng.record_window_health(
+            service,
+            TrafficDirection::Ingress,
+            0,
+            CollectorHealth::default(),
+        )
+        .unwrap();
         assert_eq!(
             eng.seal_completed(3_600).unwrap(),
             vec![RecordOutcome::Inserted]
@@ -458,9 +492,26 @@ mod tests {
                 ..
             })
         ));
+        // Service B never reported health: unknown health must not become a
+        // clean observation even with all-zero implicit counters (AUD-019).
         assert!(matches!(
             eng.ledger().get(&key(b, TrafficDirection::Ingress)),
-            Some(WindowState::Observed { .. })
+            Some(WindowState::Degraded { packets: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn unknown_health_is_never_clean() {
+        let mut eng = engine(IngestConfig::default());
+        let service = ServiceId::new(16);
+        let event = sample_event(Ipv4Addr::new(10, 0, 0, 8).into(), 1_000_000_000, 120);
+        eng.record_batch(service, TrafficDirection::Ingress, &[event])
+            .unwrap();
+        eng.seal_completed(3_600).unwrap();
+        // Acceptance criterion: packets without a health report cannot be clean.
+        assert!(matches!(
+            eng.ledger().get(&key(service, TrafficDirection::Ingress)),
+            Some(WindowState::Degraded { .. })
         ));
     }
 
@@ -519,6 +570,13 @@ mod tests {
         let event = sample_event(Ipv4Addr::new(10, 0, 0, 7).into(), 1_000_000_000, 120);
         eng.record_batch(service, TrafficDirection::Ingress, &[event])
             .unwrap();
+        eng.record_window_health(
+            service,
+            TrafficDirection::Ingress,
+            0,
+            CollectorHealth::default(),
+        )
+        .unwrap();
         assert_eq!(
             eng.persist(&path).unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock

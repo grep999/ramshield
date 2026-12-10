@@ -73,6 +73,14 @@ fn ground_truth_counts_match_input_exactly() {
     ];
     eng.record_batch(service, TrafficDirection::Ingress, &events)
         .unwrap();
+    // Clean classification requires an explicit health report (AUD-019).
+    eng.record_window_health(
+        service,
+        TrafficDirection::Ingress,
+        0,
+        CollectorHealth::default(),
+    )
+    .unwrap();
     let outcomes = eng.seal_completed(3_600).unwrap();
     assert_eq!(outcomes, vec![RecordOutcome::Inserted]);
 
@@ -242,6 +250,13 @@ fn crash_recovery_preserves_committed_windows() {
             service,
             TrafficDirection::Ingress,
             &[event(ip, 1_000_000_000, 100)],
+        )
+        .unwrap();
+        eng.record_window_health(
+            service,
+            TrafficDirection::Ingress,
+            0,
+            CollectorHealth::default(),
         )
         .unwrap();
         eng.seal_completed(3_600).unwrap();

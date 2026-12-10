@@ -41,8 +41,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install bpf-linker
         run: |
+          # AUD-033: pinned digest; modified archive rejected before use.
+          echo "e058a6aecc9e65fa4c977b298a8e4b738424d7629769fd352eed409fb57e16e8  /tmp/bpf-linker.tar.zst" \
+            > /tmp/bpf-linker.sha256
           curl -fsSL -o /tmp/bpf-linker.tar.zst \
             https://github.com/aya-rs/bpf-linker/releases/download/v0.11.1/bpf-linker-x86_64-unknown-linux-musl.tar.zst
+          sha256sum -c /tmp/bpf-linker.sha256
           tar --zstd -xf /tmp/bpf-linker.tar.zst -C /tmp
           sudo mv /tmp/bpf-linker /usr/local/bin/
           bpf-linker --version

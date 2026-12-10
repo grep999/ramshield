@@ -45,10 +45,11 @@ fi
 
 if git rev-parse origin/master >/dev/null 2>&1; then
   echo "-- git diff --check origin/master...HEAD --"
-  git diff --check origin/master...HEAD || true
+  # AUD-031: surface whitespace/diff failures, never swallow with `|| true`.
+  git diff --check origin/master...HEAD
 elif git rev-parse origin/main >/dev/null 2>&1; then
   echo "-- git diff --check origin/main...HEAD --"
-  git diff --check origin/main...HEAD || true
+  git diff --check origin/main...HEAD
 else
   echo "No origin/master|main; skip diff --check"
 fi

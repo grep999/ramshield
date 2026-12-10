@@ -638,6 +638,33 @@ impl MetricProfileStore {
             .retain(|(_, _, hour), _| *hour >= oldest_hour);
     }
 
+    /// Worst-case retained bytes if every slot this store can address is
+    /// populated: `services × slots × directions`, with one source and one
+    /// destination cardinality estimator plus one profile per metric.
+    ///
+    /// Deliberately conservative and allocation-approximate: the point is a
+    /// fixed, documented ceiling the operator can reason about, not a byte
+    /// count from the allocator. Transient serialization buffers are excluded
+    /// (not retained); map node/key overhead is folded into the constants.
+    pub fn projected_max_bytes(services: usize, slots: u64) -> u64 {
+        /// Distinct `TrafficDirection` values.
+        const DIRECTIONS: u64 = 4;
+        /// Source + destination estimator maps per (service, direction, slot).
+        const CARDINALITY_MAPS: u64 = 2;
+        /// 4096-bit bitmap (512 B) + Vec header + counters + BTreeMap node/key.
+        const ESTIMATOR_BYTES: u64 = 512 + 96;
+        /// MetricAssessment (moments + quality counters) + BTreeMap node/key.
+        const PROFILE_BYTES: u64 = 128;
+        /// Must stay in sync with the metric list in `all_assessments`.
+        const PROFILE_METRICS: u64 = 7;
+
+        let per_slot = CARDINALITY_MAPS * ESTIMATOR_BYTES + PROFILE_METRICS * PROFILE_BYTES;
+        (services as u64)
+            .saturating_mul(slots)
+            .saturating_mul(DIRECTIONS)
+            .saturating_mul(per_slot)
+    }
+
     /// Number of distinct profiles stored.
     pub fn len(&self) -> usize {
         self.profiles.len()

@@ -806,7 +806,11 @@ impl EnforcementService {
                             // its origin dot and must not be re-originated here.
                             self.metrics.inc_mesh_record_unban();
                         }
-                        if cmd.source != "mesh" {
+                        // AUD-034: only a genuine operator override may create
+                        // suppression. TTL expiry is an automatic lifecycle
+                        // transition, not an operator unblock, and must not
+                        // suppress future legitimate mesh blocks for this IP.
+                        if cmd.source != "mesh" && cmd.source != "ttl" {
                             self.mesh_operator_suppressions.insert(cmd.ip);
                         }
                         self.mesh_applied_ips.remove(&cmd.ip);

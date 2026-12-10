@@ -224,6 +224,7 @@ pub enum ExecutionState {
     Missed,
 }
 
+#[derive(Debug)]
 pub struct TrafficCalendar {
     state: CalendarState,
     path: PathBuf,
@@ -234,8 +235,11 @@ impl TrafficCalendar {
         let path = path.as_ref().to_path_buf();
         crate::sweep_tmp(&path);
         let state = if path.exists() {
-            let state: CalendarState = serde_json::from_slice(&fs::read(&path)?)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let state: CalendarState = serde_json::from_slice(&crate::read_bounded(
+                &path,
+                crate::MAX_CALENDAR_STATE_BYTES,
+            )?)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             if state.schema != SCHEMA
                 || state.week.len() != WEEK_SLOTS
                 || state.month.len() != MONTH_SLOTS
@@ -909,6 +913,24 @@ mod tests {
             notes: None,
         };
         assert!(calendar.declare_execution(overflow).is_err());
+        let _ = fs::remove_file(p);
+    }
+
+    /// AUD-020: oversized calendar state is rejected before parsing.
+    #[test]
+    fn open_rejects_oversized_state_file() {
+        let p = path();
+        fs::File::create(&p)
+            .unwrap()
+            .set_len(crate::MAX_CALENDAR_STATE_BYTES + 1)
+            .unwrap();
+        let err = match TrafficCalendar::open(&p) {
+            Ok(_) => panic!("oversized calendar state must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Sparse file: metadata already exceeds the cap, so no bytes are read.
+        assert!(err.to_string().contains("limit is"), "{err}");
         let _ = fs::remove_file(p);
     }
 }
