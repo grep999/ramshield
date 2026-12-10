@@ -25,6 +25,19 @@ fn first_frame_expired(first_frame: bool, accepted_elapsed: Duration, deadline: 
 /// timeout otherwise holds a connection permit indefinitely, pre-auth.
 const FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(10);
 
+/// F-02: true when a post-first-frame connection has an unterminated frame
+/// assembling past its budget. `in_progress` is false when no partial frame is
+/// buffered (idle), so an idle keep-alive is never expired here — the idle
+/// timeout governs that. Extracted for a deterministic unit test.
+fn frame_expired(
+    first_frame: bool,
+    in_progress: bool,
+    frame_elapsed: Duration,
+    budget: Duration,
+) -> bool {
+    !first_frame && in_progress && frame_elapsed > budget
+}
+
 pub(crate) async fn handle_connection(
     mut socket: TcpStream,
     engine: Arc<Engine>,
@@ -40,6 +53,11 @@ pub(crate) async fn handle_connection(
     let mut last_activity = Instant::now();
     let accepted = Instant::now();
     let mut first_frame = true;
+    // F-02: absolute budget to assemble ONE unterminated frame. `last_activity`
+    // resets on every read, so a client trickling below read_timeout can keep a
+    // post-auth connection slot alive forever after the first frame. This tracks
+    // when the current (partial) frame started assembling and bounds it.
+    let mut frame_started: Option<Instant> = None;
 
     // Parse auth keys once per connection. Config is validated before storage (api_set_config),
     // so parse never fails here. Clients reconnect to pick up rotated keys.
@@ -89,6 +107,25 @@ pub(crate) async fn handle_connection(
             return Ok(());
         }
 
+        // F-02: absolute budget to assemble one unterminated frame, checked
+        // only after the first frame (pre-auth keeps its own FIRST_FRAME_DEADLINE
+        // rule above). Floor at FIRST_FRAME_DEADLINE so a short idle_timeout
+        // cannot newly cap a legitimately slow frame. `last_activity` and this
+        // both being bounded means a sub-read_timeout trickle cannot hold the
+        // connection slot indefinitely.
+        let frame_budget = config.idle_timeout.max(FIRST_FRAME_DEADLINE);
+        let in_progress = frame_started.is_some();
+        let frame_elapsed = frame_started.map(|s| s.elapsed()).unwrap_or_default();
+        if frame_expired(first_frame, in_progress, frame_elapsed, frame_budget) {
+            debug!("Frame assembly deadline exceeded");
+            let resp = Response::Error {
+                code: 408,
+                message: format!("frame not completed within {frame_budget:?}"),
+            };
+            let _ = timeout(config.write_timeout, write_resp(&mut socket, &resp)).await;
+            return Ok(());
+        }
+
         if total_bytes_read >= config.max_bytes {
             debug!("Connection exceeded max bytes ({})", config.max_bytes);
             // F4: tell the client WHY instead of a bare TCP reset. Best-effort —
@@ -120,6 +157,12 @@ pub(crate) async fn handle_connection(
         total_bytes_read += n;
         last_activity = Instant::now();
         buf.extend_from_slice(&chunk[..n]);
+        // F-02: mark when a partial frame first starts assembling. Kept until
+        // the buffer drains (below) so pipelined tail stays bounded by the same
+        // start, which is stricter than resetting per completed frame.
+        if frame_started.is_none() {
+            frame_started = Some(Instant::now());
+        }
 
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             if pos > config.max_line_length {
@@ -135,6 +178,11 @@ pub(crate) async fn handle_connection(
             // BytesMut::split_to is O(1) (advances the start pointer).
             let frame = buf.split_to(pos + 1);
             first_frame = false;
+            // F-02: buffer fully drained → the next partial frame gets a fresh
+            // budget. A pipelined remainder leaves frame_started intact (stricter).
+            if buf.is_empty() {
+                frame_started = None;
+            }
             // F-014: re-resolve keys/roles per request so rotation and
             // revocation take effect on live connections, not only reconnects.
             match resolve_live_auth(&config) {
@@ -377,7 +425,7 @@ async fn write_resp(socket: &mut TcpStream, resp: &Response) -> Result<(), std::
 
 #[cfg(test)]
 mod first_frame_deadline_tests {
-    use super::{FIRST_FRAME_DEADLINE, first_frame_expired};
+    use super::{FIRST_FRAME_DEADLINE, first_frame_expired, frame_expired};
     use std::time::Duration;
 
     #[test]
@@ -393,5 +441,23 @@ mod first_frame_deadline_tests {
             FIRST_FRAME_DEADLINE - Duration::from_secs(1),
             FIRST_FRAME_DEADLINE
         ));
+    }
+
+    /// F-02: after the first frame, an unterminated frame must not be allowed
+    /// to assemble past its budget on a sub-read_timeout trickle. An idle
+    /// connection (no partial frame) is NOT expired here — idle_timeout owns it.
+    #[test]
+    fn frame_deadline_bounds_assembly_after_first_frame() {
+        let budget = FIRST_FRAME_DEADLINE;
+        let over = budget + Duration::from_secs(1);
+        let under = budget - Duration::from_secs(1);
+        // Post-first-frame, partial frame assembling past budget → expire.
+        assert!(frame_expired(false, true, over, budget));
+        // Partial frame within budget → keep.
+        assert!(!frame_expired(false, true, under, budget));
+        // Idle (no partial frame) even past budget → NOT expired by this rule.
+        assert!(!frame_expired(false, false, over, budget));
+        // Pre-first-frame: this rule is inert (first-frame deadline owns it).
+        assert!(!frame_expired(true, true, over, budget));
     }
 }
