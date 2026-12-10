@@ -17,8 +17,9 @@ use std::{
     env, fs,
     io::Write,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    os::fd::{FromRawFd, OwnedFd},
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -26,7 +27,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     time::{sleep, timeout},
 };
 use uuid::Uuid;
@@ -38,23 +39,26 @@ const CHILD_ENV: &str = "RAMSHIELD_MESH_FAULT_CHILD";
 
 #[derive(Clone)]
 struct ChildConfig {
-    listen: SocketAddr,
     sender: SocketAddr,
     snapshot: PathBuf,
     slow_lsn: u64,
+    /// Marker the child writes once its listener is bound. The parent holds the
+    /// same socket, so a connect-probe would succeed before the child is ready;
+    /// the marker is the only honest readiness signal.
+    ready: PathBuf,
 }
 
 impl ChildConfig {
     fn from_env() -> Option<Self> {
         env::var_os(CHILD_ENV)?;
         Some(Self {
-            listen: env::var("RAMSHIELD_MESH_FAULT_LISTEN").ok()?.parse().ok()?,
             sender: env::var("RAMSHIELD_MESH_FAULT_SENDER").ok()?.parse().ok()?,
             snapshot: PathBuf::from(env::var("RAMSHIELD_MESH_FAULT_SNAPSHOT").ok()?),
             slow_lsn: env::var("RAMSHIELD_MESH_FAULT_SLOW_LSN")
                 .ok()?
                 .parse()
                 .ok()?,
+            ready: PathBuf::from(env::var("RAMSHIELD_MESH_FAULT_READY").ok()?),
         })
     }
 }
@@ -66,18 +70,18 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-static NEXT_TEST_PORT: AtomicU64 = AtomicU64::new(0);
 static NEXT_SNAPSHOT: AtomicU64 = AtomicU64::new(0);
 
-async fn free_addr() -> SocketAddr {
-    // ponytail: unique test ports, per-test listener retry if a host process owns one.
-    loop {
-        let port = 40_000 + (NEXT_TEST_PORT.fetch_add(1, Ordering::Relaxed) % 20_000) as u16;
-        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-        if let Ok(listener) = TcpListener::bind(address).await {
-            return listener.local_addr().expect("test listener address");
-        }
-    }
+/// Reserve a receiver listener up front. The socket is bound once and kept alive
+/// for the whole test (the child only receives a dup), so the port can never be
+/// stolen between allocation and bind — the old free_addr probe-and-release race.
+fn reserve_listener() -> std::net::TcpListener {
+    let listener =
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve receiver listener");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+    listener
 }
 
 fn temp_snapshot_path() -> PathBuf {
@@ -92,27 +96,32 @@ fn temp_snapshot_path() -> PathBuf {
     ))
 }
 
-fn spawn_child(config: &ChildConfig) -> Child {
+fn spawn_child(config: &ChildConfig, listener: &std::net::TcpListener) -> Child {
+    // Hand the receiver socket to the child as fd 0 (stdin). std never sets
+    // CLOEXEC on 0/1/2, so the dup survives exec with no libc and no unsafe in
+    // the parent. Each spawn dups again, so the restart path re-hands the same
+    // still-bound socket.
+    let _ = fs::remove_file(&config.ready);
+    let inherited = listener.try_clone().expect("dup receiver listener");
     Command::new(env::current_exe().expect("current test binary"))
         .args(["--exact", "mesh_fault_child", "--nocapture"])
+        .stdin(Stdio::from(OwnedFd::from(inherited)))
         .env(CHILD_ENV, "1")
-        .env("RAMSHIELD_MESH_FAULT_LISTEN", config.listen.to_string())
         .env("RAMSHIELD_MESH_FAULT_SENDER", config.sender.to_string())
         .env("RAMSHIELD_MESH_FAULT_SNAPSHOT", &config.snapshot)
         .env("RAMSHIELD_MESH_FAULT_SLOW_LSN", config.slow_lsn.to_string())
+        .env("RAMSHIELD_MESH_FAULT_READY", &config.ready)
         .spawn()
         .expect("spawn mesh fault child")
 }
 
-async fn wait_for_listener(address: SocketAddr) {
+async fn wait_for_ready(ready: &Path) {
     // 60s: a spawned child test-binary can take well over 15s to bind under a
-    // loaded CI runner; the old 15s ceiling flaked. A genuinely broken listener
-    // still fails, just later.
+    // loaded CI runner. The child writes this marker only after bind succeeds,
+    // so it is a true readiness signal (unlike a connect-probe against the
+    // parent-held socket).
     timeout(Duration::from_secs(60), async {
-        loop {
-            if TcpStream::connect(address).await.is_ok() {
-                return;
-            }
+        while !ready.exists() {
             sleep(Duration::from_millis(10)).await;
         }
     })
@@ -225,15 +234,27 @@ async fn run_child(config: ChildConfig) -> ! {
     {
         state.restore_snapshot(&snapshot);
     }
-    let handle = MeshHandle::bind(
+    // fd 0 is the receiver listener handed over by the parent; adopting it
+    // (instead of re-binding an address) closes the probe-and-release race.
+    // ponytail: stdin repurposed as the socket channel; upgrade to an explicit
+    // fd only if a fault child ever needs real stdin.
+    // SAFETY: fd 0 is the receiver listener dup'd by the parent just before
+    // spawn (see spawn_child). We own it for the process lifetime and never
+    // touch fd 0 again.
+    #[allow(unsafe_code)]
+    let raw = unsafe { std::net::TcpListener::from_raw_fd(0) };
+    raw.set_nonblocking(true).expect("nonblocking receiver");
+    let listener = TcpListener::from_std(raw).expect("tokio receiver listener");
+    let handle = MeshHandle::bind_from_listener(
         2,
         state.clone(),
-        config.listen,
+        listener,
         vec![MeshPeer::new(1, config.sender, SENDER_KEY.to_vec())],
         RECEIVER_KEY.to_vec(),
     )
     .await
     .expect("child mesh listener");
+    fs::write(&config.ready, b"ready").expect("publish child readiness marker");
 
     loop {
         for frame in handle.drain_with_ack().await {
@@ -295,30 +316,35 @@ async fn crash_before_ack_restarts_and_converges_without_cursor_regression() {
         return;
     }
 
-    let sender_address = free_addr().await;
-    let receiver_address = free_addr().await;
+    let receiver_listener = reserve_listener();
+    let receiver_address = receiver_listener
+        .local_addr()
+        .expect("receiver listener address");
     let snapshot_path = temp_snapshot_path();
+    let ready_path = snapshot_path.with_extension("ready");
     let _ = fs::remove_file(&snapshot_path);
-    let config = ChildConfig {
-        listen: receiver_address,
-        sender: sender_address,
-        snapshot: snapshot_path.clone(),
-        slow_lsn: SLOW_LSN,
-    };
+    let _ = fs::remove_file(&ready_path);
 
     let sender_state = Arc::new(AworsetBlocklist::new(1));
     let sender = MeshHandle::bind(
         1,
         sender_state,
-        sender_address,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         vec![MeshPeer::new(2, receiver_address, RECEIVER_KEY.to_vec())],
         SENDER_KEY.to_vec(),
     )
     .await
     .expect("sender mesh listener");
+    let sender_address = sender.local_addr();
+    let config = ChildConfig {
+        sender: sender_address,
+        snapshot: snapshot_path.clone(),
+        slow_lsn: SLOW_LSN,
+        ready: ready_path,
+    };
 
-    let mut child = spawn_child(&config);
-    wait_for_listener(receiver_address).await;
+    let mut child = spawn_child(&config, &receiver_listener);
+    wait_for_ready(&config.ready).await;
 
     let first_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 80));
     let second_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 81));
@@ -358,8 +384,8 @@ async fn crash_before_ack_restarts_and_converges_without_cursor_regression() {
         "unacknowledged mutation must not be durable"
     );
 
-    let mut child = spawn_child(&config);
-    wait_for_listener(receiver_address).await;
+    let mut child = spawn_child(&config, &receiver_listener);
+    wait_for_ready(&config.ready).await;
     let retry_ack = timeout(
         Duration::from_secs(5),
         sender.send_wal_batch(receiver_address, wal_batch(SLOW_LSN, second_ip, 2)),
@@ -388,16 +414,14 @@ async fn recovery_gap_requires_receiver_proof_before_cursor_release() {
         return;
     }
 
-    let sender_address = free_addr().await;
-    let receiver_address = free_addr().await;
+    let receiver_listener = reserve_listener();
+    let receiver_address = receiver_listener
+        .local_addr()
+        .expect("receiver listener address");
     let snapshot_path = temp_snapshot_path();
+    let ready_path = snapshot_path.with_extension("ready");
     let _ = fs::remove_file(&snapshot_path);
-    let config = ChildConfig {
-        listen: receiver_address,
-        sender: sender_address,
-        snapshot: snapshot_path.clone(),
-        slow_lsn: 0,
-    };
+    let _ = fs::remove_file(&ready_path);
 
     let sender_state = Arc::new(AworsetBlocklist::new(1));
     let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 90));
@@ -415,15 +439,22 @@ async fn recovery_gap_requires_receiver_proof_before_cursor_release() {
     let sender = MeshHandle::bind(
         1,
         sender_state.clone(),
-        sender_address,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         vec![MeshPeer::new(2, receiver_address, RECEIVER_KEY.to_vec())],
         SENDER_KEY.to_vec(),
     )
     .await
     .expect("sender mesh listener");
+    let sender_address = sender.local_addr();
+    let config = ChildConfig {
+        sender: sender_address,
+        snapshot: snapshot_path.clone(),
+        slow_lsn: 0,
+        ready: ready_path,
+    };
 
-    let mut child = spawn_child(&config);
-    wait_for_listener(receiver_address).await;
+    let mut child = spawn_child(&config, &receiver_listener);
+    wait_for_ready(&config.ready).await;
 
     sender
         .request_full_sync(receiver_address, 42, sender_state.export_snapshot())
@@ -470,30 +501,35 @@ async fn duplicate_and_reordered_batches_converge_without_new_ack_lsn() {
         return;
     }
 
-    let sender_address = free_addr().await;
-    let receiver_address = free_addr().await;
+    let receiver_listener = reserve_listener();
+    let receiver_address = receiver_listener
+        .local_addr()
+        .expect("receiver listener address");
     let snapshot_path = temp_snapshot_path();
+    let ready_path = snapshot_path.with_extension("ready");
     let _ = fs::remove_file(&snapshot_path);
-    let config = ChildConfig {
-        listen: receiver_address,
-        sender: sender_address,
-        snapshot: snapshot_path.clone(),
-        slow_lsn: 0,
-    };
+    let _ = fs::remove_file(&ready_path);
 
     let sender_state = Arc::new(AworsetBlocklist::new(1));
     let sender = MeshHandle::bind(
         1,
         sender_state,
-        sender_address,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         vec![MeshPeer::new(2, receiver_address, RECEIVER_KEY.to_vec())],
         SENDER_KEY.to_vec(),
     )
     .await
     .expect("sender mesh listener");
+    let sender_address = sender.local_addr();
+    let config = ChildConfig {
+        sender: sender_address,
+        snapshot: snapshot_path.clone(),
+        slow_lsn: 0,
+        ready: ready_path,
+    };
 
-    let mut child = spawn_child(&config);
-    wait_for_listener(receiver_address).await;
+    let mut child = spawn_child(&config, &receiver_listener);
+    wait_for_ready(&config.ready).await;
 
     let ip1 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 100));
     let ip2 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 101));

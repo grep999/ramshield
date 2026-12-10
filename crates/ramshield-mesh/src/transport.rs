@@ -577,6 +577,10 @@ fn complete_recovery(
 #[derive(Clone)]
 pub struct MeshHandle {
     node_id: u32,
+    /// The address the listener actually bound (resolves `:0` to the kernel-
+    /// assigned port). Captured at bind time because the listener is moved into
+    /// the accept task; exposed via `local_addr()`.
+    local_addr: SocketAddr,
     blocklist: Arc<AworsetBlocklist>,
     peers: Arc<Vec<MeshPeer>>,
     /// Key each configured peer signs with, keyed by peer node ID.
@@ -601,6 +605,21 @@ impl MeshHandle {
         node_id: u32,
         blocklist: Arc<AworsetBlocklist>,
         listen: SocketAddr,
+        peers: Vec<MeshPeer>,
+        auth_key: Vec<u8>,
+    ) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(listen).await?;
+        Self::bind_from_listener(node_id, blocklist, listener, peers, auth_key).await
+    }
+
+    /// Construct a handle on an already-bound listener. The caller keeps
+    /// ownership of the socket, so a reserved port is never released between
+    /// allocation and bind (used by the fault-injection harness to hand the
+    /// receiver's socket across the process boundary).
+    pub async fn bind_from_listener(
+        node_id: u32,
+        blocklist: Arc<AworsetBlocklist>,
+        listener: TcpListener,
         peers: Vec<MeshPeer>,
         auth_key: Vec<u8>,
     ) -> std::io::Result<Self> {
@@ -634,7 +653,7 @@ impl MeshHandle {
                     .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
             })
             .collect::<std::io::Result<HashMap<_, _>>>()?;
-        let listener = TcpListener::bind(listen).await?;
+        let local_addr = listener.local_addr()?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handle = Self {
             node_id,
@@ -651,6 +670,7 @@ impl MeshHandle {
             receiver_recovery: Arc::new(StdMutex::new(HashMap::new())),
             replay_cache,
             sync_epoch: Instant::now(),
+            local_addr,
         };
         let accept_handle = handle.clone();
         let mut listener_shutdown = shutdown_rx.clone();
@@ -708,6 +728,12 @@ impl MeshHandle {
         });
         Ok(handle)
     }
+    /// The address this handle's listener actually bound. Resolves a `:0`
+    /// listen request to the kernel-assigned port.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
     /// Signal all mesh-owned background tasks to stop. Reader tasks also select
     /// on this signal; outbound sends are bounded by their deadline.
     pub fn shutdown(&self) {
