@@ -583,7 +583,7 @@ pub fn parse_drop_event(rec: &[u8]) -> Option<XdpDropEvent> {
     })
 }
 
-fn blocklist_capacity() -> usize {
+pub(crate) fn blocklist_capacity() -> usize {
     // Must be the SAME compile-time source as the BPF map size
     // (`blocklist_cap_env()` in the BPF object). Reading the runtime env here
     // let a daemon started with a different BLOCKLIST_CAP approve a blocklist

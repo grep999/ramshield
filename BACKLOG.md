@@ -280,3 +280,21 @@ Rule: a file is COMPLETE only when every implementation line was read. Resume at
 | B2-23 startup mistakes pruned WAL for complete history | `ramwal` retention vs `storage` oldest_lsn; `engine/boot.rs` boot_pipeline | — | CLOSED (open() refreshes first_lsn after retention; test) |
 | B2-24 expired WAL re-block resurrects older snapshot block | `storage` recovery final fold; snapshot-seeded Store record not cleaned | — | CLOSED (expired final-fold entry removes seed record; test) |
 | B2-25 IP block journalled before fallible capacity check | `enforcement/service/enforce.rs` enforce_inner WAL append before commit_block_state | — | CLOSED (block_capacity_exceeded preflight before WAL; test) |
+
+## Code-quality batch RSQ 2026-12-10 — triple-checked at `d84a8c7a`
+
+Rows below re-verified mechanically at HEAD `d84a8c7a` on branch
+`mesh/audit-016-034-remediation`. Every surviving row points at a re-read
+`file:line`; retractions are listed with the evidence that overturned them.
+
+| ID | Files | Site | Status |
+|----|-------|------|--------|
+| RSQ-01 IP mirror compared to CIDR trie size | `crates/ramshield-enforcement/src/service/enforce.rs` `apply_block_projection`; `xdp.rs` `blocklist_capacity` | enforce.rs:398 | FIXED — gate now `!is_cidr && blocked_ips.len() >= blocklist_capacity()` (IP LRU ceiling, not `CIDR_LPM_CAPACITY`); `blocklist_capacity` widened to `pub(crate)`; regression test `service::enforce::rsq01_projection_tests` (RED on old body, GREEN after) |
+| RSQ-R1 "F-6 SAT probes ungated" | `xdp.rs` :124 | xdp.rs:124 | RETRACTED — line is the SAFETY comment for `libc::clock_gettime`, not a feature gate; no claim survives re-read |
+| RSQ-R2 "F-4 enforce.rs:663 missing SAFETY contract" | `enforce.rs` :663 | enforce.rs:663 | RETRACTED — `merge_unblock_delta_at(delta, wal_lsn.unwrap_or(0))` does pass the LSN; comment accurate, no defect |
+| RSQ-R3 "command.rs:19 from_bytes 4-byte-slice panic" | `ramshield-types/src/command.rs` | — | RETRACTED — `from_bytes` has zero matches in `ramshield-types`; symbol does not exist |
+| RSQ-R4 "command.rs cidr lacks #[serde(default)]" | `ramshield-types/src/command.rs` :32 | command.rs:32 | RETRACTED — `#[serde(default)]` present on `cidr` |
+| RSQ-R5 "replay.rs:699 prod panic!('unexpected record')" | `enforcement/src/replay.rs` | replay.rs:699 | RETRACTED — `#[cfg(test)]` begins at :502; panic is test-only |
+| RSQ-R6 "WAL LSN 0 valid-first-record collision" | `storage/src/wal.rs` :286 | wal.rs:286 | RETRACTED — comment states `0 = none yet`; 0 is a documented sentinel, not a first LSN |
+| RSQ-R7 "aworset removal_lsn:0 aliasing bug" | `mesh/src/aworset.rs` :726,:783,:1433 | aworset.rs:746 | RETRACTED — :726 inside gc path with documented legacy epoch-only rule; prod `unwrap_or(0)` matches the documented rule at :746; :1433 test-only |
+| RSQ-R8 "TTL clamp bypass (M-3)" | `enforcement/src/lib.rs` :38; enforce.rs :306 | enforce.rs:306 | RETRACTED as defect — `MAX_EXPIRY_FALLBACK_SECS` 24h `checked_add` fallback is documented fail-safe belt-and-suspenders; entry points clamp |

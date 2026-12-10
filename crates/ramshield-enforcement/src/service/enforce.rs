@@ -91,6 +91,18 @@ impl PendingMeshMutation {
     }
 }
 
+/// RSQ-01: a successful IP insert at/over the IP LRU map's capacity evicts a
+/// live block silently, so the projection must be marked stale for reconcile to
+/// repair it. The gate compares against the IP map ceiling (`blocklist_capacity`
+/// — the same compile-time source the kernel map and reconcile use), NOT the
+/// CIDR LPM trie size: those are different maps with different sizes, and a
+/// CIDR block never lands in `blocked_ips`. CIDR inserts use a hard-capped trie
+/// that errors on full (handled by the apply error arm) and never evict.
+#[cfg(feature = "xdp")]
+pub(crate) fn ip_projection_evicted(is_cidr: bool, live_ips: usize) -> bool {
+    !is_cidr && live_ips >= crate::xdp::blocklist_capacity()
+}
+
 impl EnforcementService {
     pub(crate) fn remember_result(&mut self, result: &EnforceResult) {
         if self
@@ -383,7 +395,7 @@ impl EnforcementService {
         // stale at that point so the next tick reconciles (≤250 ms) instead of
         // waiting out the 10 s periodic window.
         #[cfg(feature = "xdp")]
-        if xdp_applied && self.blocked_ips.len() >= crate::xdp::CIDR_LPM_CAPACITY {
+        if xdp_applied && ip_projection_evicted(is_cidr, self.blocked_ips.len()) {
             self.metrics.mark_xdp_projection_stale();
         }
         xdp_applied
@@ -882,5 +894,35 @@ impl EnforcementService {
                 Ok(result)
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "xdp"))]
+mod rsq01_projection_tests {
+    use super::ip_projection_evicted;
+
+    /// RSQ-01 regression: the LRU-eviction staleness gate keys on the IP map's
+    /// own ceiling and never fires for CIDR installs — not on the CIDR trie size,
+    /// and not for a CIDR block that merely succeeded.
+    #[test]
+    fn ip_gate_uses_ip_capacity_and_skips_cidr() {
+        let cap = crate::xdp::blocklist_capacity();
+        assert!(cap > 0, "capacity must be a positive ceiling");
+        assert!(
+            ip_projection_evicted(false, cap),
+            "IP at capacity: LRU evicts"
+        );
+        assert!(
+            !ip_projection_evicted(false, cap - 1),
+            "IP below capacity: no eviction"
+        );
+        assert!(
+            !ip_projection_evicted(true, cap),
+            "CIDR never enters the IP mirror"
+        );
+        assert!(
+            !ip_projection_evicted(true, cap + 1),
+            "CIDR over IP cap is irrelevant"
+        );
     }
 }
