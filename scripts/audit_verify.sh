@@ -181,10 +181,32 @@ if [ -z "$(git status --short)" ]; then ok "worktree clean"; else bad "worktree 
 # rev-parse error must be reported as UNVERIFIED, not a clean comparison.
 if ! LOCAL=$(git rev-parse HEAD 2>/dev/null) || [ -z "$LOCAL" ]; then
     bad "git rev-parse HEAD UNVERIFIED; cannot compare remote SHA"
-elif git ls-remote grep999 master 2>/dev/null | grep -q "$LOCAL"; then
-    ok "master pushed to grep999"
 else
-    bad "master pushed to grep999"
+    # F-04: compare against the current branch's own remote ref, not master.
+    BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null) || BRANCH=""
+    if [ -z "$BRANCH" ] || [ "$BRANCH" = "HEAD" ]; then
+        bad "detached HEAD; cannot compare local SHA to a branch"
+    else
+        # F-04: exact ref (tail-glob can match refs/heads/foo/$BRANCH); a failed
+        # ls-remote is UNVERIFIED, not a false "not pushed". Remote is
+        # configurable; default origin, fall back to grep999 (canonical here).
+        REMOTE=${RAMSHIELD_REMOTE:-origin}
+        if ! git remote get-url "$REMOTE" >/dev/null 2>&1; then
+            REMOTE=grep999
+        fi
+        if ! LSREMOTE=$(git ls-remote --heads "$REMOTE" "refs/heads/$BRANCH" 2>&1); then
+            bad "$BRANCH UNVERIFIED; git ls-remote failed"
+        else
+            REMOTE_SHA=$(printf '%s\n' "$LSREMOTE" | awk -v r="refs/heads/$BRANCH" '$2==r{print $1}')
+            if [ -z "${REMOTE_SHA:-}" ]; then
+                bad "$BRANCH not pushed to origin (no remote ref)"
+            elif [ "$REMOTE_SHA" = "$LOCAL" ]; then
+                ok "$BRANCH pushed to origin"
+            else
+                bad "$BRANCH pushed to origin (local $LOCAL != remote $REMOTE_SHA)"
+            fi
+        fi
+    fi
 fi
 
 echo ""
