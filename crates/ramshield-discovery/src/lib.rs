@@ -412,7 +412,8 @@ pub struct Discovery {
     service_profiles: BTreeMap<ServiceId, MetricProfileStore>,
     /// Tracks (service_id, direction, hour_utc) windows already trained into
     /// profiles. Prevents double-training from duplicate record_completed_window()
-    /// calls within the same Discovery instance. Starts empty on reopen (runtime only).
+    /// calls. Persisted in `PersistedState` and restored (with validation) on
+    /// reopen, so dedup survives restart within the retention horizon.
     /// Grouped by hour so retention pruning removes whole expired hour buckets.
     recorded_windows: BTreeMap<u64, BTreeSet<(ServiceId, TrafficDirection)>>,
 }
@@ -551,11 +552,11 @@ impl Discovery {
     /// Only sealed windows whose completeness has been independently determined
     /// train baseline state, preventing contaminated data from entering assessments.
     /// Duplicate calls with the same (service_id, direction, hour_utc)
-    /// are idempotent within one Discovery instance — the window is only
-    /// trained once, even if record_completed_window() is called multiple
-    /// times with the same ctx. The deduplication ledger is runtime-only and
-    /// resets on reopen; replaying a window after a restart retrains the
-    /// persisted profile.
+    /// are idempotent — the window is only trained once, even if
+    /// record_completed_window() is called multiple times with the same ctx.
+    /// The deduplication ledger is persisted and restored on reopen (see
+    /// `recorded_windows`), so replaying a window after a restart does not
+    /// retrain the persisted profile while the window remains in the ledger.
     /// PRECONDITION: The caller MUST ensure ctx represents a window that has been
     /// independently verified as sealed and quality-qualified (e.g., via
     /// IngestionEngine::flush() which only seals windows whose end time has passed
