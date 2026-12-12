@@ -68,8 +68,14 @@ impl Intent {
         };
         mix(1, evidence_hash.as_bytes());
         mix(2, &[action.kind as u8]);
-        let target = action.target.map(|t| t.to_le_bytes()).unwrap_or([0xFF; 8]);
-        mix(3, &target);
+        // Tag presence, not just bytes: `Some(usize::MAX)` encodes to
+        // [0xFF; 8], byte-identical to a sentinel, so an absent target would
+        // alias a max-index target in decision_id. `matches()` compares the
+        // Option, but the id must also be distinct.
+        match action.target.map(|t| t.to_le_bytes()) {
+            Some(t) => mix(3, &t),
+            None => mix(0x81, &[0u8]),
+        }
         mix(4, &action.effect.to_le_bytes());
         mix(5, &action.collateral.to_le_bytes());
         mix(6, &action.churn.to_le_bytes());
@@ -212,6 +218,31 @@ mod tests {
             },
             {
                 let mut d = base.clone();
+                d.action.as_mut().unwrap().collateral = 0.5;
+                d
+            },
+            {
+                let mut d = base.clone();
+                d.action.as_mut().unwrap().churn = 0.5;
+                d
+            },
+            {
+                let mut d = base.clone();
+                d.action.as_mut().unwrap().cost = 0.5;
+                d
+            },
+            {
+                let mut d = base.clone();
+                d.confidence = 0.5;
+                d
+            },
+            {
+                let mut d = base.clone();
+                d.entropy = 0.5;
+                d
+            },
+            {
+                let mut d = base.clone();
                 d.score = 0.5;
                 d
             },
@@ -224,6 +255,18 @@ mod tests {
             let other = Intent::new(m, "e", 0, 60).unwrap();
             assert_ne!(intent.decision_id, other.decision_id);
         }
+        // An absent target must not collide with a max-index target: both
+        // encode [0xFF; 8], so a byte sentinel would alias them.
+        let mut absent = base.clone();
+        absent.action.as_mut().unwrap().target = None;
+        let mut maxed = base.clone();
+        maxed.action.as_mut().unwrap().target = Some(usize::MAX);
+        let absent = Intent::new(&absent, "e", 0, 60).unwrap();
+        let maxed = Intent::new(&maxed, "e", 0, 60).unwrap();
+        assert_ne!(
+            absent.decision_id, maxed.decision_id,
+            "None target must not share an id with Some(usize::MAX)"
+        );
         assert!(intent.matches(&base));
     }
 
