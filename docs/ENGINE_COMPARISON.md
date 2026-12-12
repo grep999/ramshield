@@ -4,7 +4,7 @@ Scope: open-source or self-hostable DDoS/L3-L4 filtering engines. Cloud scrubbin
 
 | Engine | Enforcement | Detection | Best for | Caveat |
 | :--- | :--- | :--- | :--- | :--- |
-| [Tempesta xFW](https://github.com/tempesta-tech/xFW) | XDP + TC | L3-L7, HTTP | host/gateway/scrubbing | GPL-2.0, suite; ~200 Mpps vendor lab, not independent |
+| [Tempesta xFW](https://github.com/tempesta-tech/xFW) | XDP + TC | L3-L7, HTTP | host/gateway/scrubbing | GPL-2.0, suite; ~200 Mpps vendor lab [held pending raw data], not independent |
 | [XDP-Firewall](https://github.com/gamemann/XDP-Firewall) | XDP | stateless | fast IP/range/port block | no detector |
 | [xdp-filter](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/configuring_firewalls_and_packet_filters/using-xdp-filter-for-high-performance-traffic-filtering-to-prevent-ddos-attacks_firewall-packet-filters) | XDP | IP/MAC/port | distro built-in | not nftables parity; vendor 26M pps |
 | [Couic](https://github.com/FCSC-FR/couic) | XDP | L7 | L7 filtering at line rate | L7, outside RamShield scope |
