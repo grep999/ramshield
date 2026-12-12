@@ -1,6 +1,6 @@
 # RamShield — Self-Hosted Linux Ingress Defense
 
-Rust + XDP/eBPF L3/L4 defense for one Linux host. Single binary, local WAL durability, no cloud account, no feed dependency. Not a WAF; see [Boundaries](docs/BOUNDARIES.md).
+Rust + XDP/eBPF L3/L4 defense for one Linux host. One daemon binary plus a CLI, local WAL durability, no cloud account, no feed dependency. Not a WAF; see [Boundaries](docs/BOUNDARIES.md).
 
 Detects abusive traffic in userspace and enforces TTL-bounded blocks in the
 kernel via XDP/eBPF. For self-hosted/sovereign infra operators who can't afford
@@ -10,12 +10,23 @@ cloud dependency. No subscription. Just Rust.
 [![GitHub release](https://img.shields.io/github/v/release/grep999/ramshield?label=release)](https://github.com/grep999/ramshield/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
+![RamShield dashboard during a local run: six-stage pipeline, detection and
+enforcement counters](docs/assets/dashboard.gif)
+
+<sub>Loopback run on one laptop. The counters are that run's values, not a
+benchmark — see [Boundaries](docs/BOUNDARIES.md) for why no numbers are quoted
+here.</sub>
+
 ## One-Command Install
 
-**Requires:** root (XDP/eBPF maps, systemd service, /usr/local, /etc/ramshield, /var/lib/ramshield)
+**Requires:** root (XDP/eBPF maps, systemd service, /usr/local, /etc/ramshield, /var/lib/ramshield) and [`cosign`](https://docs.sigstore.dev/cosign/installation/) — the installer verifies the Sigstore signature before unpacking.
+
+The one-liner downloads the signed release assets for the pinned tag. If that
+tag has no published assets (the release job failed — check the tag's workflow
+run), build from source instead:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/grep999/ramshield/master/scripts/install.sh | sudo bash -s -- --version 0.7.0
+curl -fsSL https://raw.githubusercontent.com/grep999/ramshield/master/scripts/install.sh | sudo bash -s -- --version 0.7.1
 ```
 
 ### Userspace (non-root)
@@ -25,7 +36,7 @@ Downloads binary to `$HOME/.local/bin`, stores config/state in
 XDP/eBPF blocking — only a userspace proxy.  Run as a normal user.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/grep999/ramshield/master/scripts/install-user.sh | bash -s -- --version 0.7.0
+curl -fsSL https://raw.githubusercontent.com/grep999/ramshield/master/scripts/install-user.sh | bash -s -- --version 0.7.1
 ```
 
 ## Quick Start
@@ -37,6 +48,9 @@ git clone https://github.com/grep999/ramshield.git
 cd ramshield
 cargo build --release --locked --features full
 ```
+
+`full` is the daemon + XDP path. `mesh` and `bgp` are separate opt-in features
+(`--features full,mesh,bgp`).
 
 ### Run — No XDP (userspace proxy, dev / CI)
 
@@ -102,6 +116,8 @@ XDP
 ```
 
 Blocks have TTLs, can be inspected from the CLI, and are removed when they expire.
+Enforcement lands in XDP when the dataplane is enabled; otherwise the run is
+`skb`-mode or userspace-only and the same decisions still apply.
 
 ```bash
 ramshield-cli status
@@ -193,8 +209,9 @@ published yet, so this README quotes none. What ships instead is the harness:
 - [Benchmarks](docs/BENCHMARKS.md) — the internal measurement record
 - `cargo bench --bench hot_paths` · `cargo bench --bench field_day`
 
-The kernel dataplane, WAL group commit and the idempotent decision cache all
-have benchmarks. Run them on your hardware instead of trusting a table.
+WAL group commit, detection and the idempotent decision cache have benchmarks.
+The XDP path has no bench in-tree; it is qualified by `scripts/xdp_netns_smoke.sh`.
+Run the benches on your hardware instead of trusting a table.
 
 ## How it compares
 
@@ -235,6 +252,10 @@ explicitly add to it, rather than outsourcing the security boundary to a global
 reputation service.
 
 
-## Security Gateway Architecture
+## Security gateway pieces
 
-The 0.6 security gateway closes the proxy-only observation gap with bounded Linux AF_PACKET telemetry, kernel-first XDP/SYNPROXY protection, deterministic bounded HTTP inspection, and optional ExaBGP FlowSpec/RTBH escalation. See `docs/SECURITY_GATEWAY.md`.
+AF_PACKET telemetry (`src/engine/native.rs`), SYNPROXY (`src/engine/synproxy.rs`)
+and the XDP dataplane are the parts that actually exist in this tree; the
+optional BGP speaker is behind `--features bgp` and has no real-peer interop
+evidence. Bounded HTTP inspection is described in `docs/SECURITY_GATEWAY.md` but
+is not part of the defense claim here — see [Boundaries](docs/BOUNDARIES.md).

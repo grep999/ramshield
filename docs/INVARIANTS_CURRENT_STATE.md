@@ -1,7 +1,18 @@
 # Invariants — Current-State Register
 
 **Repository:** `grep999/ramshield`  
-**Current baseline:** `master` — `9969832673f633d451640f2b3c989dd7cb3026a4`  
+**Current baseline:** `master` — `22e2556fe53cbb4e5452d534123022634a38ab31`  
+
+> **2026-12-12 RS-CUR closure (baseline `1bb72844` → `22e2556f`):** Four code findings from the current-review pass are now CLOSED with regression tests, not merely documented:
+> - **RS-CUR-01** — `classify_l4()` preserved no protocol identity for non-initial fragments, so fragmented UDP evaded the UDP-only autonomous budget. Fixed in `ramshield-xdp-bpf/src/main.rs`: IPv4 charges the protocol byte (`l3_off+9`), IPv6 charges the Fragment header next-header. Payload is still never parsed as L4. Verified only to BPF *build*; kernel verifier load still needs `sudo` (NOT RUN here).
+> - **RS-CUR-02** — one absolute deadline now governs the whole PDU; header/body/HMAC share `remaining_until()`. Test `remaining_at_shrinks_across_stages`.
+> - **RS-CUR-03** — forecast accounting collapsed to one success branch. Test `accepted_forecast_block_is_counted_once`.
+> - **RS-CUR-04** — `Intent::matches()` compares efficacy; `decision_id` mixes every decision field via tagged FNV-1a. Test `fingerprint_covers_every_field`.
+> Full workspace: 1149 passed / 0 failed / 15 ignored; clippy `--all-targets -D warnings` clean; fmt clean.
+>
+> **Still UNVERIFIED at this baseline:** per-document revalidation of the 22 invariant docs (F-06) against `22e2556f`, and the cross-module boundaries listed in §5 (WAL→Store, enforcement→XDP projection, mesh provenance/recovery, packet capture→detection, config→runtime, BGP-intel→route advertisement). Do not read this note as that revalidation.
+
+> **2026-12-11 audit address (76/100, baseline 965c79ee):** The 2026-12-06 applicability baseline 99698326 above is historical. Current HEAD is 02368628f8506197bc9b2c6686feb75e79b4a6a5 on branch `mesh/audit-016-034-remediation`; F-06 per-doc revalidation against this HEAD is UNVERIFIED and tracked in `docs/RUNBOOK_AUDIT76_2026-12-11.md`. Do not read the note above as revalidation evidence.
 **Baseline date:** 2026-12-06  
 **Documentation branch:** `docs/current-invariants-2026-12-06`  
 **Purpose:** carry the complete invariant map onto the current master baseline and preserve traceability.
@@ -34,15 +45,15 @@ The invariant text was carried forward from the earlier audit branch at `89d6ed1
 | 9 | Mesh | `crates/ramshield-mesh/INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
 | 10 | Metrics | `crates/ramshield-metrics/INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
 | 11 | Protocol | `crates/ramshield-protocol/INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
-| 12 | Storage | `crates/ramshield-storage/INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
+| 12 | Storage | `crates/ramshield-storage/INVARIANTS.md` | PARTIAL 2026-12-11 cycle 2 — inv. 6,7,12 IMPLEMENTED (source-verified `lib.rs:171-207`); 1-5,8-11 UNVERIFIED |
 | 13 | Types | `crates/ramshield-types/INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
 | 14 | XDP | `crates/ramshield-xdp/INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
 | 15 | WAL | `crates/ramwal/INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
 | 16 | System | `docs/GENERAL_ABOVE_MODULE_INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
 | 17 | Index | `docs/INVARIANTS_INDEX.md` | UPDATED FOR CURRENT BASELINE |
 | 18 | Dashboard | `src/dashboard/INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
-| 19 | Engine | `src/engine/INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
-| 20 | IPC | `src/ipc/INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
+| 19 | Engine | `src/engine/INVARIANTS.md` | PARTIAL 2026-12-11 cycle 2 — inv. 4-6 IMPLEMENTED (source-verified `checkpoint.rs:57-396`, `boot.rs:486-509`); 1-3,7-18 UNVERIFIED |
+| 20 | IPC | `src/ipc/INVARIANTS.md` | PARTIAL 2026-12-11 cycle 2 — inv. 3 IMPLEMENTED wiring (`connection.rs:19-127`), socket-close test open; 1,5-11 UNVERIFIED |
 | 21 | CLI | `docs/runtime/CLI_INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
 | 22 | Doctor | `docs/runtime/DOCTOR_INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
 | 23 | Entrypoint | `docs/runtime/MAIN_INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
@@ -68,6 +79,10 @@ The user's 22-item list includes 15 crate documents, the system document, the in
 ## 4. Carry-forward findings requiring revalidation
 
 The following are observations from the earlier source review at `89d6ed14bf3007c357ffd26ffb4277c9c4395755`. They are deliberately **not** labelled current-master violations until rechecked against `9969832673f633d451640f2b3c989dd7cb3026a4`.
+
+> **2026-12-11 CF dispositions (cycle 6, HEAD `02368628`):** CF-02 — WAL append `?` propagates, storage failure cannot phantom-block (`enforce.rs:122-175`). CF-03 — `admit_resident` before insert + `>=` reconcile guard (`xdp.rs:370-371,631-636,814-821`). CF-06 — FlowSpec rejects empty/zero components (`flowspec.rs:353-355`); intent binds target/expiry (`intent.rs:22,43,83`). CF-07 — future windows rejected all APIs (`ingest.rs:128,153`). CF-09 — **VIOLATED** for config (no `deny_unknown_fields` in config crate; protocol has it `message.rs:41-46`). CF-11 — per-frame absolute budget (`connection.rs:32-38,56`); socket-close test still OPEN. CF-12 — checked_mul/range/`valid_tpacket_block_len`/`checked_tpacket_*` (`native.rs:436,592-644,738-777`). CF-13 — zero key refused (`shm.rs:412,954-964`). CF-14 — `full` excludes mesh/bgp (`Cargo.toml:57-60`). CF-15 — install verifies sha256 + cosign sigstore (`install.sh:49-50`). CF-01, CF-04, CF-05, CF-10: **UNVERIFIED** (u128 alias still present at `storage/lib.rs:88`/`subnet.rs:9-43`; replay capacity recompute, mesh capacity paths, provenance binding not fully traced here).
+>
+> **2026-12-11 deep research (cycle 7, HEAD `02368628`):** CF-01 — v4 keys <2^32 (`subnet.rs:9-14`), v6 keys multiples of 2^64 (`subnet.rs:16-20`); sole cross-family collision is key 0 = v4 `0.0.0.0/24` ≡ v6 `::/64`. Impact bounded: enforcement/replay/mesh reject unspecified IPs (`enforce.rs:465`, `replay.rs:366`, `aworset.rs:80,94`); detection `subnet_counts_of` has no unspecified filter (`lib.rs:56-60`) but merges admissions/scan-counts only — false batch-block risk tiny, gated by totals. Existing test `families_never_collide` (`subnet.rs:70-74`) covers non-zero; zero-boundary test still owed → remains **UNVERIFIED**. CF-04 — PARTIAL GAP: `merge_delta` gates entries (`aworset.rs:396`) and combined tombstones (`:410`), `restore_snapshot` routes through merges (`:600,647`), local `record_ban` via `merge_delta` (`:297-301`); **but `merge_unblock_delta_inner` (`:751-795`) has no capacity gate** — unbounded tombstone growth via unblock flood; expiry `purge_expired` converts entries to watermarks, never deletes tombstones (`:690-695`). Semantics: same-counter payload conflict rejected (`:438-455`), replayed tombstone returns false — conflation persists. CF-05 — envelope authenticates sender (`transport.rs:1435-1448` trusted_keys+MAC+nonce replay_cache), WalBatch source bound to env (`:1460-1470`), WireMessage validated (`:1660-1770`). Block/Unblock dots are relayed origin identities — a peer can forge another peer's dot (counter/payload) since merge checks only structure (`aworset.rs:380,767`), not signer==origin. By-design gossip relay or spoofing hole needs owner semantics call → **UNVERIFIED**. CF-10 — defaults: global 1024 / per-key 256 (`server.rs:36,44`), TTL 65s (`server.rs:240`), skew 10s (`auth.rs:24`). Ceiling: 1024/65s ≈ 15.8 auth frames/s global, 256/65s ≈ 3.9/s per key; saturation REJECTS new nonces (`replay_store.rs:99-101`, never evicts) = fail-closed DoS ceiling, config-tunable (`ipc.rs:55-62`, validated `validate.rs:400-406`). No load test run → math evidenced, load **UNVERIFIED**. CF-08 — evidence strengthened: `load_and_attach` `boot.rs:232` precedes restore `:454`/replay `:578-598`; post-replay `reconcile_mesh_projection` (`mesh.rs:346`) + `restore_expirations/restore_cidr_blocks` (`boot.rs:665-690`) re-arm dataplane; attach-before-recovery window real but closed by reconcile; boot itself never calls `reconcile()` — relies on enforcement service. Disposition still **UNVERIFIED** pending owner semantics on attach ordering. F-02 socket proof: grep shows zero `TcpStream::connect`/UnixStream tests in `src/ipc/server/tests/` — predicate tests only, still OPEN. Interrupted-checkpoint: `write_snapshot` tmp+rename (`checkpoint.rs:57-89`); malformed test done cycle 2; crash-mid-write injection still OPEN. CF-08 evidence (cycle 6): XDP `load_and_attach()` at `boot.rs:232` precedes snapshot restore `:454` and WAL replay `:598` — dataplane attaches before authoritative recovery completes; reconcile-after-recovery closes the window, disposition **UNVERIFIED** pending owner semantics decision. CF-01 note: detection uses the same shared `subnet_key_u128` helper (`tests/mod.rs:668` etc.); alias question is v4 low-32 vs v6 high-64 key spaces colliding at zero — needs boundary test, remains **UNVERIFIED**.
 
 | ID | Area | Earlier observation | Current action |
 |---|---|---|---|
