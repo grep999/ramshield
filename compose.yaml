@@ -3,24 +3,28 @@
 #   docker compose up -d --build
 #   curl -fsS http://127.0.0.1:9999/healthz
 #
-# XDP inside a container only reaches `skb` (generic) mode, and only with the
-# three capabilities below; the kernel driver hook belongs to the host NIC.
-# For the packet-rate path, use the systemd install on the host instead.
+# network_mode: host, because config.baseline.toml binds the dashboard and IPC to
+# 127.0.0.1 — a published port would DNAT to eth0 and never reach it, and the
+# IPC socket is loopback-only too. XDP needs host interfaces anyway.
+#
+# No cap_add: with USER 65532:65532 the container gets no effective capabilities
+# (measured CapEff=0x0), so NET_ADMIN/BPF/PERFMON would be dead weight. Host XDP
+# belongs to the systemd install; in-container it reaches `skb` at best.
 services:
   ramshield:
     build:
       context: .
       dockerfile: Containerfile
       args:
-        RAMSHIELD_VERSION: "0.7.0"
-    image: ghcr.io/grep999/ramshield:0.7.0 # published by the release workflow; `docker compose pull` after the first tag
+        # Keep in step with .github/workflows/release.yml, which builds labels
+        # from the git tag (`v0.7.0`).
+        RAMSHIELD_VERSION: "v0.7.0"
+    image: ghcr.io/grep999/ramshield:v0.7.0 # published by the release workflow; `docker compose pull` after the first tag
     command: ["--config", "/etc/ramshield/config.toml"]
-    ports:
-      - "127.0.0.1:9999:9999" # dashboard; IPC 7890 stays inside the container
+    network_mode: host
     volumes:
       - ./config.baseline.toml:/etc/ramshield/config.toml:ro
       - ramshield-state:/var/lib/ramshield
-    cap_add: [NET_ADMIN, BPF, PERFMON]
     read_only: true
     tmpfs:
       - /tmp

@@ -1,5 +1,9 @@
 > **Current-version applicability (2026-12-06):** Carried forward to current `master` baseline `9969832673f633d451640f2b3c989dd7cb3026a4`. This document states the intended module contract; its presence is **not** proof that the implementation satisfies it. Source-level compliance against this baseline remains subject to [docs/INVARIANTS_CURRENT_STATE.md](../../docs/INVARIANTS_CURRENT_STATE.md). Review state: **CARRIED FORWARD — NOT YET REVALIDATED AGAINST THIS BASELINE**.
 
+> **2026-12-11 audit address (76/100, baseline 965c79ee):** The 2026-12-06 applicability baseline 99698326 above is historical. Current HEAD is 0975ed1bb386087c90ad2c382ee36b36e486e6e6 on branch `mesh/audit-016-034-remediation`; F-06 per-doc revalidation against this HEAD is UNVERIFIED and tracked in `docs/RUNBOOK_AUDIT76_2026-12-11.md`. Do not read the note above as revalidation evidence.
+
+> **2026-12-11 F-06 revalidation (cycle 2, HEAD `02368628`):** Storage invariants re-opened at source — `insert_active_cidr` atomic ceiling (`crates/ramshield-storage/src/lib.rs:171-207`, `MAX_ACTIVE_CIDRS=65_536`), blocked-count/set and RAM accounting covered by crate tests (`cargo test -p ramshield-storage --offline` PASS exit 0, 62 lib + integration suites). Status per invariant: only 6 (CIDR set/counter), 7 (failed mutation rollback, via partial-restore cleanup) and 12 (staged restore) are **IMPLEMENTED (source-verified)** here; 1-5, 8-11 remain **UNVERIFIED** pending per-function re-open.
+
 ---
 
 # ramshield-storage — Invariants

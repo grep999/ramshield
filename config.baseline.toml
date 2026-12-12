@@ -262,7 +262,8 @@ announce_blocks = true
 
 # ─────────────────────────────────────────────────────────────────────────────
 # [native_ingest] — AF_PACKET host telemetry
-# Direct NIC observation on Linux. Admission cap, not delivery guarantee.
+# Admission cap, not delivery guarantee. Per-worker cap: effective ceiling
+# is max_events_per_sec x worker count (available_parallelism, capped at 8).
 # ─────────────────────────────────────────────────────────────────────────────
 [native_ingest]
 enabled = false

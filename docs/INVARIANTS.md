@@ -1,5 +1,7 @@
 # Legacy architectural invariants — historical notes
 
+> **2026-12-11 F-06 revalidation (cycle 6, HEAD `02368628`):** This file is a legacy historical reference (see Status below); it is not a module invariant doc and asserts no current proofs. Canonical contracts live in `INVARIANTS_INDEX.md` and module `INVARIANTS.md` files revalidated cycles 2-6.
+
 > **Status:** Legacy reference only. This file is retained to preserve the earlier audit notes. It is not the canonical invariant index and must not be used as proof of current implementation behavior. Some statements below may be stale or incomplete.
 
 Use the current canonical documentation:

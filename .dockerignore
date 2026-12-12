@@ -1,5 +1,8 @@
 # Build context exclusions — production image never ships secrets or build junk.
+/.git/
 /target/
+# nested XDP build dir: ~160M of objects the Containerfile never copies
+**/target/
 *.log
 *.toml.orig
 *.bak

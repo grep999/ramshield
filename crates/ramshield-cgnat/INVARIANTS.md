@@ -1,5 +1,9 @@
 > **Current-version applicability (2026-12-06):** Carried forward to current `master` baseline `9969832673f633d451640f2b3c989dd7cb3026a4`. This document states the intended module contract; its presence is **not** proof that the implementation satisfies it. Source-level compliance against this baseline remains subject to [docs/INVARIANTS_CURRENT_STATE.md](../../docs/INVARIANTS_CURRENT_STATE.md). Review state: **CARRIED FORWARD — NOT YET REVALIDATED AGAINST THIS BASELINE**.
 
+> **2026-12-11 audit address (76/100, baseline 965c79ee):** The 2026-12-06 applicability baseline 99698326 above is historical. Current HEAD is 0975ed1bb386087c90ad2c382ee36b36e486e6e6 on branch `mesh/audit-016-034-remediation`; F-06 per-doc revalidation against this HEAD is UNVERIFIED and tracked in `docs/RUNBOOK_AUDIT76_2026-12-11.md`. Do not read the note above as revalidation evidence.
+
+> **2026-12-11 F-06 revalidation (cycle 4, HEAD `02368628`):** CGNAT invariants 9-10, 12 re-opened at source — seqlock publish ends even, open never shrinks file (`crates/ramshield-cgnat/src/shm.rs:41,356-369,558` test `publish_ends_with_even_seqlock_and_open_never_shrinks_file`); mixed-generation snapshot excluded by writer lock. Invariants 1-8, 11, 13: **UNVERIFIED** here (C-side ABI not re-opened). Tests: workspace PASS cycle 2 (cgnat included).
+
 ---
 
 # ramshield-cgnat — Invariants

@@ -1,5 +1,9 @@
 > **Current-version applicability (2026-12-06):** Carried forward to current `master` baseline `9969832673f633d451640f2b3c989dd7cb3026a4`. This document states the intended module contract; its presence is **not** proof that the implementation satisfies it. Source-level compliance against this baseline remains subject to [docs/INVARIANTS_CURRENT_STATE.md](../../docs/INVARIANTS_CURRENT_STATE.md). Review state: **CARRIED FORWARD — NOT YET REVALIDATED AGAINST THIS BASELINE**.
 
+> **2026-12-11 audit address (76/100, baseline 965c79ee):** The 2026-12-06 applicability baseline 99698326 above is historical. Current HEAD is 0975ed1bb386087c90ad2c382ee36b36e486e6e6 on branch `mesh/audit-016-034-remediation`; F-06 per-doc revalidation against this HEAD is UNVERIFIED and tracked in `docs/RUNBOOK_AUDIT76_2026-12-11.md`. Do not read the note above as revalidation evidence.
+
+> **2026-12-11 F-06 revalidation (cycle 4, HEAD `02368628`):** Protocol invariants 6-9 re-opened at source — production verifier requires replay store, never `None` (`crates/ramshield-protocol/src/auth.rs:95-111`); skew bounded `MAX_CLOCK_SKEW_MS=10_000` `:24,62`; nonce recorded only after MAC (`:88-91` `check_and_record`); replay test `replay_same_frame_is_rejected :309-317`. Invariants 1-5, 10-12: **UNVERIFIED** here. Tests: workspace PASS cycle 2 (protocol included).
+
 ---
 
 # ramshield-protocol — Invariants

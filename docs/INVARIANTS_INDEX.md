@@ -1,6 +1,10 @@
 # RamShield Invariants Index
 
-**Baseline:** current `master` at `9969832673f633d451640f2b3c989dd7cb3026a4`  
+**Baseline:** current `master` at `0975ed1bb386087c90ad2c382ee36b36e486e6e6`
+
+> **2026-12-11 F-06 revalidation (cycle 6, HEAD `02368628`):** Index baseline mechanically bumped to HEAD `02368628` cycle 1; per-doc revalidation notes now present in 20 module/runtime docs (cycles 2-5), remaining 5 docs (CLI/DOCTOR/register/root + this index) tracked in `docs/RUNBOOK_AUDIT76_2026-12-11.md`. Index itself asserts no implementation proof.
+
+> **2026-12-11 audit address (76/100, baseline 965c79ee):** The 2026-12-06 applicability baseline 99698326 above is historical. Current HEAD is 0975ed1bb386087c90ad2c382ee36b36e486e6e6 on branch `mesh/audit-016-034-remediation`; F-06 per-doc revalidation against this HEAD is UNVERIFIED and tracked in `docs/RUNBOOK_AUDIT76_2026-12-11.md`. Do not read the note above as revalidation evidence.
 **Documentation refresh:** 2026-12-06  
 **Scope:** 22 module, runtime, and system invariant documents.
 

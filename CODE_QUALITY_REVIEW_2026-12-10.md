@@ -14,8 +14,8 @@ first `#[cfg(...test...)]`/`#[test]`/`mod tests` marker per file; `tests/`, `ben
 
 Gates: `cargo fmt --all -- --check` PASS (0); `cargo clippy --workspace --all-targets
 --features full -- -D warnings` PASS (0); `cargo clippy ... --all-features` PASS (0).
-Full test run `cargo test --workspace --features full` in progress at time of writing —
-see Verification for the authoritative result.
+Full test run `cargo test --workspace --features full`: PASS — 85 groups all `ok`,
+1134 passed, 0 failed, 15 ignored (see Verification).
 
 ## Score: 82 / 100 (GOOD, with bounded risks)
 
@@ -26,7 +26,7 @@ see Verification for the authoritative result.
 | Unsafe discipline | 78 | 77 prod `unsafe {}` blocks in 5 files; 35/37 + 38/42 + 8/11 lines carry nearby SAFETY comments |
 | Resource bounds / DoS | 85 | `read_bounded` TOCTOU-correct, 2 MiB read cap + 10 s first-frame deadline, LRU 65 536, TTL clamps |
 | Integration cohesion | 80 | domain split + WAL gate + homogeneous-batch guard; some doc drift |
-| Test coverage | 88 | 1223 tests (`--all-features`), 38/38 test binaries, property-fuzz ring parser |
+| Test coverage | 88 | 1134 tests (`--features full`; 1223 with `--all-features`), 85/85 groups green, property-fuzz ring parser |
 | Docs / maintainability | 70 | large composer files, `dead_code` allows, one confirmed doc/const drift |
 
 Aggregate weighted toward correctness and no-panic: **82**.
@@ -135,6 +135,22 @@ Aggregate weighted toward correctness and no-panic: **82**.
 | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | PASS (exit 0) |
 | `cargo test --workspace --features full` | PASS — 85 groups all `ok`; **1134 passed, 0 failed, 15 ignored** (log `/tmp/ramshield-fulltest.log`) |
 | prior `cargo test --workspace --all-features` | 1223 passed, 0 failed (adds `bgp` tests over `--features full`) |
+
+## Limitations (why this is a bounded, not exhaustive, review)
+
+- **Mechanical scan is whole-workspace; deep read is targeted.** The unsafe/unwrap/panic
+  counts cover all 16 crates (~73.7k Rust LOC). Line-level reading concentrated on the
+  highest-risk paths: enforcement commit/projection, IPC connection, XDP BPF maps,
+  discovery persistence, checkpoint I/O, mesh/WAL gate. The remaining crates (cgnat beyond
+  the probe loop, detection internals, forecasting, bgp-intel, protocol helpers) were scanned
+  mechanically but not read line-by-line.
+- **Score is a weighted estimate over verified evidence, not a per-file audit.** It reflects
+  the absence of prod panics + durable-first WAL + green gates, discounted for the doc/lint
+  drift and composer-file size actually observed. It is not a claim that every module was
+  deeply reviewed.
+- **`[P]` items are unproven** and must be re-read at HEAD before acting (audit rule 12).
+- Prior review scores in this repo (68→80 audit report) were produced against earlier HEADs;
+  this 82/100 is the review at `4905634d`.
 
 ## Bottom line
 

@@ -1,5 +1,9 @@
 > **Current-version applicability (2026-12-06):** Carried forward to current `master` baseline `9969832673f633d451640f2b3c989dd7cb3026a4`. This document states the intended module contract; its presence is **not** proof that the implementation satisfies it. Source-level compliance against this baseline remains subject to [docs/INVARIANTS_CURRENT_STATE.md](../../docs/INVARIANTS_CURRENT_STATE.md). Review state: **CARRIED FORWARD — NOT YET REVALIDATED AGAINST THIS BASELINE**.
 
+> **2026-12-11 audit address (76/100, baseline 965c79ee):** The 2026-12-06 applicability baseline 99698326 above is historical. Current HEAD is 0975ed1bb386087c90ad2c382ee36b36e486e6e6 on branch `mesh/audit-016-034-remediation`; F-06 per-doc revalidation against this HEAD is UNVERIFIED and tracked in `docs/RUNBOOK_AUDIT76_2026-12-11.md`. Do not read the note above as revalidation evidence.
+
+> **2026-12-11 F-06 revalidation (cycle 2, HEAD `02368628`):** IPC invariants 2-4 re-opened at source — absolute deadlines at `src/ipc/server/connection.rs:19,26,32,89-127` (first frame 10s `:26`, per-frame budget `idle.max(first)` `:116`, close on expiry `:119-127`); total-byte cap `:129`; line-length guard `:262`. Invariant 3: **IMPLEMENTED (source-verified wiring)**; socket-level trickle-close test still open (predicate-only tests `:427-463`). Invariants 1, 5-11: **UNVERIFIED** pending auth/handlers/shutdown pass.
+
 ---
 
 # src/ipc — Invariants

@@ -1,12 +1,14 @@
 # Demo transcript (ASCII)
 
 ```text
-RamShield — Live Attack Simulation Demo
-Detects and promotes abusive sources at the XDP/eBPF layer.
+RamShield — Userspace Simulation of the Detection Pipeline
+Synthetic single run: the counts below are events fed in, not a rate, and no
+kernel enforcement happens in this demo.
 
 Phase 1: 10 IPv6 x 1 event
   processed: 10
   promoted: 0
+  # shows the per-source threshold, not protocol support
 
 Phase 2: 60 x 50 = 3000 events
   processed: 3000

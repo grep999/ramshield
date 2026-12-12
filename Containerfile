@@ -31,8 +31,9 @@ RUN apt-get update \
     && bpf-linker --version
 RUN rustup component add rust-src
 
-# Cache dep layer first.
-COPY Cargo.toml Cargo.lock ./
+# Cache dep layer first. rust-toolchain.toml travels with the source so rustup
+# enforces the pinned nightly rather than trusting the base image tag alone.
+COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN mkdir -p src \
     && echo "fn main() {}" > src/main.rs \
@@ -47,16 +48,20 @@ COPY src ./src
 # dummy) lib.rs is still current.
 RUN find src crates -name "*.rs" -exec touch {} + && \
     cargo build --release --locked -F full && \
-    strip target/release/ramshield
+    strip target/release/ramshield && \
+    mkdir -p /build/state/wal
 
 # ---- runtime ----
-# cc-debian12 (not static): cargo --release on bookworm produces a glibc-linked
+# cc-debian12 (not static): cargo --release in the builder produces a glibc-linked
 # binary (libgcc_s, libm, libc). static-debian12 has no libc → runtime fail.
 # ponytail: switch to musl (`--target x86_64-unknown-linux-musl` + musl-tools)
 # when we want a fully static image.
 FROM gcr.io/distroless/cc-debian12:nonroot
 ARG RAMSHIELD_VERSION
-COPY --from=builder /build/target/release/ramshield /usr/local/bin/ramshield
+# distroless has no shell, so the WAL dir must exist in the image; a fresh named
+# volume inherits this dir's ownership, letting uid 65532 create wal/.
+COPY --from=builder --chown=65532:65532 /build/target/release/ramshield /usr/local/bin/ramshield
+COPY --from=builder --chown=65532:65532 /build/state /var/lib/ramshield
 USER 65532:65532
 EXPOSE 7890 9999
 ENTRYPOINT ["/usr/local/bin/ramshield"]

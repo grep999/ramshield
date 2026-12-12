@@ -47,7 +47,7 @@ date. A row without that is folklore.
 | :--- | :--- | :--- | :--- |
 | `drv` | driver NAPI | highest | bare metal, supported NICs |
 | `skb` | generic, after `skb` alloc | low, drops are late | VPS/virtio, containers, testing |
-| off | — | none (userspace only) | dashboard/API work only |
+| off | — | none (userspace only) | `xdp.enabled=false`; not a valid `xdp.mode` value |
 
 Above `skb` limits the honest answer is upstream escalation, not more userspace
 tuning — see [Boundaries](BOUNDARIES.md).
