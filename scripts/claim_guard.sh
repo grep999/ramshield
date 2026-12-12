@@ -20,7 +20,7 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # Perf units. Any of these next to a number is a held claim. Separators include
 # NBSP (U+00A0) and thin space (U+2009): a doc pasted from a browser uses them,
 # and skipping them lets `95 pps` (NBSP) pass.
-METRIC_RE=$(printf '[0-9][0-9 \u00a0\u2009]*(ns/op|ops/s|eps\\b|pps\\b|Mpps|Gbps|M ops/s)')
+METRIC_RE=$(printf '[0-9][0-9 \u00a0\u2009]*(ns/op|ops/s|eps\\b|pps\\b|Mpps|M pps|Gbps|M ops/s)')
 # Glyph negatives need a source or a delete. Bare U+26A0 matches both the
 # emoji (U+26A0 U+FE0F) and text presentations.
 GLYPH_RE=$(printf '\u274c|\u26a0|\u2717|\u2718|\u2716|\U0001f6ab')
@@ -48,18 +48,13 @@ if [[ ${#EXTRA[@]} -gt 0 ]]; then SCOPE=("${EXTRA[@]}"); GLYPH_SCOPE=("${EXTRA[@
 fail=0
 err() { printf 'CLAIM_GUARD: %s\n' "$*" >&2; fail=1; }
 
-scan() { # file list, regex, message, [exempt marker]
+scan() { # file list, regex, message
     local -n _files=$1
-    local re=$2 msg=$3 exempt=${4:-} f hit
+    local re=$2 msg=$3 f hit
     local hits=()
     for f in "${_files[@]}"; do
         [[ -f $f && -r $f ]] || { err "$f — not found or unreadable"; continue; }
         mapfile -t hits < <(grep -naE "$re" "$f" || true)
-        if [[ -n $exempt ]]; then
-            # A claim explicitly marked held per docs/BOUNDARIES.md is a
-            # labeled claim, not a bare one.
-            mapfile -t hits < <(printf '%s\n' "${hits[@]}" | grep -va "$exempt" || true)
-        fi
         for hit in "${hits[@]}"; do
             [[ -z $hit ]] && continue
             err "$f:$hit — $msg"
@@ -67,8 +62,8 @@ scan() { # file list, regex, message, [exempt marker]
     done
 }
 
-HELD='held pending raw data'
-scan SCOPE "$METRIC_RE" "held performance number (docs/BOUNDARIES.md: E1 only, raw data not in-tree)" "$HELD"
+
+scan SCOPE "$METRIC_RE" "held performance number (docs/BOUNDARIES.md: E1 only, raw data not in-tree)"
 scan GLYPH_SCOPE "$GLYPH_RE" "glyph negative about a third party; cite a source or delete the row"
 scan GLYPH_SCOPE 'fleet signals' "mesh is disabled in production; do not claim fleet-derived enforcement"
 
@@ -78,7 +73,10 @@ doc_files=()
 while IFS= read -r f; do doc_files+=("$f"); done < <(
     find docs -name '*.md' -not -path 'docs/archive/*' ! -path 'docs/BENCHMARKS.md'
 )
-scan doc_files "$METRIC_RE" "held performance number (docs/BOUNDARIES.md: E1 only, raw data not in-tree)" "$HELD"
+if [[ ${#doc_files[@]} -eq 0 ]]; then
+    err "no docs/ files found (docs/ missing or unreadable)"
+fi
+scan doc_files "$METRIC_RE" "held performance number (docs/BOUNDARIES.md: E1 only, raw data not in-tree)"
 
 # Install pins must agree with the newest tag and with each other, in every
 # page an installer reads. Uniqueness is checked even without tags: a fork
@@ -98,6 +96,7 @@ check_pins() {
                 [[ $v == "$latest" ]] || err "$file — install pins $v, newest tag is $latest"
             done <<<"$pins"
         fi
+        [[ -r $file ]] || err "$file — not found or unreadable; cannot verify pins against tags"
     fi
 }
 check_pins README.md
@@ -107,6 +106,7 @@ if [[ ${1:-} == --self-test ]]; then
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     cp -r scripts docs README.md QUICKSTART.md "$tmp"/ 2>/dev/null || true
+    [ -x "$tmp/scripts/claim_guard.sh" ] || { echo "SELF-TEST FAIL: claim_guard.sh missing after copy" >&2; exit 1; }
     printf '\n| Throughput | 95 653 eps |\n' >>"$tmp/README.md"
     if (cd "$tmp" && bash scripts/claim_guard.sh >/dev/null 2>&1); then
         echo "SELF-TEST FAIL: seeded eps claim passed" >&2
@@ -116,10 +116,6 @@ if [[ ${1:-} == --self-test ]]; then
     printf 'Throughput: 95\u00a0pps\n' >"$tmp/nbsp.md"
     (cd "$tmp" && bash scripts/claim_guard.sh nbsp.md >/dev/null 2>&1) \
         && { echo "SELF-TEST FAIL: NBSP-separated pps passed" >&2; exit 1; }
-    # A claim explicitly marked held per docs/BOUNDARIES.md passes.
-    printf 'Throughput: 95\u00a0653 eps [held pending raw data]\n' >"$tmp/marked.md"
-    (cd "$tmp" && bash scripts/claim_guard.sh marked.md >/dev/null 2>&1) \
-        || { echo "SELF-TEST FAIL: marked held claim rejected" >&2; exit 1; }
     # A missing/unreadable arg must be an error, not a silent pass.
     (cd "$tmp" && bash scripts/claim_guard.sh does-not-exist.md >/dev/null 2>&1) \
         && { echo "SELF-TEST FAIL: missing file arg passed" >&2; exit 1; }
