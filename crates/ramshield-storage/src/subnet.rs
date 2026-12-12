@@ -73,4 +73,16 @@ mod tests {
         let v6 = subnet_key_u128("::102:304".parse().unwrap()).unwrap();
         assert_ne!(v4, v6);
     }
+
+    #[test]
+    fn zero_boundary_keys_collide_by_construction() {
+        // CF-01: v4 0.0.0.0/24 and v6 ::/64 both map to key 0 — the ONLY
+        // cross-family collision (v4 <2^32, v6 multiple of 2^64). Consumers
+        // reject unspecified IPs before keying; this pins the boundary.
+        let v4z = subnet_key_u128("0.0.0.0".parse().unwrap()).unwrap();
+        let v6z = subnet_key_u128("::".parse().unwrap()).unwrap();
+        assert_eq!(v4z, 0);
+        assert_eq!(v6z, 0);
+        assert_eq!(v4z, v6z);
+    }
 }

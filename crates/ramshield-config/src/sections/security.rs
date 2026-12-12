@@ -2,6 +2,7 @@ use crate::*;
 use std::fmt;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AutonomousConfig {
     /// Enable first-line packet protection in XDP without waiting for userspace.
     #[serde(default)]
@@ -44,6 +45,7 @@ fn default_autonomous_window_ms() -> u64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NativeIngestConfig {
     /// Observe L3/L4 traffic directly from the host NIC on Linux.
     #[serde(default)]
@@ -81,6 +83,7 @@ fn default_native_ingest_max_events_per_sec() -> u64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SynproxyConfig {
     /// Enable Linux kernel SYNPROXY for configured TCP ports. This is a
     /// kernel-stateful defense complementary to the XDP stateless guard.
@@ -156,6 +159,7 @@ fn default_synproxy_new_connection_total_burst() -> u32 {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MeshConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -217,6 +221,7 @@ fn default_mesh_listen_addr() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpstreamConfig {
     #[serde(default)]
     pub enabled: bool,

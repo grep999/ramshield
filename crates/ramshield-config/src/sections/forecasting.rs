@@ -1,6 +1,7 @@
 use crate::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForecastingConfig {
     pub enabled: bool,
     pub ewma_alpha: f64,

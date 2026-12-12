@@ -57,6 +57,11 @@ fn subnet_counts_of(aggs: &[(IpAddr, IpAgg)]) -> HashMap<SubnetKey, (u32, Vec<Ip
     let mut subnets: HashMap<SubnetKey, (u32, Vec<IpAddr>)> =
         HashMap::with_capacity(aggs.len().min(512));
     for (ip, agg) in aggs {
+        // CF-01: 0.0.0.0 and :: both key to 0; unspecified is never a real
+        // scanner host, keep it out of subnet aggregates entirely.
+        if ip.is_unspecified() {
+            continue;
+        }
         if let Some(sk) = subnet_key_u128(*ip) {
             let e = subnets.entry(sk).or_insert((0, Vec::new()));
             // Per-IP counts already saturate at u32::MAX, so the sum of two

@@ -766,6 +766,19 @@ impl AworsetBlocklist {
         }
         self.hlc.tick(0, 0);
         let key = (delta.ip, delta.dot.node_id, delta.dot.incarnation);
+        // CF-04: same combined-capacity gate as merge_delta. Without it an
+        // unblock flood grows tombstones unbounded past MAX_RECOVERY_ENTRIES.
+        if !self.tombstones.contains_key(&key)
+            && self.entries.len() + self.tombstones.len() >= MAX_RECOVERY_ENTRIES
+        {
+            tracing::warn!(
+                entries = self.entries.len(),
+                tombstones = self.tombstones.len(),
+                max_entries = MAX_RECOVERY_ENTRIES,
+                "mesh unblock at recovery capacity; refusing new tombstone"
+            );
+            return false;
+        }
         let mut changed = false;
         let created_at_epochs = self.ack_baseline();
         self.tombstones
@@ -2394,5 +2407,44 @@ mod gc_lsn_tests {
         mesh.peer_acknowledged(2, 200);
         mesh.gc_tombstones();
         assert_eq!(mesh.tombstones.len(), 0, "tombstone collectable");
+    }
+
+    #[test]
+    fn unblock_new_tombstone_refused_at_capacity() {
+        let mesh = AworsetBlocklist::new(7);
+        let inc = Uuid::new_v4();
+        // Fill combined capacity with tombstones directly (test-only setup).
+        for n in 0..MAX_RECOVERY_ENTRIES {
+            let ip = IpAddr::V6(std::net::Ipv6Addr::from(n as u128 + 1));
+            mesh.tombstones.insert(
+                (ip, 7, inc),
+                TombstoneState {
+                    counter: 1,
+                    removal_lsn: 0,
+                    created_at_epochs: std::collections::BTreeMap::new(),
+                },
+            );
+        }
+        // ponytail: new-key unblock at capacity must refuse, not grow.
+        let new_unblock = ClusterUnblockDelta {
+            ip: IpAddr::V6(std::net::Ipv6Addr::from(999_999u128)),
+            dot: ClusterDot {
+                node_id: 7,
+                incarnation: inc,
+                counter: 1,
+            },
+        };
+        assert!(!mesh.merge_unblock_delta(&new_unblock));
+        // Monotonic update to an existing tombstone still admitted.
+        let known_ip = IpAddr::V6(std::net::Ipv6Addr::from(1u128));
+        let upd = ClusterUnblockDelta {
+            ip: known_ip,
+            dot: ClusterDot {
+                node_id: 7,
+                incarnation: inc,
+                counter: 2,
+            },
+        };
+        assert!(mesh.merge_unblock_delta(&upd));
     }
 }

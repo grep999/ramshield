@@ -1,6 +1,7 @@
 use crate::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DetectionConfig {
     pub rps_threshold: u64,
     pub rate_window_secs: u64,
@@ -102,6 +103,7 @@ pub struct DetectionConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct L7Rule {
     pub route_hash: u64,
     #[serde(default)]

@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpSection {
     /// Master switch. Off by default; enabling launches the BGP speaker task.
     pub enabled: bool,

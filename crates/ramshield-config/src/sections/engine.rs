@@ -1,6 +1,7 @@
 use crate::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EngineConfig {
     pub worker_threads: usize,
     pub ram_limit_mb: usize,

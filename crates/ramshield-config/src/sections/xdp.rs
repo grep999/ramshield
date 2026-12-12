@@ -1,6 +1,7 @@
 use crate::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct XdpConfig {
     /// Attach the XDP kernel program. When false, enforcement is in-band only.
     #[serde(default)]

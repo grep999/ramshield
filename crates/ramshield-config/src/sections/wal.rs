@@ -6,6 +6,7 @@ use crate::*;
 // Add `#[serde(default)]` per field (or `#[serde(default)]` on the struct via
 // Default impl) when partial [wal] sections should be accepted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WalConfig {
     pub enabled: bool,
     pub dir: String,

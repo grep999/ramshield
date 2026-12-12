@@ -478,6 +478,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// P2 (76/100 audit): malformed snapshot bytes must fail load with an
+    /// error, never a partial `Some` snapshot. Boot falls back only on
+    /// `Ok(None)`/Err handling upstream; a silently-truncated parse would
+    /// resurrect incomplete enforcement state.
+    #[test]
+    fn malformed_snapshot_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("rs-snap-malformed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("snap.json");
+        for payload in [
+            b"{\"lsn\":".as_slice(),
+            b"not json".as_slice(),
+            b"[]".as_slice(),
+            b"{\"lsn\":\"x\"}".as_slice(),
+        ] {
+            std::fs::write(&path, payload).unwrap();
+            assert!(
+                load_snapshot_bounded(path.to_str().unwrap(), 1024).is_err(),
+                "malformed snapshot must be rejected: {:?}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+        // Missing file stays Ok(None): that is the first-boot path, distinct
+        // from corruption.
+        assert!(
+            load_snapshot_bounded(dir.join("missing.json").to_str().unwrap(), 1024)
+                .unwrap()
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn snapshot_roundtrip_preserves_deadlines() {
         let store = Store::new(16);

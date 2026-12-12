@@ -723,3 +723,11 @@ fn audit_knobs_default_valid_and_reject_out_of_range() {
     ok.native_ingest.max_events_per_sec = u32::MAX as u64;
     assert!(ok.validate().is_ok());
 }
+
+#[test]
+fn unknown_toml_keys_are_rejected() {
+    // CF-09: typo'd operator config must fail closed, not silently ignore.
+    assert!(toml::from_str::<Config>("[engine]\nnonsense_key = 1\n").is_err());
+    assert!(toml::from_str::<Config>("nonsense_section = {}\n").is_err());
+    assert!(toml::from_str::<Config>("").is_ok());
+}

@@ -1,6 +1,7 @@
 use crate::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DashboardConfig {
     pub enabled: bool,
     /// Bind address for the dashboard HTTP server. Default: `127.0.0.1:9999`.

@@ -1,6 +1,7 @@
 use crate::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IpcConfig {
     pub tcp_addr: String,
     pub max_connections: usize,
@@ -77,6 +78,7 @@ pub enum KeyRole {
 
 /// Role assignment for an IPC auth key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeyRoleConfig {
     pub key_id: String,
     pub role: KeyRole,
