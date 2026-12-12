@@ -6,7 +6,7 @@ permissions:
   contents: write
   id-token: write
   attestations: write
-  packages: write
+  # packages: write lives on the image job only — the release job never pushes
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -108,11 +108,13 @@ jobs:
   # Makes `docker pull ghcr.io/grep999/ramshield:<tag>` real. The image is a
   # second build of the same source (Containerfile, nightly + bpf-linker), so it
   # is deliberately independent of the tarball job: a Docker failure must not
-  # block the signed release, and vice versa.
+  # block the signed release, and vice versa — hence no `needs:`.
   image:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    needs: release
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -132,7 +134,7 @@ jobs:
             RAMSHIELD_VERSION=${{ github.ref_name }}
           tags: |
             ghcr.io/${{ github.repository }}:${{ github.ref_name }}
-            ghcr.io/${{ github.repository }}:latest
+            ${{ !contains(github.ref_name, '-') && format('ghcr.io/{0}:latest', github.repository) || '' }}
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}

@@ -63,7 +63,10 @@ jobs:
       - name: Checkout candidate ref
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'schedule' && 'audit-branch' || github.sha }}
+          # Schedule runs measure the shipped branch (master). Pointing this at
+          # audit-branch made the nightly red perpetually, since master is what
+          # actually ships.
+          ref: ${{ github.event_name == 'schedule' && 'master' || github.sha }}
           persist-credentials: false
       - name: Verify and publish candidate identity
         id: candidate

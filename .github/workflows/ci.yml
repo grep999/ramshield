@@ -2,9 +2,15 @@ name: CI
 
 on:
   push:
-    branches: [main, develop, master, audit-branch]
+    # '**' so a working branch (e.g. mesh/*) is gated too; the old explicit list
+    # silently skipped CI on every other branch.
+    branches: ['**']
   pull_request:
     branches: [main, develop, master, audit-branch]
+
+# Gate jobs only read files and tags.
+permissions:
+  contents: read
 
 jobs:
   dependency-audit:
@@ -53,6 +59,8 @@ jobs:
         run: ./scripts/claim_guard.sh
       - name: Claim guard catches a seeded violation
         run: ./scripts/claim_guard.sh --self-test
+      - name: Uninstaller self-test
+        run: ./scripts/uninstall.sh --self-test
 
   clippy:
     name: Clippy

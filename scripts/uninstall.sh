@@ -47,7 +47,7 @@ while [[ $# -gt 0 ]]; do
         --purge) PURGE=1; shift ;;
         --yes|-y) ASSUME=1; shift ;;
         --user) MODE=user; shift ;;
-        --prefix) PREFIX="$2"; shift 2 ;;
+        --prefix) [[ -n ${2:-} ]] || { echo "missing value for --prefix" >&2; exit 2; }; PREFIX="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac

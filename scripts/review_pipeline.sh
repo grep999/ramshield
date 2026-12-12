@@ -4,6 +4,8 @@ set -Eeuo pipefail
 # Review gate: source -> contract -> tests -> runtime artifacts.
 # ponytail: Docker/runtime gates stay opt-in; CI must not need privileged XDP.
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# F-04: child shells (`bash -c 'cd "$ROOT" ...'`) need ROOT in the environment.
+export ROOT
 REPORT_DIR=${REVIEW_REPORT_DIR:-"$ROOT/.review"}
 mkdir -p "$REPORT_DIR"
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
