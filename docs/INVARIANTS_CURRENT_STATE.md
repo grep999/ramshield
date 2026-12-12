@@ -1,10 +1,10 @@
 # Invariants — Current-State Register
 
 **Repository:** `grep999/ramshield`  
-**Current baseline:** `master` — `22e2556fe53cbb4e5452d534123022634a38ab31`  
+**Current baseline:** `master` — `56bf9ca9` (full SHA via `git rev-parse HEAD`; last CI-green commit at time of writing)  
 
 > **2026-12-12 RS-CUR closure (baseline `1bb72844` → `22e2556f`):** Four code findings from the current-review pass are now CLOSED with regression tests, not merely documented:
-> - **RS-CUR-01** — `classify_l4()` preserved no protocol identity for non-initial fragments, so fragmented UDP evaded the UDP-only autonomous budget. Fixed in `ramshield-xdp-bpf/src/main.rs`: IPv4 charges the protocol byte (`l3_off+9`), IPv6 charges the Fragment header next-header. Payload is still never parsed as L4. Verified only to BPF *build*; kernel verifier load still needs `sudo` (NOT RUN here).
+> - **RS-CUR-01** — `classify_l4()` preserved no protocol identity for non-initial fragments, so fragmented UDP evaded the UDP-only autonomous budget. Fixed in `ramshield-xdp-bpf/src/main.rs`: IPv4 charges the protocol byte (`l3_off+9`), IPv6 charges the Fragment header next-header, read from one bounds-checked 4-byte window that dominates every byte load. **Kernel-verified:** `XDP netns smoke gate` loads and attaches the program on `56bf9ca9` (run 48995650361, success), after two earlier attempts (`f1203440`, `3343ab42`) were rejected by the verifier with `invalid access to packet, off=0 size=1, R5(id,r=0)`; the emitted instruction stream was checked with `llvm-objdump` before the passing run. A latent bug was found in the same arm and fixed: the extension-chain continuation read the byte at `off+8` after a Fragment header, which for an *initial* fragment is the first byte of the L4 header rather than a protocol number; it now carries the Fragment header's own next-header value forward.
 > - **RS-CUR-02** — one absolute deadline now governs the whole PDU; header/body/HMAC share `remaining_until()`. Test `remaining_at_shrinks_across_stages`.
 > - **RS-CUR-03** — forecast accounting collapsed to one success branch. Test `accepted_forecast_block_is_counted_once`.
 > - **RS-CUR-04** — `Intent::matches()` compares efficacy; `decision_id` mixes every decision field via tagged FNV-1a. Test `fingerprint_covers_every_field`.
@@ -47,7 +47,7 @@ The invariant text was carried forward from the earlier audit branch at `89d6ed1
 | 11 | Protocol | `crates/ramshield-protocol/INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
 | 12 | Storage | `crates/ramshield-storage/INVARIANTS.md` | PARTIAL 2026-12-12 cycle 8 — CF-01 zero-boundary test pinned (`subnet.rs:77-87`), inv. 6,7,12 IMPLEMENTED (cycle 2); rest UNVERIFIED |
 | 13 | Types | `crates/ramshield-types/INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
-| 14 | XDP | `crates/ramshield-xdp/INVARIANTS.md` | PARTIAL 2026-12-12 cycle 8 — RS-CUR-01 fragment UDP accounting IMPLEMENTED in BPF source (kernel verifier NOT RUN — needs sudo); remaining invariants UNVERIFIED |
+| 14 | XDP | `crates/ramshield-xdp/INVARIANTS.md` | PARTIAL 2026-12-12 cycle 8 — RS-CUR-01 fragment UDP accounting IMPLEMENTED and KERNEL-VERIFIED (`xdp-netns-smoke` success on `56bf9ca9`); remaining invariants UNVERIFIED |
 | 15 | WAL | `crates/ramwal/INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
 | 16 | System | `docs/GENERAL_ABOVE_MODULE_INVARIANTS.md` | CARRIED FORWARD — REVALIDATION REQUIRED |
 | 17 | Index | `docs/INVARIANTS_INDEX.md` | UPDATED FOR CURRENT BASELINE |
