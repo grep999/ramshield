@@ -155,7 +155,7 @@ unsafe fn del(fd: i32, k: &Key) {
 // ══════════════════════════════════════════════════════════════════════
 
 #[test]
-#[ignore]
+#[ignore = "requires root + a loader-capable BPF prog: sudo -E cargo test -p ramshield-xdp --test ddos_stress -- --ignored"]
 fn ddos_diag_crud() {
     let mut bpf = load();
     let fd = raw_fd(&mut bpf, "BLOCKLIST");
@@ -199,7 +199,7 @@ fn ddos_diag_crud() {
 // ══════════════════════════════════════════════════════════════════════
 
 #[test]
-#[ignore]
+#[ignore = "requires root + a loader-capable BPF prog: sudo -E cargo test -p ramshield-xdp --test ddos_stress -- --ignored"]
 fn ddos_fill_map_to_capacity() {
     let mut bpf = load();
     let fd = raw_fd(&mut bpf, "BLOCKLIST");
@@ -225,7 +225,7 @@ fn ddos_fill_map_to_capacity() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires root + a loader-capable BPF prog: sudo -E cargo test -p ramshield-xdp --test ddos_stress -- --ignored"]
 fn ddos_lru_eviction() {
     let mut bpf = load();
     let fd = raw_fd(&mut bpf, "BLOCKLIST");
@@ -249,7 +249,7 @@ fn ddos_lru_eviction() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires root + a loader-capable BPF prog: sudo -E cargo test -p ramshield-xdp --test ddos_stress -- --ignored"]
 fn ddos_lookup_10k() {
     let mut bpf = load();
     let fd = raw_fd(&mut bpf, "BLOCKLIST");
@@ -270,7 +270,7 @@ fn ddos_lookup_10k() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires root + a loader-capable BPF prog: sudo -E cargo test -p ramshield-xdp --test ddos_stress -- --ignored"]
 fn ddos_lookup_100k() {
     let mut bpf = load();
     let fd = raw_fd(&mut bpf, "BLOCKLIST");
@@ -293,7 +293,7 @@ fn ddos_lookup_100k() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires root + a loader-capable BPF prog: sudo -E cargo test -p ramshield-xdp --test ddos_stress -- --ignored"]
 fn ddos_reconcile_50k() {
     let half = 50_000;
     let all_keys = {
@@ -350,7 +350,7 @@ fn ddos_reconcile_50k() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires root + a loader-capable BPF prog: sudo -E cargo test -p ramshield-xdp --test ddos_stress -- --ignored"]
 fn ddos_isolation() {
     let n = 10_000;
     // Phase 1: v6 inserts + count
@@ -382,7 +382,7 @@ fn ddos_isolation() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires root + a loader-capable BPF prog: sudo -E cargo test -p ramshield-xdp --test ddos_stress -- --ignored"]
 fn ddos_rapid_churn() {
     let n = 5_000;
     let mut bpf = load();
@@ -405,7 +405,7 @@ fn ddos_rapid_churn() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires root + a loader-capable BPF prog: sudo -E cargo test -p ramshield-xdp --test ddos_stress -- --ignored"]
 fn ddos_boundary_reuse() {
     let mut bpf = load();
     let fd = raw_fd(&mut bpf, "BLOCKLIST");
@@ -436,7 +436,7 @@ fn ddos_boundary_reuse() {
 // ── COUNTERS map validation ───────────────────────────────────────────────
 
 #[test]
-#[ignore]
+#[ignore = "requires root + a loader-capable BPF prog: sudo -E cargo test -p ramshield-xdp --test ddos_stress -- --ignored"]
 fn ddos_counters_map_loads() {
     let bpf = load();
     // COUNTERS map must exist and be a PerCpuArray
