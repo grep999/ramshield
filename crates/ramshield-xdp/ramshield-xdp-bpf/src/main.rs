@@ -191,7 +191,17 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
                     };
                     let offset = (u16::from_be_bytes([frag_hi, frag_lo]) >> 3) as usize;
                     if offset != 0 {
-                        return (false, false);
+                        // Non-initial fragment: the Fragment header's
+                        // next-header still names the protocol of the
+                        // fragmentable part. Charge UDP there so a UDP-only
+                        // budget cannot be evaded with fragmentation
+                        // (RS-CUR-01). Payload is never parsed as L4.
+                        return match ptr_at::<u8>(ctx, off) {
+                            // SAFETY: ptr_at verified the fragment header's
+                            // next-header byte is in bounds.
+                            Ok(p) => (false, (unsafe { *p }) == 17),
+                            Err(_) => (false, false),
+                        };
                     }
                     off_rel = match off_rel.checked_add(8) {
                         Some(v) if v <= ext_limit => v,
@@ -261,7 +271,15 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
         Err(_) => return (false, false),
     };
     if (((frag_hi & 0x1F) as usize) << 8 | frag_lo as usize) != 0 {
-        return (false, false);
+        // Non-initial fragment: no L4 header here, but the IPv4 protocol field
+        // still names the fragmented datagram's protocol. Charge UDP there so a
+        // UDP-only budget cannot be evaded with fragmentation (RS-CUR-01).
+        // Never read the payload as a transport header.
+        return match ptr_at::<u8>(ctx, l3_off + 9) {
+            // SAFETY: ptr_at verified the protocol byte is in bounds.
+            Ok(p) => (false, (unsafe { *p }) == 17),
+            Err(_) => (false, false),
+        };
     }
     // IPv4 first byte: version(4) | IHL(4) words; 20..=60 byte header.
     let b = match ptr_at::<u8>(ctx, l3_off) {

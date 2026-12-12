@@ -371,20 +371,18 @@ impl Forecaster {
                 }
                 self.metrics.inc_forecast_block_rejected();
             } else {
-                self.metrics.blocks_forecast.fetch_add(1, Ordering::Relaxed);
-                self.metrics
-                    .record_block_ip(&ip, "forecast_anomaly", "forecasting");
-                n += 1;
-                // RS-AUD-021: insert cooldown only after successful queue admission.
-                // If the queue is full, don't suppress retries for the full TTL.
+                // F-42: count only commands enforcement actually accepted. The
+                // old code counted every attempt, so channel saturation (the
+                // moment an operator is deciding whether the flood is handled)
+                // over-reported mitigation. Readers: prometheus
+                // `blocks_forecast`, dashboard SSE `forecast_blocks`, engine
+                // totals (engine/mod.rs:225).
+                // RS-AUD-021: insert cooldown only after successful queue
+                // admission. If the queue is full, don't suppress retries for
+                // the full TTL.
+                // Accounting lives here and ONLY here: a second success branch
+                // double-counted every accepted forecast block (RS-CUR-03).
                 cooldown.insert(ip, now_ms);
-            }
-            // F-42: count only commands enforcement actually accepted. The old
-            // code counted every attempt, so channel saturation (the moment an
-            // operator is deciding whether the flood is handled) over-reported
-            // mitigation. Readers: prometheus `blocks_forecast`, dashboard SSE
-            // `forecast_blocks`, engine totals (engine/mod.rs:225).
-            if sent {
                 self.metrics.blocks_forecast.fetch_add(1, Ordering::Relaxed);
                 self.metrics
                     .record_block_ip(&ip, "forecast_anomaly", "forecasting");

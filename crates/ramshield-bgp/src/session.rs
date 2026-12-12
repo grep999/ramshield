@@ -340,15 +340,22 @@ impl BgpSession {
         // The session loop's `select!` still watches shutdown, so a pending
         // read is cancellable. Before OPEN (hold_time still 0) a bounded
         // default keeps a stalled peer from blocking the reader forever.
-        let timeout_dur = if self.hold_time == 0 && self.open_sent {
+        // RS-CUR-02: ONE absolute deadline governs the whole logical message.
+        // Passing the duration to each stage independently gave header, body and
+        // HMAC tag a fresh timeout each, so a slow peer could stretch one PDU to
+        // 3x the hold time. Each stage now gets only the time left.
+        let deadline = if self.hold_time == 0 && self.open_sent {
             None
         } else {
-            Some(tokio::time::Duration::from_secs(if self.hold_time == 0 {
+            let secs = if self.hold_time == 0 {
                 90
             } else {
                 self.hold_time.max(1)
-            } as u64))
+            } as u64;
+            Some(tokio::time::Instant::now() + tokio::time::Duration::from_secs(secs))
         };
+        // Remaining time against `deadline`; `None` means unbounded.
+        let remaining = || remaining_until(deadline);
         // F-32: one bounded (≤4096) buffer per PDU, off the packet hot path.
         let mut raw_buf = Vec::with_capacity(4096);
         let mut header_buf = [0u8; 19];
@@ -356,7 +363,7 @@ impl BgpSession {
             .stream
             .as_mut()
             .ok_or(BgpError::Session("not connected".into()))?;
-        read_exact_bounded(stream, &mut header_buf, timeout_dur).await?;
+        read_exact_bounded(stream, &mut header_buf, remaining()).await?;
         raw_buf.extend_from_slice(&header_buf);
 
         // Header verified in isolation; the full PDU must now be present.
@@ -365,7 +372,7 @@ impl BgpSession {
         let body_len = hdr.length as usize - 19;
         if body_len > 0 {
             let mut body = vec![0u8; body_len];
-            read_exact_bounded(stream, &mut body, timeout_dur).await?;
+            read_exact_bounded(stream, &mut body, remaining()).await?;
             raw_buf.extend_from_slice(&body);
         }
         // Reject a truncated PDU: every byte the header announced must be
@@ -379,7 +386,7 @@ impl BgpSession {
 
         if let Some(key) = self.hmac_key.as_ref() {
             let mut tag = [0u8; 32];
-            read_exact_bounded(stream, &mut tag, timeout_dur).await?;
+            read_exact_bounded(stream, &mut tag, remaining()).await?;
             crate::verify_hmac(&raw_buf, key, &tag)?;
         }
 
@@ -753,6 +760,22 @@ mod remediation_tests {
     }
 }
 
+/// RS-CUR-02: time left before an absolute deadline (None = unbounded). Each
+/// stage of one logical message must subtract from the same deadline instead
+/// of receiving a fresh budget.
+fn remaining_until(deadline: Option<tokio::time::Instant>) -> Option<Duration> {
+    remaining_at(deadline, tokio::time::Instant::now())
+}
+
+/// The pure part of `remaining_until`, so the deadline arithmetic is testable
+/// without a paused clock.
+fn remaining_at(
+    deadline: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> Option<Duration> {
+    deadline.map(|d| d.saturating_duration_since(now))
+}
+
 /// RS-AUD-019: read exactly `buf`, bounded only when a timeout is supplied.
 /// A negotiated hold time of zero means the hold timer is disabled, so the
 /// read must be unbounded (the session loop's `select!` keeps it cancellable).
@@ -782,6 +805,32 @@ mod read_timeout_tests {
     /// RS-AUD-019: an unbounded read (hold time zero) completes normally and
     /// a bounded read still times out — the disabled-hold path must neither
     /// hang forever nor invent a 90 s timeout.
+    /// RS-CUR-02: every stage of one PDU shares one deadline, so stage 2 gets
+    /// only the time stage 1 left. A fresh per-stage budget multiplied the
+    /// message deadline by the number of stages (3x with HMAC).
+    #[test]
+    fn remaining_at_shrinks_across_stages() {
+        let start = tokio::time::Instant::now();
+        let deadline = Some(start + Duration::from_secs(10));
+        assert_eq!(remaining_at(deadline, start), Some(Duration::from_secs(10)));
+        // Stage 2 starts 6s later and must see the SAME deadline.
+        assert_eq!(
+            remaining_at(deadline, start + Duration::from_secs(6)),
+            Some(Duration::from_secs(4)),
+            "second stage must inherit the deadline, not get a fresh 10s"
+        );
+        // Past the deadline: zero, never a fresh budget.
+        assert_eq!(
+            remaining_at(deadline, start + Duration::from_secs(99)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            remaining_at(None, start),
+            None,
+            "zero hold time stays unbounded"
+        );
+    }
+
     #[tokio::test]
     async fn unbounded_read_completes_and_bounded_read_times_out() {
         use tokio::io::AsyncWriteExt;

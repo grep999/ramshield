@@ -229,6 +229,43 @@ fn rejected_forecast_block_is_not_counted_as_a_block() {
     );
 }
 
+/// RS-CUR-03 regression: an ACCEPTED forecast block must be counted exactly
+/// once. Two success branches (F-42 accounting + cooldown insertion) both
+/// incremented `blocks_forecast`/`record_block_ip`/`n`, so the dashboard
+/// reported double mitigation while enforcement accepted one command.
+#[test]
+fn accepted_forecast_block_is_counted_once() {
+    let store = Arc::new(Store::new(4));
+    let cfg = ForecastingConfig::default();
+    let (tx, mut rx) = mpsc::channel(8);
+    let metrics = Arc::new(Metrics::new());
+    let fc = Arc::new(Forecaster::new(store, cfg, tx, metrics.clone()));
+    let hot: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(fc.preemptive_block(&[(hot, 0.9f32)]));
+    let cmd = rx.try_recv().expect("hot threat must emit a Block command");
+    assert_eq!(cmd.ip, hot);
+    assert!(
+        rx.try_recv().is_err(),
+        "accepted forecast must emit exactly one command"
+    );
+    assert_eq!(
+        metrics.blocks_forecast.load(Ordering::Relaxed),
+        1,
+        "one accepted command must increment blocks_forecast exactly once"
+    );
+    assert_eq!(
+        metrics
+            .forecast_blocks_rejected_total
+            .load(Ordering::Relaxed),
+        0,
+        "an accepted command must not touch the rejected counter"
+    );
+}
+
 // ── Phase 1: EWMA variance + CUSUM tests ──────────────────────────────
 
 #[test]
