@@ -179,15 +179,17 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
                 44 => {
                     // Read the Fragment header's own next-header FIRST (RS-CUR-01).
                     // A non-initial fragment still names its protocol there, so a
-                    // UDP-only budget cannot be evaded with fragmentation. The read
-                    // is unconditional and sits in the same block as the fragment
-                    // offset reads on purpose: putting it inside the `offset != 0`
-                    // branch added a verifier state merge between the bounds check
-                    // and the load, which produced `r=0` (no provable packet range)
-                    // and the kernel rejected the program.
+                    // UDP-only budget cannot be evaded with fragmentation.
+                    //
+                    // `read_volatile` is load-bearing, not style: this read sits at
+                    // the same address as the loop's next-iteration next-header read
+                    // (`base + off_rel`), so LLVM sinks and merges the two, and the
+                    // verifier then sees the load in a branch-merged state with no
+                    // provable packet range (`R5(id,r=0)`) — the kernel rejects the
+                    // program. Volatile pins check and load together.
                     let frag_nh = match ptr_at::<u8>(ctx, off) {
                         // SAFETY: ptr_at verified the next-header byte is in bounds.
-                        Ok(p) => unsafe { *p },
+                        Ok(p) => unsafe { core::ptr::read_volatile(p) },
                         Err(_) => return (false, false),
                     };
                     // Byte-wise read: an unaligned u16 load makes the verifier
