@@ -260,3 +260,59 @@ fn ipc_wiring_unauthenticated_mutation_is_allowed_when_explicitly_enabled() {
 
     engine.shutdown();
 }
+
+/// CF-11: a client that closes its socket must release the connection permit.
+/// With max_connections = 1, the second client can only be served if the
+/// first connection's EOF path returned and dropped its owned permit. Without
+/// that path the slot leaks until read_timeout, and the next client is
+/// rejected while the server believes it is still serving the closed peer.
+#[test]
+fn ipc_wiring_closed_socket_releases_the_connection_permit() {
+    let mut cfg = Config::default();
+    cfg.ipc.tcp_addr = "127.0.0.1:17897".into();
+    cfg.ipc.max_connections = 1;
+
+    let store = Arc::new(ramshield::storage::Store::new(cfg.engine.shard_count));
+    let metrics = Arc::new(ramshield::metrics::Metrics::new());
+    let engine = Arc::new(Engine::new(cfg.clone(), store, metrics));
+    let _handle = engine.clone().start_async().expect("start");
+    std::thread::sleep(Duration::from_secs(1));
+
+    // First client takes the only permit, then disconnects without a frame.
+    {
+        let probe = TcpStream::connect("127.0.0.1:17897").expect("connect A");
+        drop(probe);
+    }
+
+    // Second client must be admitted once the closed socket is reaped.
+    let mut last = String::new();
+    for attempt in 0..40 {
+        std::thread::sleep(Duration::from_millis(100));
+        let mut stream = match TcpStream::connect("127.0.0.1:17897") {
+            Ok(s) => s,
+            Err(e) => {
+                last = format!("connect B failed: {e}");
+                continue;
+            }
+        };
+        writeln!(stream, r#"{{"type":"get_status"}}"#).expect("write");
+        let mut resp = String::new();
+        match BufReader::new(&stream).read_line(&mut resp) {
+            Ok(0) | Err(_) => {
+                last = "connection closed before a response".into();
+                continue;
+            }
+            Ok(_) => {}
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(&resp).unwrap_or_else(|e| panic!("bad JSON {resp:?}: {e}"));
+        assert_eq!(
+            v["type"], "ok",
+            "attempt {attempt}: closed peer still holding the only permit, got {resp}"
+        );
+        engine.shutdown();
+        return;
+    }
+
+    panic!("closed connection did not release its permit within 4s: {last}");
+}
