@@ -2,6 +2,7 @@
 
 > **2026-12-11 audit address (76/100, baseline 965c79ee):** The 2026-12-06 applicability baseline 99698326 above is historical. Current HEAD is 0975ed1bb386087c90ad2c382ee36b36e486e6e6 on branch `mesh/audit-016-034-remediation`; F-06 per-doc revalidation against this HEAD is UNVERIFIED and tracked in `docs/RUNBOOK_AUDIT76_2026-12-11.md`. Do not read the note above as revalidation evidence.
 
+> **2026-12-12 RS-CUR-04 closure (cycle 9, HEAD `ab5c3a82`):** Intent::new now derives `decision_id` from ALL materially relevant fields — target, effect/collateral/churn/cost, efficacy posterior (tags 8/9), score, confidence, entropy, expiry — via a tagged FNV-1a digest (tags 1-13, `intent.rs:60-87`). `Intent::matches` compares `efficacy` through `same_efficacy` (mean+variance equality, `intent.rs:27-29,130`) so a changed efficacy posterior cannot match while other fields stay equal. Verified: `cargo test -p ramshield-bgp-intel --locked` PASS (6+9+0 tests). Remaining rows UNVERIFIED per §5.
 > **2026-12-11 F-06 revalidation (cycle 5, HEAD `02368628`):** BGP-intel invariant 6,7,10 re-opened at source — intent binds target/scope/expiry/action, fingerprint covers all security fields including expiry (`crates/ramshield-bgp-intel/src/intent.rs:4,22,43,52,65,83-84,159-163` tests `intent_expires_and_matches`); no I/O/clock in module. Invariants 1-5,8,9,11: **UNVERIFIED** here. Tests: `cargo test -p ramshield-bgp-intel --offline` EXIT 0 (above combined run).
 
 ---

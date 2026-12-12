@@ -1,7 +1,7 @@
 # Invariants — Current-State Register
 
 **Repository:** `grep999/ramshield`  
-**Current baseline:** `master` — `56bf9ca9` (full SHA via `git rev-parse HEAD`; last CI-green commit at time of writing)  
+**Current baseline:** `master` — `ab5c3a82` (full SHA via `git rev-parse HEAD`; last CI-green commit at time of writing)  
 
 > **2026-12-12 RS-CUR closure (baseline `1bb72844` → `22e2556f`):** Four code findings from the current-review pass are now CLOSED with regression tests, not merely documented:
 > - **RS-CUR-01** — `classify_l4()` preserved no protocol identity for non-initial fragments, so fragmented UDP evaded the UDP-only autonomous budget. Fixed in `ramshield-xdp-bpf/src/main.rs`: IPv4 charges the protocol byte (`l3_off+9`), IPv6 charges the Fragment header next-header, read from one bounds-checked 4-byte window that dominates every byte load. **Kernel-verified:** `XDP netns smoke gate` loads and attaches the program on `56bf9ca9` (run 48995650361, success), after two earlier attempts (`f1203440`, `3343ab42`) were rejected by the verifier with `invalid access to packet, off=0 size=1, R5(id,r=0)`; the emitted instruction stream was checked with `llvm-objdump` before the passing run. A latent bug was found in the same arm and fixed: the extension-chain continuation read the byte at `off+8` after a Fragment header, which for an *initial* fragment is the first byte of the L4 header rather than a protocol number; it now carries the Fragment header's own next-header value forward.
