@@ -177,34 +177,22 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
                 // reserved, not a length. A non-first fragment carries no TCP
                 // header, so its bytes at the flags position are payload.
                 44 => {
-                    // Read the Fragment header's own next-header FIRST (RS-CUR-01).
-                    // A non-initial fragment still names its protocol there, so a
-                    // UDP-only budget cannot be evaded with fragmentation.
-                    //
-                    // `read_volatile` is load-bearing, not style: this read sits at
-                    // the same address as the loop's next-iteration next-header read
-                    // (`base + off_rel`), so LLVM sinks and merges the two, and the
-                    // verifier then sees the load in a branch-merged state with no
-                    // provable packet range (`R5(id,r=0)`) — the kernel rejects the
-                    // program. Volatile pins check and load together.
-                    let frag_nh = match ptr_at::<u8>(ctx, off) {
-                        // SAFETY: ptr_at verified the next-header byte is in bounds.
-                        Ok(p) => unsafe { core::ptr::read_volatile(p) },
-                        Err(_) => return (false, false),
-                    };
-                    // Byte-wise read: an unaligned u16 load makes the verifier
-                    // merge the OOB path into the pointer (`off=-1`).
-                    let frag_hi = match ptr_at::<u8>(ctx, off + 2) {
-                        // SAFETY: ptr_at verified one byte at off+2 is in bounds.
+                    // Fragment header's own next-header (byte 0) names the
+                    // fragmented datagram's protocol even on a non-initial
+                    // fragment, so a UDP-only budget cannot be evaded with
+                    // fragmentation (RS-CUR-01). One bounds-checked 4-byte
+                    // window yields next-header + fragment offset; per-byte
+                    // ptr_at calls at this offset lose their provable packet
+                    // range (the verifier merges them with the loop's own
+                    // next-header load at `base + off_rel`). `[u8; 4]` has
+                    // align 1, so the copy is unaligned-safe.
+                    let fh = match ptr_at::<[u8; 4]>(ctx, off) {
+                        // SAFETY: ptr_at verified all 4 bytes are in bounds.
                         Ok(p) => unsafe { *p },
                         Err(_) => return (false, false),
                     };
-                    let frag_lo = match ptr_at::<u8>(ctx, off + 3) {
-                        // SAFETY: ptr_at verified one byte at off+3 is in bounds.
-                        Ok(p) => unsafe { *p },
-                        Err(_) => return (false, false),
-                    };
-                    let offset = (u16::from_be_bytes([frag_hi, frag_lo]) >> 3) as usize;
+                    let frag_nh = fh[0];
+                    let offset = (u16::from_be_bytes([fh[2], fh[3]]) >> 3) as usize;
                     if offset != 0 {
                         // Non-initial fragment: no L4 header, and the payload is
                         // never parsed as one. Only the protocol identity is
@@ -215,11 +203,14 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
                         Some(v) if v <= ext_limit => v,
                         _ => return (true, false),
                     };
-                    nh = match ptr_at::<u8>(ctx, base + off_rel) {
-                        // SAFETY: ptr_at verified the next-header byte is in bounds.
-                        Ok(p) => unsafe { *p },
-                        Err(_) => return (false, false),
-                    };
+                    // The Fragment header's next-header field (byte 0 of the
+                    // header, already read from the checked window above) names
+                    // what follows — whether that is the L4 header of an initial
+                    // fragment or more extension headers. Reading the byte at
+                    // off+8 here would be wrong: for an initial fragment that is
+                    // the first byte of the L4 header (a port number), not a
+                    // protocol number. No new packet read is needed.
+                    nh = frag_nh;
                 }
                 0 | 43 | 60 | 135 => {
                     let len = match ptr_at::<u8>(ctx, off + 1) {
