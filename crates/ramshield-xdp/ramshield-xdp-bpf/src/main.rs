@@ -177,6 +177,19 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
                 // reserved, not a length. A non-first fragment carries no TCP
                 // header, so its bytes at the flags position are payload.
                 44 => {
+                    // Read the Fragment header's own next-header FIRST (RS-CUR-01).
+                    // A non-initial fragment still names its protocol there, so a
+                    // UDP-only budget cannot be evaded with fragmentation. The read
+                    // is unconditional and sits in the same block as the fragment
+                    // offset reads on purpose: putting it inside the `offset != 0`
+                    // branch added a verifier state merge between the bounds check
+                    // and the load, which produced `r=0` (no provable packet range)
+                    // and the kernel rejected the program.
+                    let frag_nh = match ptr_at::<u8>(ctx, off) {
+                        // SAFETY: ptr_at verified the next-header byte is in bounds.
+                        Ok(p) => unsafe { *p },
+                        Err(_) => return (false, false),
+                    };
                     // Byte-wise read: an unaligned u16 load makes the verifier
                     // merge the OOB path into the pointer (`off=-1`).
                     let frag_hi = match ptr_at::<u8>(ctx, off + 2) {
@@ -191,17 +204,10 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
                     };
                     let offset = (u16::from_be_bytes([frag_hi, frag_lo]) >> 3) as usize;
                     if offset != 0 {
-                        // Non-initial fragment: the Fragment header's
-                        // next-header still names the protocol of the
-                        // fragmentable part. Charge UDP there so a UDP-only
-                        // budget cannot be evaded with fragmentation
-                        // (RS-CUR-01). Payload is never parsed as L4.
-                        return match ptr_at::<u8>(ctx, off) {
-                            // SAFETY: ptr_at verified the fragment header's
-                            // next-header byte is in bounds.
-                            Ok(p) => (false, (unsafe { *p }) == 17),
-                            Err(_) => (false, false),
-                        };
+                        // Non-initial fragment: no L4 header, and the payload is
+                        // never parsed as one. Only the protocol identity is
+                        // charged to the UDP budget.
+                        return (false, frag_nh == 17);
                     }
                     off_rel = match off_rel.checked_add(8) {
                         Some(v) if v <= ext_limit => v,
