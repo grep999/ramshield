@@ -200,59 +200,23 @@ mod tests {
     fn fingerprint_covers_every_field() {
         let base = decision();
         let intent = Intent::new(&base, "e", 0, 60).unwrap();
-        let mutations: Vec<Decision> = vec![
-            {
-                let mut d = base.clone();
-                d.action.as_mut().unwrap().target = Some(1);
-                d
-            },
-            {
-                let mut d = base.clone();
-                d.action.as_mut().unwrap().effect = 0.5;
-                d
-            },
-            {
-                let mut d = base.clone();
-                d.action.as_mut().unwrap().efficacy = Some(crate::efficacy::Beta::new(2.0, 3.0));
-                d
-            },
-            {
-                let mut d = base.clone();
-                d.action.as_mut().unwrap().collateral = 0.5;
-                d
-            },
-            {
-                let mut d = base.clone();
-                d.action.as_mut().unwrap().churn = 0.5;
-                d
-            },
-            {
-                let mut d = base.clone();
-                d.action.as_mut().unwrap().cost = 0.5;
-                d
-            },
-            {
-                let mut d = base.clone();
-                d.confidence = 0.5;
-                d
-            },
-            {
-                let mut d = base.clone();
-                d.entropy = 0.5;
-                d
-            },
-            {
-                let mut d = base.clone();
-                d.score = 0.5;
-                d
-            },
+        let setters: &[fn(&mut Decision)] = &[
+            |d| d.action.as_mut().unwrap().target = Some(1),
+            |d| d.action.as_mut().unwrap().effect = 0.5,
+            |d| d.action.as_mut().unwrap().efficacy = Some(crate::efficacy::Beta::new(2.0, 3.0)),
+            |d| d.action.as_mut().unwrap().collateral = 0.5,
+            |d| d.action.as_mut().unwrap().churn = 0.5,
+            |d| d.action.as_mut().unwrap().cost = 0.5,
+            |d| d.confidence = 0.5,
+            |d| d.entropy = 0.5,
+            |d| d.score = 0.5,
         ];
-        for m in &mutations {
-            assert!(!intent.matches(m), "mutation must be rejected: {m:?}");
-        }
-        // Materially different decisions must not share a decision_id.
-        for m in &mutations {
-            let other = Intent::new(m, "e", 0, 60).unwrap();
+        for set in setters {
+            let mut m = base.clone();
+            set(&mut m);
+            assert!(!intent.matches(&m), "mutation must be rejected: {m:?}");
+            // Materially different decisions must not share a decision_id.
+            let other = Intent::new(&m, "e", 0, 60).unwrap();
             assert_ne!(intent.decision_id, other.decision_id);
         }
         // An absent target must not collide with a max-index target: both
