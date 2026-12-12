@@ -9,7 +9,8 @@ impl EnforcementService {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
-        self.store
+        let snapshots: Vec<CidrSnapshot> = self
+            .store
             .active_cidrs
             .iter()
             .map(|e| *e.key())
@@ -20,7 +21,17 @@ impl EnforcementService {
                     .get(&network)
                     .map(|&deadline| unix_ns_from_instant(deadline, now_unix_ns)),
             })
-            .collect()
+            .collect();
+        // N3: the ceiling counter and the active set must agree at this cold
+        // boundary. A panic between reserve's CAS and the map insert aborts the
+        // process (panic=abort) and replay rebuilds both, so this only catches a
+        // logic regression — but a silent drift would otherwise never surface.
+        debug_assert_eq!(
+            self.store.active_cidrs_len.load(Ordering::Relaxed),
+            snapshots.len(),
+            "active_cidrs_len drifted from active_cidrs set size"
+        );
+        snapshots
     }
 
     pub fn remove_restored_cidr(&mut self, network: IpNetwork) {

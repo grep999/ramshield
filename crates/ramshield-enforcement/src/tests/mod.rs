@@ -1640,6 +1640,90 @@ async fn cidr_block_at_ceiling_is_rejected() {
     );
 }
 
+/// F-05: a CIDR slot reserved before journaling must be released when the WAL
+/// append fails, so the ceiling counter can never drift above the durable log
+/// (a reservation that outlives its WAL record would silently consume capacity).
+///
+/// F-05/F2: a CIDR slot reserved before journaling is retained when the WAL
+/// append fails AFTER the record became durable (segment-rotation failure:
+/// the record is written and synced before `create_segment` errors). Rolling
+/// back then would delete store state the durable log describes — the exact
+/// F-05 divergence class. `append_wal_reserving` keeps the reservation on a
+/// poisoned WAL; replay rebuilds the store on reopen either way.
+///
+/// Scope note: this does NOT reproduce the original concurrent-admission race —
+/// that window is closed at the design level by the exclusive
+/// `CheckpointShared::barrier` serializing enforcers, so a single-task test
+/// cannot reach it. What is testable: the keep-on-durable-failure arm.
+#[tokio::test]
+async fn cidr_reservation_kept_when_wal_rotation_fails_after_durable() {
+    let dir = std::env::temp_dir().join(format!("rs_enf_f05_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = svc_with_tiny_wal(&dir);
+    // Fill to MAX-2 so cmd-1's reservation commits into MAX-1 and cmd-2's
+    // reservation consumes the LAST slot.
+    for i in 0..ramshield_storage::Store::MAX_ACTIVE_CIDRS - 2 {
+        let ip = IpAddr::from([10, (i >> 8) as u8, i as u8, 0]);
+        s.store.insert_active_cidr(IpNetwork::new(ip, 24).unwrap());
+    }
+    assert_eq!(
+        s.store
+            .active_cidrs_len
+            .load(std::sync::atomic::Ordering::Relaxed),
+        ramshield_storage::Store::MAX_ACTIVE_CIDRS - 2,
+        "test precondition: two CIDR slots free"
+    );
+    // First append succeeds and rotates past segment 0; poison the NEXT
+    // rotation target so the CIDR block's append fails durably-first.
+    let net1 = IpNetwork::new("192.0.2.0".parse().unwrap(), 24).unwrap();
+    let cmd1 = EnforceCommand {
+        cidr: Some(net1),
+        ..block_cmd(net1.addr(), 60)
+    };
+    s.enforce(cmd1).await.unwrap();
+    // A successful CIDR block must keep its slot: the guard commit must have
+    // landed (a missing commit rolls back at exit and leaves MAX-2).
+    assert_eq!(
+        s.store
+            .active_cidrs_len
+            .load(std::sync::atomic::Ordering::Relaxed),
+        ramshield_storage::Store::MAX_ACTIVE_CIDRS - 1,
+        "a successful CIDR block commits its reserved slot"
+    );
+    assert!(
+        s.store.active_cidrs.contains_key(&net1),
+        "a committed CIDR stays active"
+    );
+    let next_seg = next_segment_path(&dir);
+    std::fs::create_dir_all(&next_seg).unwrap();
+    let net = IpNetwork::new("198.51.100.0".parse().unwrap(), 24).unwrap();
+    let cmd = EnforceCommand {
+        cidr: Some(net),
+        ..block_cmd(net.addr(), 60)
+    };
+    assert!(
+        s.enforce(cmd).await.is_err(),
+        "the WAL append failure must fail the command"
+    );
+    // F2: the record was written and synced before `create_segment` errored, so
+    // it is durable. The reservation must be KEPT — rolling it back would delete
+    // store state the durable log describes (the F-05 divergence we are fixing).
+    assert_eq!(
+        s.store
+            .active_cidrs_len
+            .load(std::sync::atomic::Ordering::Relaxed),
+        ramshield_storage::Store::MAX_ACTIVE_CIDRS,
+        "a durable WAL record must keep its reserved CIDR slot"
+    );
+    assert!(
+        s.store.active_cidrs.contains_key(&net),
+        "the durably-journalled CIDR stays in the active set"
+    );
+    std::fs::remove_dir_all(&next_seg).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// F-01: refreshing an already-active CIDR at a full table must be accepted —
 /// it occupies an existing slot, so no new admission is needed (mirrors the IP
 /// path's RS-AUD-006 refresh-at-capacity behaviour).

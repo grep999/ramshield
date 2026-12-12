@@ -103,6 +103,29 @@ pub(crate) fn ip_projection_evicted(is_cidr: bool, live_ips: usize) -> bool {
     !is_cidr && live_ips >= crate::xdp::blocklist_capacity()
 }
 
+/// F-05: a CIDR slot reserved before journaling. If the WAL append fails the
+/// slot is released so the ceiling can never admit more than the durable log
+/// describes; `commit()` disarms the rollback once the record is durable.
+struct CidrSlotGuard {
+    store: std::sync::Arc<ramshield_storage::Store>,
+    cidr: Option<IpNetwork>,
+}
+impl CidrSlotGuard {
+    fn commit(&mut self) {
+        self.cidr = None;
+    }
+}
+impl Drop for CidrSlotGuard {
+    fn drop(&mut self) {
+        if let Some(cidr) = self.cidr.take() {
+            self.store.remove_active_cidr(&cidr);
+            // N5: make the rollback observable. Without this a WAL-failure slot
+            // release is indistinguishable from a normal unblock in the logs.
+            trace!(cidr = ?cidr, "F-05: rolled back uncommitted active-CIDR reservation");
+        }
+    }
+}
+
 impl EnforcementService {
     pub(crate) fn remember_result(&mut self, result: &EnforceResult) {
         if self
@@ -122,6 +145,32 @@ impl EnforcementService {
     /// Execute one command. Order: WAL append → storage mutation → local/XDP
     /// indexes. A failed storage mutation must not leave a phantom block; a
     /// failed WAL append aborts before any state change (durable-first).
+    /// F-02/N3: WAL append that keeps the F-05 reservation on an ambiguous
+    /// failure. A poisoned WAL's `Err` can follow a durable write (rotation
+    /// fsync failure after `durable_lsn` advanced); rolling back then deletes
+    /// store state that replay will resurrect on reopen. Keeping the slot is
+    /// the safe arm: a poisoned WAL requires reopen anyway, and replay rebuilds
+    /// the store from the durable log either way. A non-poisoned `Err` is a
+    /// pre-write rejection (record too large, LSN exhausted) — nothing durable,
+    /// so the guard's rollback is correct.
+    fn append_wal_reserving(
+        &mut self,
+        cmd: &EnforceCommand,
+        slot: &mut Option<CidrSlotGuard>,
+    ) -> Result<Option<u64>, EnforcementError> {
+        match self.append_wal(cmd) {
+            Ok(lsn) => Ok(lsn),
+            Err(e) => {
+                if self.wal.as_ref().is_some_and(|w| w.is_poisoned())
+                    && let Some(s) = slot.as_mut()
+                {
+                    s.commit();
+                }
+                Err(e)
+            }
+        }
+    }
+
     fn append_wal(&mut self, cmd: &EnforceCommand) -> Result<Option<u64>, EnforcementError> {
         let wal_lsn = if let Some(ref wal) = self.wal {
             let now_ns = ramshield_types::unix_now_ns();
@@ -517,27 +566,6 @@ impl EnforcementService {
         // be ignored after the WAL append (which would leave a durable CIDR
         // record with no authoritative store state — reconcile/checkpoint then
         // diverge from the dataplane).
-        // F-01: an already-active CIDR is refreshed in place (idempotent insert,
-        // no new slot), so only a NEW CIDR needs the capacity reject — mirroring
-        // the IP path above.
-        // F-05: use if-let instead of `cmd.cidr.as_ref().unwrap()` (the repo's
-        // no-unwrap gate flags the guarded unwrap). Behaviour is identical:
-        // only evaluate the capacity preflight when this is a CIDR command that
-        // is not already active.
-        if !skip_capacity_preflight
-            && let Some(cidr) = cmd.cidr.as_ref()
-            && !self.store.active_cidrs.contains_key(cidr)
-            && self
-                .store
-                .active_cidrs_len
-                .load(std::sync::atomic::Ordering::Relaxed)
-                >= ramshield_storage::Store::MAX_ACTIVE_CIDRS
-        {
-            trace!(cidr = ?cmd.cidr, "enforce rejected: active CIDR table full");
-            return Err(EnforcementError::Storage(
-                "active CIDR table full; block not journalled".into(),
-            ));
-        }
 
         // Checkpoint barrier: serialize [WAL append + store mutation] against
         // the checkpoint loop's [begin_checkpoint + store capture]. Without it
@@ -552,7 +580,56 @@ impl EnforcementService {
             None => None,
         };
 
-        // Step 1: commit intent to WAL (durable) — before any state change.
+        // F-05: reserve the CIDR slot with the atomic CAS BEFORE the WAL append,
+        // so admission and journaling are one unit. Reserving after the append
+        // (the old path) could leave a durable CIDR record with no store state:
+        // a concurrent insert that consumed the last slot made the post-append
+        // `insert_active_cidr` fail, and the old relaxed preflight could not stop
+        // it. The exclusive checkpoint barrier (CheckpointShared::barrier,
+        // TokioMutex<()>) serializes enforcers against each other and against
+        // checkpoint capture; the store CAS additionally covers non-barrier
+        // inserters (boot-time restore) so the ceiling holds without them.
+        // Declaration order matters: `cidr_slot` drops BEFORE `_ckpt_guard` at
+        // function exit, so a rollback always happens under the barrier and a
+        // checkpoint never captures the phantom slot. This also closes the
+        // re-admit race (N4): while the barrier is held, no other enforcer can
+        // commit the same CIDR, so our Drop cannot delete a live re-admission.
+        // N1: a CIDR command must never bypass the capacity preflight — the
+        // bypass arms are mesh-only and mesh commands carry cidr: None. If that
+        // ever changes, admission would skip reservation and re-open the F-05
+        // divergence; catch it in debug builds instead of silently regressing.
+        // ponytail: guard is kept (not inlined explicit rollback) because mesh
+        // provenance path has multiple early returns between reserve and commit.
+        debug_assert!(
+            cmd.cidr.is_none() || !skip_capacity_preflight,
+            "CIDR command bypassed capacity preflight (F-05 divergence risk)"
+        );
+        let mut cidr_slot: Option<CidrSlotGuard> = None;
+        if !skip_capacity_preflight && let Some(cidr) = cmd.cidr {
+            // F1: arm the rollback ONLY when this call created the entry.
+            // `AlreadyActive` allocates nothing, so arming it would let a later
+            // WAL failure delete another enforcer's committed block.
+            match self.store.reserve_active_cidr(cidr) {
+                CidrReservation::Full => {
+                    trace!(cidr = ?cmd.cidr, "enforce rejected: active CIDR table full");
+                    return Err(EnforcementError::Storage(
+                        "active CIDR table full; block not journalled".into(),
+                    ));
+                }
+                CidrReservation::Reserved => {
+                    cidr_slot = Some(CidrSlotGuard {
+                        store: self.store.clone(),
+                        cidr: Some(cidr),
+                    });
+                }
+                CidrReservation::AlreadyActive => {}
+            }
+        }
+
+        // Step 1: commit intent to WAL (durable) — before any state change
+        // except the F-05 CIDR slot reservation above (CidrSlotGuard::drop
+        // rolls it back on WAL failure, so the store never keeps a slot the
+        // log does not describe).
         // A mesh mutation is persisted with its original CRDT dot so recovery
         // can rebuild the CRDT from the log; a second, provenance-free record
         // is never written for it.
@@ -574,10 +651,10 @@ impl EnforcementService {
             // applied), so only the projection is repaired here.
             None if wal_durability == WalDurability::AlreadyDurable => None,
             None if local_mesh_provenance => None,
-            None => self.append_wal(&cmd)?,
+            None => self.append_wal_reserving(&cmd, &mut cidr_slot)?,
         };
         #[cfg(not(feature = "mesh"))]
-        let wal_lsn = self.append_wal(&cmd)?;
+        let wal_lsn = self.append_wal_reserving(&cmd, &mut cidr_slot)?;
 
         // F-001: an incoming mesh mutation must be durable before any CRDT
         // merge. append_mesh_wal returns Ok(None) when WAL is disabled —
@@ -586,6 +663,13 @@ impl EnforcementService {
             return Err(EnforcementError::Wal(
                 "mesh mutation requires WAL enabled".into(),
             ));
+        }
+
+        // The record is durable from here on: keep the reserved slot on every arm
+        // (including a later store error, where reconcile/replay owns repair).
+        // Only a WAL failure above rolls it back.
+        if let Some(slot) = cidr_slot.as_mut() {
+            slot.commit();
         }
 
         // Local mesh provenance: persist the CRDT mutation to the WAL before

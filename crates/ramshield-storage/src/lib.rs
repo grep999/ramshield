@@ -159,6 +159,20 @@ pub struct Store {
 /// startup (not fixed), so no key-recovery attack on the seed.
 type DashSet<T> = DashMap<T, (), ahash::RandomState>;
 
+// ponytail: `active_cidrs_len` exists only for the lock-free ceiling CAS —
+// reading `active_cidrs.len()` inside `entry()` would deadlock on shard locks.
+// Treat `active_cidrs` as replay truth; rebuild the counter from set len at
+// startup/reconcile before consolidating further.
+
+/// Outcome of `Store::reserve_active_cidr`. `Reserved` means this call created
+/// the entry; `AlreadyActive` means it was present and nothing was allocated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CidrReservation {
+    Reserved,
+    AlreadyActive,
+    Full,
+}
+
 impl Store {
     /// Admission counter for the subnet aggregate table.
     pub fn subnet_table_counter(&self) -> &AtomicUsize {
@@ -169,9 +183,17 @@ impl Store {
     /// (and counts the refusal) when the table is full — the caller keeps
     /// enforcing other prefixes; a full table is surfaced, not silent.
     pub fn insert_active_cidr(&self, network: IpNetwork) -> bool {
+        !matches!(self.reserve_active_cidr(network), CidrReservation::Full)
+    }
+
+    /// Reserve a NEW CIDR slot, distinguishing "I created it" from "it was
+    /// already active". A caller that arms a rollback on WAL failure must only
+    /// do so for `Reserved` — rolling back an `AlreadyActive` entry would delete
+    /// another owner's committed block (F-05/F1).
+    pub fn reserve_active_cidr(&self, network: IpNetwork) -> CidrReservation {
         use dashmap::mapref::entry::Entry;
         match self.active_cidrs.entry(network) {
-            Entry::Occupied(_) => true,
+            Entry::Occupied(_) => CidrReservation::AlreadyActive,
             Entry::Vacant(v) => {
                 if self
                     .active_cidrs_len
@@ -184,10 +206,10 @@ impl Store {
                 {
                     self.active_cidrs_ceiling_hits
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    return false;
+                    return CidrReservation::Full;
                 }
                 v.insert(());
-                true
+                CidrReservation::Reserved
             }
         }
     }

@@ -12,7 +12,7 @@ use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use anyhow::Result;
 use ramshield_metrics::Metrics;
 use ramshield_storage::{
-    BlockState, IpRecord, Store, Value,
+    BlockState, CidrReservation, IpRecord, Store, Value,
     checkpoint_shared::{CheckpointShared, CidrSnapshot, SharedState},
     wal::{Wal, WalEntry},
 };
