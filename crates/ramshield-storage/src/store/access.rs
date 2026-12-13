@@ -67,14 +67,16 @@ impl Store {
                 // is still held. A reinsertion for this IP must wait, so it
                 // cannot be indexed before this removal's index cleanup.
                 self.update_subnet_index(*key, subnet_key_u128(*key), true);
-                Some(o.remove().value)
+                let value = o.remove().value;
+                self.entry_count.fetch_sub(1, Ordering::Relaxed); // PERF-02
+                Some(value)
             }
             dashmap::Entry::Vacant(_) => None,
         }
     }
 
     pub fn len(&self) -> usize {
-        self.inner.len()
+        self.entry_count.load(Ordering::Relaxed)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -91,7 +93,7 @@ impl Store {
 
     /// Returns aggregate store statistics for dashboard / CLI.
     pub fn get_stats(&self) -> StoreStats {
-        let ips_tracked = self.inner.len();
+        let ips_tracked = self.entry_count.load(Ordering::Relaxed);
         // ponytail: O(1) via atomic counter — no O(store) scan.
         let blocked = self.blocked_count.load(Ordering::Relaxed);
         let ram_bytes = self.ram_bytes.load(Ordering::Relaxed);

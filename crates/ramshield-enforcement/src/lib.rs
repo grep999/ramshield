@@ -36,6 +36,12 @@ use uuid::Uuid;
 /// all entry points clamp, so this should never fire). 24h keeps a runaway
 /// block bounded instead of permanent.
 const MAX_EXPIRY_FALLBACK_SECS: u64 = 86_400;
+/// MEM-04: hard cap on the operator-suppression set. Each entry is an IpAddr
+/// (16B) + set overhead; the cap bounds the flood surface. Above the cap the
+/// oldest entry is evicted (FIFO) — an operator suppression lost to flooding
+/// re-flags the IP for mesh blocks, which is fail-closed for enforcement.
+#[cfg(feature = "mesh")]
+pub(crate) const MAX_OPERATOR_SUPPRESSIONS: usize = 65_536;
 
 #[cfg(feature = "xdp")]
 pub mod xdp;

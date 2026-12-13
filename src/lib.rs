@@ -37,7 +37,7 @@ pub use ramshield_metrics::{
 };
 pub use ramshield_storage::Store;
 pub use ramshield_types::{
-    BlockDecision, BlockReason, ConnectionEvent, EnforceAction, EnforceCommand, EnforceResult,
+    BlockReason, ConnectionEvent, EnforceAction, EnforceCommand, EnforceResult,
 };
 
 /// Format a Unix timestamp (seconds since epoch) as RFC 3339 UTC.

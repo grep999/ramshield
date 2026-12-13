@@ -163,6 +163,9 @@ pub struct DetectionEngine {
     /// Serializes capacity check/evict/insert so concurrent detector paths
     /// cannot exceed PENDING_MITIGATION_CAP between a len() check and insert.
     pending_mitigation_lock: std::sync::Mutex<()>,
+    /// MEM-03: clock gate for the pending-mitigation sweep (ns of the last
+    /// sweep). Keeps the O(n) retain off the flush path except once per 30s.
+    last_mitigation_sweep: std::sync::atomic::AtomicU64,
     /// Captured at engine startup: whether the forecasting worker will run.
     /// Remains fixed for the engine's lifetime; does not follow hot config
     /// reloads unless the worker is restarted accordingly.
@@ -267,6 +270,7 @@ impl DetectionEngine {
                 32,
             ),
             pending_mitigation_lock: std::sync::Mutex::new(()),
+            last_mitigation_sweep: std::sync::atomic::AtomicU64::new(0),
             forecasting_worker_enabled,
         })
     }

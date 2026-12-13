@@ -249,6 +249,13 @@ impl EnforcementService {
                 }
             }
             if self.shutdown.load(Ordering::Acquire) {
+                // CONC-003: close the queue BEFORE draining. Without close, a
+                // sender clone held by a producer can push a command into the
+                // window between the last try_recv() returning Empty and the
+                // break — the command is accepted upstream but never enforced.
+                // After close(), no new send can succeed, so the drain below
+                // sees a final, stable queue.
+                command_rx.close();
                 // F-027: drain commands already accepted before exiting.
                 while let Ok(cmd) = command_rx.try_recv() {
                     if let Err(e) = self.enforce(cmd).await {

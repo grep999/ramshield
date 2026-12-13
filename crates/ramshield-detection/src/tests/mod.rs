@@ -2142,3 +2142,21 @@ fn subsecond_flushes_accumulate_nonoverlapping_intervals() {
 }
 
 mod macro_replay;
+
+/// MEM-03: the pending-mitigation sweep must remove entries past the max
+/// cooldown (dead weight) while keeping fresh ones. Gated to once per sweep
+/// interval — a second call inside the window is a no-op.
+#[test]
+fn mem03_pending_mitigations_sweep_removes_dead_entries() {
+    let eng = engine();
+    let ip: IpAddr = "10.10.0.1".parse().unwrap();
+    let key = (ip, BlockReason::HighRps);
+    let t0 = 1_000_000_000u64;
+    assert!(eng.admit_mitigation(key, 0, t0));
+    // fresh: survives
+    eng.sweep_expired_mitigations(t0 + 1_000_000_000);
+    assert_eq!(eng.pending_mitigations_len(), 1);
+    // past max cooldown (30s): swept
+    eng.sweep_expired_mitigations(t0 + 31_000_000_000);
+    assert_eq!(eng.pending_mitigations_len(), 0);
+}

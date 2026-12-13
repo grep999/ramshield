@@ -65,6 +65,7 @@ impl Store {
                 // concurrent reinsertion cannot be erased by this removal.
                 self.update_subnet_index(*key, subnet_key_u128(*key), true);
                 e.remove_entry();
+                self.entry_count.fetch_sub(1, Ordering::Relaxed); // PERF-02
             }
         }
     }
@@ -113,6 +114,7 @@ impl Store {
                 self.total_evictions.fetch_add(1, Ordering::Relaxed);
                 self.update_subnet_index(key, subnet_key_u128(key), true);
                 e.remove_entry();
+                self.entry_count.fetch_sub(1, Ordering::Relaxed); // PERF-02
             }
         }
         before.saturating_sub(self.inner.len())

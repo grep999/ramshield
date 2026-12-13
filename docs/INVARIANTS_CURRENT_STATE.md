@@ -1,5 +1,8 @@
 # Invariants — Current-State Register
 
+> **2026-12-13 sync (HEAD `eec33f94`):** Dispositions below reference pre-phase-0 HEADs. CF-08 now FIXED in-tree (boot waits for first reconcile before pipeline_ready; stale counter still surfaces failure). CF-01/CF-04/CF-05/F-02/CF-09 unchanged by the phase-0 patch set. F55 (CF-05 forgeable origin) remains an owner protocol decision; N3/N4 fixed; see OPEN_FINDINGS.md.
+
+
 **Repository:** `grep999/ramshield`  
 **Current baseline:** `master` — `ab5c3a82` (full SHA via `git rev-parse HEAD`; last CI-green commit at time of writing)  
 

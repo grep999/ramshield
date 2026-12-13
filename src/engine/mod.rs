@@ -95,14 +95,6 @@ impl Engine {
         }
     }
 
-    #[deprecated(
-        since = "0.2.0",
-        note = "no-op stub; use start_async() instead to actually boot the pipeline"
-    )]
-    pub fn start(&self) {
-        info!("Engine::start: sync stub — call start_async to actually boot");
-    }
-
     /// Boot the full pipeline: store, detection, forecasting, IPC server.
     pub fn start_async(self: Arc<Self>) -> std::io::Result<std::thread::JoinHandle<()>> {
         let _cfg = self.config.load();
@@ -441,14 +433,6 @@ impl Engine {
             stats.ram_bytes,
             stats.ram_limit_mb,
         )
-    }
-
-    /// Send a manual mitigation command from the dashboard console.
-    /// Uses try_send to avoid blocking on a full enforcement channel.
-    pub fn send_mitigation(&self, cmd: EnforceCommand) -> Result<(), String> {
-        self.enforcement_tx
-            .try_send(cmd)
-            .map_err(|e| format!("enforcement channel full or closed: {}", e))
     }
 
     /// F1/F2: returns the startup-cached channel capacity. Immutable after boot

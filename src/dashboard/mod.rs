@@ -1027,6 +1027,88 @@ mod tests {
         );
     }
 
+    /// ARCH-01 acceptance: the config authority split is REAL. Forecasting
+    /// fields are now read live through ConfigHandle, so a dashboard patch
+    /// changing `forecasting.min_entropy` must be accepted (200) and must
+    /// reach the live config store. Restart-only dashboard fields must still
+    /// be rejected with 400 — the acceptance condition from the roadmap.
+    #[tokio::test]
+    async fn arch01_forecasting_patch_live_dashboard_rejects_restart_only_fields() {
+        let state = test_app_state();
+        // The config patch route requires a session when require_auth_for_config
+        // is set (the default). This test is about the field-authority split, so
+        // run the handler without the session gate.
+        {
+            let mut cfg = state.engine.config.load().as_ref().clone();
+            cfg.dashboard.require_auth_for_config = false;
+            state.engine.config.store(Arc::new(cfg));
+        }
+        let app = Router::new()
+            .route("/api/config", post(api_set_config))
+            .with_state(state.clone());
+        let app2 = app.clone();
+
+        // (1) forecasting field patch — accepted, applied live.
+        // (ForecastingConfig has no serde defaults: send the whole section
+        // with one field changed, as the real UI does.)
+        let mut forecasting = state.engine.config.load().forecasting.clone();
+        forecasting.min_entropy = 1.5;
+        let patch = serde_json::json!({
+            "forecasting": serde_json::to_value(&forecasting).unwrap()
+        });
+        let response = app
+            .oneshot(
+                Request::post("/api/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&patch).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "live forecasting patch must be accepted"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 100_000)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            json["ok"].as_bool().unwrap_or(false),
+            "ok flag must be true"
+        );
+        // live config store holds the new value (ConfigHandle reads it next tick)
+        assert_eq!(
+            state.engine.config.load().forecasting.min_entropy,
+            1.5,
+            "patched forecasting field must reach the live config handle"
+        );
+
+        // (2) restart-only dashboard field — rejected with 400
+        let mut dashboard = state.engine.config.load().dashboard.clone();
+        dashboard.session_ttl_secs = 777;
+        let restart_patch = serde_json::json!({
+            "dashboard": serde_json::to_value(&dashboard).unwrap()
+        });
+        let response = app2
+            .oneshot(
+                Request::post("/api/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&restart_patch).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "restart-only dashboard field must be rejected"
+        );
+        // and the live config must NOT have been mutated by the rejected patch
+        assert_ne!(state.engine.config.load().dashboard.session_ttl_secs, 777);
+    }
+
     /// F1 regression: cross-origin POST /api/config (Origin header pointing
     /// at a hostile site) must be rejected — this is the CSRF guard.
     #[tokio::test]

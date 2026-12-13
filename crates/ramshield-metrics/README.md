@@ -77,7 +77,7 @@ pub struct BatchRecord {
 
 ### BlockRecord
 
-Recorded by the detection, forecasting and IPC paths when they issue a
+Recorded by the detection, enforcement, forecasting and IPC paths when they issue a
 block. The enforcement service does **not** write the block log — it counts
 with `inc_blocks()` and `inc_xdp_apply_failures()`.
 
@@ -86,7 +86,7 @@ pub struct BlockRecord {
     pub ts_ms: u64,
     pub ip: String,
     pub reason: String,    // a BlockReason::as_str() token
-    pub module: String,    // "detection" | "forecasting" | "ipc"
+    pub module: String,    // "detection" | "enforcement" | "forecasting" | "ipc"
 }
 ```
 
@@ -98,7 +98,8 @@ writes `subnet_batch`, which is not one of those tokens:
 `l7_high_rps`, `l7_cost`, `http2_stream_abuse`.
 
 The `module` is the subsystem that issued the block: `detection` (the flush,
-mitigation and subnet-scan paths), `forecasting` or `ipc`.
+mitigation and subnet-scan paths), `enforcement` (apply-path blocks from mesh
+recovery or local commands), `forecasting` or `ipc`.
 
 ### Dashboard snapshot
 

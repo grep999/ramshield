@@ -46,8 +46,6 @@ fn engine_start_then_snapshot_default_state() {
         Arc::new(Store::new(16)),
         Arc::new(Metrics::new()),
     );
-    #[allow(deprecated)]
-    engine.start();
     engine.mark_pipeline_ready_for_test();
     let snap = engine.dashboard_snapshot();
     assert!(snap.is_healthy);
@@ -63,8 +61,6 @@ fn engine_module_stats_have_four_canonical_rows() {
         Arc::new(Store::new(16)),
         Arc::new(Metrics::new()),
     );
-    #[allow(deprecated)]
-    engine.start();
     let stats = engine.get_module_stats();
     assert_eq!(stats.len(), 7);
     let labels: Vec<&str> = stats.iter().map(|m| m.label.as_str()).collect();

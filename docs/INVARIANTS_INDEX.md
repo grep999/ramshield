@@ -2,6 +2,8 @@
 
 **Baseline:** current `master` at `0975ed1bb386087c90ad2c382ee36b36e486e6e6`
 
+> **2026-12-13 sync (HEAD `eec33f94`, branch `fix/audit-phase0-patches`):** Baseline bumped; per-doc revalidation notes above still reference their original HEADs and remain historical. Phase-0 remediation patches (RS-A8-01, CONC-001/002, MEM-01/02, ARCH-01/02, CF-08, N3/N4, T1/T2/T9, PERF-05) landed on top; module invariant texts were not rewritten.
+
 > **2026-12-11 F-06 revalidation (cycle 6, HEAD `02368628`):** Index baseline mechanically bumped to HEAD `02368628` cycle 1; per-doc revalidation notes now present in 20 module/runtime docs (cycles 2-5), remaining 5 docs (CLI/DOCTOR/register/root + this index) tracked in `docs/RUNBOOK_AUDIT76_2026-12-11.md`. Index itself asserts no implementation proof.
 
 > **2026-12-11 audit address (76/100, baseline 965c79ee):** The 2026-12-06 applicability baseline 99698326 above is historical. Current HEAD is 0975ed1bb386087c90ad2c382ee36b36e486e6e6 on branch `mesh/audit-016-034-remediation`; F-06 per-doc revalidation against this HEAD is UNVERIFIED and tracked in `docs/RUNBOOK_AUDIT76_2026-12-11.md`. Do not read the note above as revalidation evidence.

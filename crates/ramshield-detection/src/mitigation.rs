@@ -118,6 +118,39 @@ impl DetectionEngine {
         true
     }
 
+    /// MEM-03: the pending-mitigation map is a cooldown cache. An entry older
+    /// than the longest possible cooldown (permanent blocks use 30s; TTL
+    /// blocks use ttl/2) can never suppress again, so it is dead weight kept
+    /// only until the admission cap evicts it. Sweep it on the flush cadence.
+    ///
+    /// Cost control: the sweep is a full-map retain, so it runs at most once
+    /// per SWEEP_INTERVAL_NS (ponytail: 30s clock gate on an atomic; a
+    /// shard-by-shard incremental sweep if the map ever stays near the cap).
+    pub(crate) fn sweep_expired_mitigations(&self, now: u64) {
+        const SWEEP_INTERVAL_NS: u64 = 30_000_000_000;
+        const MAX_COOLDOWN_NS: u64 = 30_000_000_000;
+        let last = self.last_mitigation_sweep.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < SWEEP_INTERVAL_NS
+            || self
+                .last_mitigation_sweep
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        let _guard = self
+            .pending_mitigation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = self.pending_mitigations.len();
+        self.pending_mitigations
+            .retain(|_, seen| now.saturating_sub(*seen) < MAX_COOLDOWN_NS);
+        let swept = before.saturating_sub(self.pending_mitigations.len());
+        if swept > 0 {
+            tracing::debug!(swept, "pending mitigation entries swept");
+        }
+    }
+
     /// Undo an admission whose command never reached the enforcement queue.
     pub(crate) fn retreat_mitigation(&self, key: (IpAddr, BlockReason)) {
         let _guard = self

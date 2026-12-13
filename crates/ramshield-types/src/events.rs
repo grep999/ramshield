@@ -1,4 +1,3 @@
-use crate::ip_network::IpNetwork;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
@@ -72,13 +71,4 @@ pub struct ConnectionEvent {
     /// contract and keeps existing producers wire-compatible.
     #[serde(default)]
     pub l7: Option<L7Metadata>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BlockDecision {
-    pub ip: IpAddr,
-    pub reason: crate::error::BlockReason,
-    pub ttl_secs: Option<u64>,
-    /// Batch subnet that triggered the block (IPv4 /24 or IPv6 /64).
-    pub batch_subnet: Option<IpNetwork>,
 }

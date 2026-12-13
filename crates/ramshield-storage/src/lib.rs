@@ -138,6 +138,10 @@ pub struct Store {
     /// replay calls insert() with a Blocked state (it does). add scan at boot
     /// if needed.
     blocked_count: Arc<AtomicU64>,
+    /// PERF-02: O(1) entry count for dashboard/metrics readers. `DashMap::len`
+    /// walks every shard while taking read locks; this counter is updated at
+    /// the same points that mutate `inner` (insert / remove / evict).
+    pub(crate) entry_count: Arc<AtomicUsize>,
     pub traffic: Arc<TrafficCounters>,
     pub total_inserts: Arc<AtomicU64>,
     pub total_evictions: Arc<AtomicU64>,
@@ -272,6 +276,7 @@ impl Store {
             )),
             ram_bytes: Arc::new(AtomicUsize::new(0)),
             blocked_count: Arc::new(AtomicU64::new(0)),
+            entry_count: Arc::new(AtomicUsize::new(0)),
             traffic: Arc::new(TrafficCounters::new()),
             total_inserts: Arc::new(AtomicU64::new(0)),
             total_evictions: Arc::new(AtomicU64::new(0)),

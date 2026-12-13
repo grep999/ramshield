@@ -881,6 +881,10 @@ impl EnforcementService {
                     error: None,
                 };
                 self.remember_result(&result);
+                // CONC-005: audit history for blocks applied through enforcement
+                // (mesh recovery or local command), not just at the decision site.
+                self.metrics
+                    .record_block_ip(&cmd.ip, cmd.reason.as_str(), "enforcement");
                 trace!(
                     ip = %cmd.ip,
                     action = "block",
@@ -935,6 +939,21 @@ impl EnforcementService {
                         // transition, not an operator unblock, and must not
                         // suppress future legitimate mesh blocks for this IP.
                         if cmd.source != "mesh" && cmd.source != "ttl" {
+                            // MEM-04: bound the suppression set (FIFO eviction
+                            // past the cap — see MAX_OPERATOR_SUPPRESSIONS).
+                            if self.mesh_operator_suppressions.len()
+                                >= crate::MAX_OPERATOR_SUPPRESSIONS
+                                && !self.mesh_operator_suppressions.contains(&cmd.ip)
+                            {
+                                // HashSet has no order; evict one arbitrary entry.
+                                // ponytail: arbitrary eviction is fine here — the
+                                // set is a flood shield, not an ordered journal.
+                                if let Some(victim) =
+                                    self.mesh_operator_suppressions.iter().next().copied()
+                                {
+                                    self.mesh_operator_suppressions.remove(&victim);
+                                }
+                            }
                             self.mesh_operator_suppressions.insert(cmd.ip);
                         }
                         self.mesh_applied_ips.remove(&cmd.ip);

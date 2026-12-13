@@ -163,6 +163,7 @@ impl Store {
                 // remove landing in that window would decrement a counter
                 // that is still zero - the same defect F-9 removed from
                 // `block_ip`, one function over.
+                self.entry_count.fetch_add(1, Ordering::Relaxed); // PERF-02
                 let entry = v.insert_entry(new_entry);
                 self.sync_blocked_index(key, false, new_blocked);
                 if new_has_ttl {
@@ -305,6 +306,7 @@ impl Store {
                 // that is still zero - a u64 underflow - and leave the
                 // index holding a key whose record is clean.
                 // `insert_entry` keeps the lock until the guard is dropped.
+                self.entry_count.fetch_add(1, Ordering::Relaxed); // PERF-02
                 let entry = v.insert_entry(Entry {
                     value: Value::IpRecord(fallback),
                     expires_at: None,
@@ -466,6 +468,7 @@ impl Store {
                 // published would be invisible to every reader that asks
                 // the index.
                 let new_blocked = rec.block_state != BlockState::Clean;
+                self.entry_count.fetch_add(1, Ordering::Relaxed); // PERF-02
                 let entry = v.insert_entry(Entry {
                     value: Value::IpRecord(rec),
                     expires_at: None,
@@ -609,6 +612,7 @@ impl Store {
                         Err(observed) => current = observed,
                     }
                 }
+                self.entry_count.fetch_add(1, Ordering::Relaxed); // PERF-02
                 let _entry = v.insert(Entry {
                     value: Value::IpRecord(rec),
                     expires_at: None,

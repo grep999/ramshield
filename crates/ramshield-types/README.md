@@ -84,20 +84,6 @@ pub struct L7Metadata {
 and `#[default]`, so an unknown method or version round-trips as `Other`
 rather than failing.
 
-### BlockDecision - what the detection side decided
-
-```rust
-pub struct BlockDecision {
-    pub ip: IpAddr,
-    pub reason: BlockReason,
-    pub ttl_secs: Option<u64>,
-    pub batch_subnet: Option<IpNetwork>,
-}
-```
-
-`batch_subnet` names the batch that triggered the block: an IPv4 /24 or
-an IPv6 /64.
-
 ### EnforceCommand - the decision payload
 
 ```rust

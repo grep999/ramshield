@@ -7,9 +7,29 @@ ignore = []
 confidence-threshold = 0.93
 allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
 [bans]
-multiple-versions = "warn"
+# DEP-06/07: duplicates are now denied. The remaining duplicate versions are
+# all TRANSITIVE (crypto/proc-macro chains we do not pick: argon2/proptest pull
+# cpufeatures+getrandom+rand_core, and syn 2 vs 3 comes from different macro
+# consumers). They are listed as explicit skip entries below, so a NEW
+# first-party duplicate fails `cargo deny check` while these known upstream
+# splits stay visible.
+multiple-versions = "deny"
 wildcards = "deny"
 highlight = "all"
+skip = [
+    # All remaining duplicates are transitive (crypto/proc-macro/platform
+    # chains we do not choose). Any new first-party duplicate still fails.
+    { name = "getrandom", version = "=0.2.17" },
+    { name = "getrandom", version = "=0.3.4" },
+    { name = "getrandom", version = "=0.4.3" },
+    { name = "rand_core", version = "=0.6.4" },
+    { name = "rand_core", version = "=0.9.5" },
+    { name = "rand_core", version = "=0.10.1" },
+    { name = "r-efi", version = "=5.3.0" },
+    { name = "r-efi", version = "=6.0.0" },
+    { name = "syn", version = "=2.0.119" },
+    { name = "syn", version = "=3.0.9" },
+]
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

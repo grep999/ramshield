@@ -36,6 +36,9 @@ impl DetectionEngine {
         // storing the raw per-flush count lied 10x low to the forecaster.
         // F-15/F-24: a zero window must never divide by zero.
         let rate = total_events.saturating_mul(1_000_000_000) / window_ns.max(1);
+        // MEM-03: sweep dead pending-mitigation cooldown entries (gated to
+        // once per 30s inside; a cheap clock compare otherwise).
+        self.sweep_expired_mitigations(now);
         let flush_ips: Vec<IpAddr> = ip_aggs.iter().map(|(ip, _)| *ip).collect();
         self.store
             .traffic

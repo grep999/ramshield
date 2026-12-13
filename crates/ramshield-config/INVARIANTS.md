@@ -4,6 +4,8 @@
 
 > **2026-12-11 F-06 revalidation (cycle 2, HEAD `02368628`):** Config invariants 5-6 re-opened at source — bounded field/cross-field validation (`crates/ramshield-config/src/validate.rs:12-102+`, `bail!` per field). Invariant 8 / CF-09: **VIOLATED** — `deny_unknown_fields` absent workspace-wide (grep count 0 in `crates/ramshield-config/src`), unknown keys still silently ignored. Invariants 1-4, 7, 9-12: **UNVERIFIED** here. Tests: workspace suite PASS exit 0 cycle 2 (config crates included).
 
+> **2026-12-13 phase-0 patch baseline (HEAD `eec33f94`):** Doc-drift sync only — baseline bumped from the stale `02368628` reference. No invariant text changed. CF-09 (`deny_unknown_fields` absence) and CF-04 (unblock tombstone capacity gate) dispositions above remain as previously recorded; the 2026-12-13 patch set did not alter the config crate.
+
 ---
 
 # ramshield-config — Invariants
