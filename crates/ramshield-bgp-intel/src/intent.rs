@@ -202,6 +202,11 @@ mod tests {
             },
             {
                 let mut d = base.clone();
+                d.action.as_mut().unwrap().kind = ActionKind::Flowspec;
+                d
+            },
+            {
+                let mut d = base.clone();
                 d.action.as_mut().unwrap().effect = 0.5;
                 d
             },
