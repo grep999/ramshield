@@ -75,4 +75,4 @@
 - XDP: qualified for native drv mode; skb mode available but not autonomous-qualified
 
 ## Failures retained
-See `docs/BENCHMARKS.md`.
+See `docs/archive/BENCHMARKS_0.3.4.md`.

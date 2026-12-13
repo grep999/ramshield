@@ -206,7 +206,7 @@ figures only with raw data and repeated sessions in-tree; that evidence is not
 published yet, so this README quotes none. What ships instead is the harness:
 
 - [Reproduce](docs/REPRODUCE.md) — exact commands, environment capture, evidence rules
-- [Benchmarks](docs/BENCHMARKS.md) — the internal measurement record
+- [Benchmarks (archived, do not cite)](docs/archive/BENCHMARKS_0.3.4.md)
 - `cargo bench --bench hot_paths` · `cargo bench --bench field_day`
 
 WAL group commit, detection and the idempotent decision cache have benchmarks.

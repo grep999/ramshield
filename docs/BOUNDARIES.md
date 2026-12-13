@@ -27,4 +27,4 @@ This section is machine-enforced: `scripts/claim_guard.sh` fails CI when README.
 
 ## Failure boundary
 
-Failed qualification rows are part of the product claim. Do not publish a success number without the matching failure in `docs/BENCHMARKS.md`.
+Failed qualification rows are part of the product claim. Do not publish a success number without the matching failure in `docs/archive/BENCHMARKS_0.3.4.md`.
