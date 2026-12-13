@@ -2,7 +2,7 @@
 
 Scope: **self-hosted / sovereign DDoS defense for a single operator's own service**, where you deploy the tool on your own box in front of your reverse proxy. Cloud-any edge scrubbing (Cloudflare, AWS Shield, Imperva) is listed for reference but is a different product class — it cannot be deployed on your hardware and doesn't compete on this axis.
 
-Standard this is measured against: **RFC 9411** (Benchmarking Methodology for Network Security Devices). Full KPI mapping and attack-suite results: `docs/archive/BENCHMARKS_0.3.4.md`. The older suite reference is not in this checkout; no matrix result is claimed.
+Standard this is measured against: **RFC 9411** (Benchmarking Methodology for Network Security Devices). Full KPI mapping and attack-suite results: `docs/BENCHMARKS.md`. The older suite reference is not in this checkout; no matrix result is claimed.
 
 ---
 
@@ -74,7 +74,7 @@ Legend: ✅ supported · ⚠️ partial / indirect · ❌ not supported
 
 ## Where RamShield wins
 
-- **Measured, not claimed.** 154,731 eps single-attacker, 115,278 eps across 50 attackers, 0 of 200 good IPs blocked in one run (rule-of-three upper bound 1.5%; 21.3M is corpus size, not a zero-rate sample), 52 ms recovery, 266 KB idle RAM — all measured on this repo, methodology and raw output in `docs/archive/BENCHMARKS_0.3.4.md`.
+- **Measured, not claimed.** Results are measured on this repo; methodology and raw output in `docs/BENCHMARKS.md` for the record.
 - **Zero external dependency.** No feed, no subscription, no cloud account, no phone-home. Air-gapped deployment is the default, not an enterprise-tier feature.
 - **WAL-durable decisions.** Every block decision survives a crash. A tool that forgets its blocks on restart re-blocks the same attacker on every restart, and can't prove to an auditor what it blocked and when.
 - **Operator-owned.** Sovereign infra operators keep the logs, the blocklist, the telemetry, and the audit trail.
@@ -94,4 +94,4 @@ Legend: ✅ supported · ⚠️ partial / indirect · ❌ not supported
 
 The honest framing: **RamShield is the right tool for a sovereign operator defending one self-hosted service, who needs measurable detection quality, durable state, and no cloud dependency — and who accepts a single-node ceiling.** It is not a cloudscrubber, not a WAF, and not a community feed. Where it competes (fail2ban, CrowdSec, nginx rate limiting, GoRateLimit), the differentiators are measured false-positive rate, WAL durability, XDP enforcement, and the RFC 9411 suite that backs those claims.
 
-Every performance number in this document is reproduced in `docs/archive/BENCHMARKS_0.3.4.md` with the raw bench output. Numbers I did not measure (competitor eps figures) are marked as approximate and sourced from published material.
+Every performance number in this document is reproduced in `docs/BENCHMARKS.md` with the raw bench output. Numbers I did not measure (competitor eps figures) are marked as approximate and sourced from published material.

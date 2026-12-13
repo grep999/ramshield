@@ -15,7 +15,7 @@ Attachment modes:
 
 | Mode | What it means | Cost |
 |------|---------------|------|
-| driver / native | runs in NIC driver, pre-skb | fastest (~1M pps/core), needs driver support |
+| driver / native | runs in NIC driver, pre-skb | fastest, needs driver support |
 | generic / skb | runs after skb allocation | works everywhere, skb cost largely paid |
 | offload | runs on NIC hardware | fastest for hardware that supports it |
 
