@@ -200,10 +200,8 @@ impl Metrics {
         self.pending_expirations.store(n, Ordering::Relaxed);
     }
 
-    /// Refresh the age gauge on every tick (successful or not) so it tracks
-    /// wall time even when reconcile attempts succeed silently.
-    /// Record a failed dashboard login attempt. Increments the per-IP
-    /// failure window in AuthState and the global counter.
+    /// Record a failed dashboard login attempt (global counter only; the
+    /// per-IP window lives in AuthState, not here).
     pub fn inc_auth_login_failure(&self) {
         self.auth_login_failures_total
             .fetch_add(1, Ordering::Relaxed);

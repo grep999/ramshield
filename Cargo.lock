@@ -1199,6 +1199,7 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "argon2",
+ "async-trait",
  "axum",
  "aya",
  "bytes",

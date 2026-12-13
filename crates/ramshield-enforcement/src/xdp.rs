@@ -624,6 +624,43 @@ mod cidr_capacity_tests {
     }
 }
 
+/// RS-A8-06: name a CIDR trie ENOSPC instead of surfacing a raw syscall error.
+/// ponytail: aya has no ENOSPC classification, so match the stable strerror
+/// text; replace if aya ever exposes the raw error variant.
+fn cidr_insert_error(e: EnforcementError, network: IpNetwork) -> EnforcementError {
+    match e {
+        EnforcementError::Xdp(m) if m.contains("No space left") => EnforcementError::Xdp(format!(
+            "CIDR trie at capacity ({CIDR_LPM_CAPACITY} per family) — refusing insert of {network}"
+        )),
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod cidr_error_tests {
+    use super::{EnforcementError, IpNetwork, cidr_insert_error};
+
+    #[test]
+    fn enospc_insert_is_reported_as_capacity() {
+        let net: IpNetwork = "203.0.113.0/24".parse().unwrap();
+        let mapped = cidr_insert_error(
+            EnforcementError::Xdp("map insert: No space left on device (os error 28)".into()),
+            net,
+        );
+        let EnforcementError::Xdp(msg) = mapped else {
+            panic!("wrong variant: {mapped:?}")
+        };
+        assert!(msg.contains("at capacity"), "message lost capacity: {msg}");
+    }
+
+    #[test]
+    fn other_insert_errors_pass_through() {
+        let net: IpNetwork = "203.0.113.0/24".parse().unwrap();
+        let mapped = cidr_insert_error(EnforcementError::Xdp("map missing".into()), net);
+        assert!(matches!(mapped, EnforcementError::Xdp(m) if m == "map missing"));
+    }
+}
+
 /// RS-AUD-012: only a genuinely absent key consumes a resident slot.
 fn admit_resident(
     resident: &mut usize,
@@ -761,6 +798,9 @@ impl XdpApplier for AyaXdpApplier {
         self.with_cidr_map(cidr_map_for(network), |m| {
             m.insert(&key, blocklist_value(now_ns, ttl_seconds), 0)
         })
+        // RS-A8-06: the kernel trie reports ENOSPC opaquely; name the capacity
+        // so operators see "full", not a raw syscall error.
+        .map_err(|e| cidr_insert_error(e, network))
     }
 
     fn apply_cidr_unblock(

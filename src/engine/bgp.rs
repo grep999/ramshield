@@ -168,6 +168,13 @@ async fn session_loop(
     // iteration let a peer sending frequent messages starve outbound
     // KEEPALIVEs indefinitely.
     let keepalive = session.negotiated_keepalive();
+    // PERF-04: bound peer-triggered reconcile work to one pass per interval
+    // instead of a full blocked-set rescan per inbound message (KEEPALIVE
+    // included). ponytail: no change-signal channel exists, so this is a clock
+    // bound; move reconcile to a watch(changed()) branch if convergence latency
+    // ever matters.
+    const ANNOUNCE_RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1000);
+    let mut last_sync = tokio::time::Instant::now();
     let mut ticker = if keepalive == 0 {
         None
     } else {
@@ -181,8 +188,9 @@ async fn session_loop(
             let _ = session.send_notification(6, 0).await; // Cease
             return Ok(());
         }
-        if section.announce_blocks {
+        if section.announce_blocks && last_sync.elapsed() >= ANNOUNCE_RECONCILE_INTERVAL {
             reconcile(session, cfg, store, metrics, announced).await?;
+            last_sync = tokio::time::Instant::now();
         }
         // A zero negotiated keepalive disables periodic sends
         // (RFC 4271 §4.2/§6.2) instead of substituting a 90 s read timeout.

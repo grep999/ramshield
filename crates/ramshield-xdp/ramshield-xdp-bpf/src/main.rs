@@ -132,11 +132,11 @@ fn autonomous_drop(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> bool {
 
 /// L4 classification by header offsets. IPv4 walks IHL so prepended IP options
 /// cannot shift the TCP header and evade a SYN-only policy. IPv6 uses the fixed
-/// 40-byte header. An unknown next-header or an exhausted extension chain is
-/// charged to the SYN budget (fail closed) rather than reported as neither
-/// class, so a SYN-only policy cannot be bypassed behind a long chain. Fails
-/// closed on any OOB (never drops on a parse failure - only on an exceeded
-/// budget).
+/// 40-byte header. An unknown next-header, an exhausted extension chain, or a
+/// parse failure is reported as neither class: it is charged to the TOTAL
+/// budget only and never drops on a parse failure - only on an exceeded budget.
+/// (Charging unknown/malformed to the SYN budget is an owner decision, deferred
+/// to avoid starving legitimate fragmented flows.)
 /// Maximum bytes of IPv6 extension headers permitted after the base header.
 const MAX_EXT_CHAIN: usize = 512;
 
@@ -363,7 +363,9 @@ fn ptr_at<T>(ctx: &XdpContext, offset: usize) -> Result<*const T, ()> {
     let start = ctx.data();
     let end = ctx.data_end();
     let len = mem::size_of::<T>();
-    if start + offset + len > end {
+    // Checked: offset+len are attacker-bounded today, but a future caller with
+    // a wide offset must fail closed, not wrap (RS-A8-03).
+    if start.checked_add(offset).and_then(|p| p.checked_add(len)).map_or(true, |p| p > end) {
         return Err(());
     }
     Ok((start + offset) as *const T)
