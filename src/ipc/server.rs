@@ -25,7 +25,7 @@ mod auth;
 mod connection;
 mod handlers;
 
-pub use handlers::is_low_signal;
+pub use handlers::{is_low_signal, should_shed};
 
 use auth::{authorize, parse_ipc_keys, verify_frame_auth};
 use connection::handle_connection;

@@ -13,6 +13,20 @@ fn shed_watermark(capacity: usize) -> usize {
     capacity.saturating_mul(3) / 4
 }
 
+/// STAGE 1 shedding decision, shared by the single-event and batch paths.
+/// Extracted (T2) so the production decision can be driven by a test instead
+/// of asserting the classifier contract in isolation.
+#[inline]
+pub fn should_shed(
+    chan_len: usize,
+    capacity: usize,
+    status_code: u16,
+    proto_fp: u32,
+    bytes: u64,
+) -> bool {
+    chan_len >= shed_watermark(capacity) && is_low_signal(status_code, proto_fp, bytes)
+}
+
 /// Maximum accepted length of a client-supplied block reason, in bytes.
 ///
 /// The reason is stored in the block-history ring (bounded by
@@ -534,9 +548,13 @@ fn handle_report_connection(req: Request, ctx: &RequestContext<'_>) -> Response 
             // STAGE 1: Semantic shedding — at >=75% occupancy, shed low-signal
             // (routine 200 OK / benign fingerprint) to preserve space for
             // attack telemetry (401/429/500, anomalous fp, >64 KiB).
-            let is_low_signal = is_low_signal(status_code, proto_fp, bytes);
-            let watermark = shed_watermark(engine.channel_capacity());
-            if event_tx.len() >= watermark && is_low_signal {
+            if should_shed(
+                event_tx.len(),
+                engine.channel_capacity(),
+                status_code,
+                proto_fp,
+                bytes,
+            ) {
                 engine.metrics.inc_shed(1);
                 trace!(
                     ip = %ip,
@@ -600,10 +618,13 @@ fn handle_report_connections(req: Request, ctx: &RequestContext<'_>) -> Response
                 // STAGE 1: Semantic shedding — at >=75% occupancy, shed low-signal
                 // (routine 200 OK / benign fingerprint) to preserve space for
                 // attack telemetry (401/429/500, anomalous fp, >64 KiB).
-                let watermark = shed_watermark(engine.channel_capacity());
-                if event_tx.len() >= watermark
-                    && is_low_signal(cr.status_code, cr.proto_fp, cr.bytes)
-                {
+                if should_shed(
+                    event_tx.len(),
+                    engine.channel_capacity(),
+                    cr.status_code,
+                    cr.proto_fp,
+                    cr.bytes,
+                ) {
                     engine.metrics.inc_shed(1);
                     shed += 1;
                     trace!(

@@ -52,6 +52,7 @@ impl EnforcementService {
         // Continuous store→XDP reconcile: every 40 ticks ≈ 10s. Closes map-loss
         // drift after driver reload or external map wipe without waiting for restart.
         let mut reconcile_ticks: u32 = 0;
+        let mut reconcile_backoff: u32 = 1;
         const RECONCILE_EVERY_TICKS: u32 = 40;
         loop {
             tokio::select! {
@@ -86,7 +87,15 @@ impl EnforcementService {
                         .xdp_projection_stale
                         .load(std::sync::atomic::Ordering::Relaxed)
                         != 0;
-                    if stale || reconcile_ticks.is_multiple_of(RECONCILE_EVERY_TICKS) {
+                    // PERF-05: while backing off, skip attempts until the
+                    // backoff window elapses.
+                    if reconcile_backoff > 1 {
+                        reconcile_backoff -= 1;
+                    }
+                    if stale
+                        || (reconcile_ticks.is_multiple_of(RECONCILE_EVERY_TICKS)
+                            && reconcile_backoff <= 1)
+                    {
                         let expected = self.store.get_all_blocked_ips();
                         let expected_cidrs: Vec<IpNetwork> = self.store.active_cidrs.iter().map(|e| *e.key()).collect();
                         let expected_ttl = self.expected_block_ttls();
@@ -115,6 +124,7 @@ impl EnforcementService {
                                     .unwrap_or_default()
                                     .as_secs();
                                 self.metrics.record_reconcile_success(now_unix);
+                                reconcile_backoff = 1;
                                 debug!(
                                     n = self.blocked_ips.len(),
                                     "periodic XDP reconcile ok"
@@ -131,13 +141,35 @@ impl EnforcementService {
                                         .reconcile_last_success_unix
                                         .load(std::sync::atomic::Ordering::Relaxed),
                                 );
-                                error!("periodic XDP reconciliation failed: {e}");
+                                // PERF-05: exponential backoff on consecutive
+                                // failures (2x per failure, capped) so a broken
+                                // kernel map is not hammered at the 250ms tick.
+                                reconcile_backoff =
+                                    (reconcile_backoff * 2).clamp(1, 64);
+                                error!(
+                                    backoff_ticks = reconcile_backoff,
+                                    "periodic XDP reconciliation failed: {e}"
+                                );
                             }
                         }
                     }
                     // XDP kernel counters: drain ringbuf events, read counters
                     let drops = self.xdp.drain_drop_events();
                     self.attribute_drops(drops);
+                    // MEM-01: sweep idle unblocked records every reconcile
+                    // cadence so an append-only store cannot saturate RAM.
+                    // ponytail: 10-minute idle window constant; make it config
+                    // (store.idle_sweep_secs) when an operator needs to tune it.
+                    if reconcile_ticks.is_multiple_of(RECONCILE_EVERY_TICKS) {
+                        let now_ns = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos() as u64;
+                        let swept = self.store.evict_idle(now_ns, 600 * 1_000_000_000);
+                        if swept > 0 {
+                            debug!(swept, "idle store records swept");
+                        }
+                    }
                     match self.xdp.counters() {
                         Ok(c) => {
                             self.metrics.set_xdp_counters(c[0], c[1], c[2], c[3]);

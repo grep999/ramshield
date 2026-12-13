@@ -1525,3 +1525,43 @@ fn active_cidr_ceiling_is_bounded_and_counted() {
     store.remove_active_cidr(&freed);
     assert!(store.insert_active_cidr(extra), "admit after removal");
 }
+
+/// MEM-01: idle (stale, unblocked) records must be sweepable so an
+/// append-only store cannot saturate past its RAM limit. Blocked records
+/// and fresh records survive the sweep.
+#[test]
+fn mem01_evict_idle_removes_stale_unblocked_records_only() {
+    let store = Store::new(4);
+    let stale: IpAddr = "10.0.0.1".parse().unwrap();
+    let fresh: IpAddr = "10.0.0.2".parse().unwrap();
+    let blocked_ip: IpAddr = "10.0.0.3".parse().unwrap();
+
+    let mut rec = blocked_record(stale); // last_seen_ns = 0
+    rec.block_state = BlockState::Clean;
+    store
+        .insert(stale, Value::IpRecord(rec), None, usize::MAX)
+        .unwrap();
+
+    let mut rec = blocked_record(fresh);
+    rec.block_state = BlockState::Clean;
+    rec.last_seen_ns = u64::MAX / 2;
+    store
+        .insert(fresh, Value::IpRecord(rec), None, usize::MAX)
+        .unwrap();
+
+    // stale but blocked: enforcement state must never be swept for capacity
+    store
+        .insert(
+            blocked_ip,
+            Value::IpRecord(blocked_record(blocked_ip)),
+            None,
+            usize::MAX,
+        )
+        .unwrap();
+
+    let swept = store.evict_idle(1_000_000_000, 100);
+    assert_eq!(swept, 1, "exactly the one stale unblocked record is swept");
+    assert!(store.get(&stale).is_none());
+    assert!(store.get(&fresh).is_some());
+    assert!(store.get(&blocked_ip).is_some());
+}

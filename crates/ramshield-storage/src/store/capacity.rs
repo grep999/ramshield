@@ -69,6 +69,55 @@ impl Store {
         }
     }
 
+    /// Sweep idle (stale) records so an append-only store cannot saturate past
+    /// its RAM limit with records nobody has touched. MEM-01.
+    ///
+    /// A record is idle when `last_seen_ns + idle_ns <= now_ns`. Blocked
+    /// records are never swept — enforcement state must not be silently
+    /// dropped to buy capacity. Returns the number of evicted records.
+    pub fn evict_idle(&self, now_ns: u64, idle_ns: u64) -> usize {
+        let before = self.inner.len();
+        let stale: Vec<IpAddr> = self
+            .inner
+            .iter()
+            .filter(|e| {
+                !e.value().value.is_blocked()
+                    && e.value().expires_at.is_none()
+                    && match e.value().value {
+                        Value::IpRecord(ref rec) => {
+                            rec.last_seen_ns.saturating_add(idle_ns) <= now_ns
+                        }
+                        _ => false,
+                    }
+            })
+            .map(|e| *e.key())
+            .collect();
+        for key in stale {
+            if let dashmap::Entry::Occupied(e) = self.inner.entry(key) {
+                let rec_ok = match e.get().value {
+                    Value::IpRecord(ref rec) => {
+                        !e.get().value.is_blocked()
+                            && e.get().expires_at.is_none()
+                            && rec.last_seen_ns.saturating_add(idle_ns) <= now_ns
+                    }
+                    _ => false,
+                };
+                if !rec_ok {
+                    continue; // re-checked under the shard lock
+                }
+                let freed = std::mem::size_of::<IpAddr>()
+                    + std::mem::size_of::<Entry>()
+                    + e.get().value.heap_bytes();
+                crate::sub_saturating_usize(&self.ram_bytes, freed);
+                crate::sub_saturating_u64(&self.traffic.used_bytes, freed as u64);
+                self.total_evictions.fetch_add(1, Ordering::Relaxed);
+                self.update_subnet_index(key, subnet_key_u128(key), true);
+                e.remove_entry();
+            }
+        }
+        before.saturating_sub(self.inner.len())
+    }
+
     /// Sweep all entries and remove expired ones. Returns count of evicted entries.
     /// RAM-for-CPU item 14: O(1) early return when nothing carries a TTL —
     /// the production case (block TTLs live in the enforcement actor; store

@@ -151,3 +151,63 @@ fn semantic_shedding_prioritizes_high_signal() {
     // Drain channel to prevent resource leaks.
     while rx.try_recv().is_ok() {}
 }
+
+/// T2: drive the PRODUCTION shedding decision (both handler call sites now use
+/// `should_shed`) against a real bounded channel filled past the 75% watermark,
+/// and prove the shed counter moves for low-signal only.
+#[test]
+fn t2_production_shed_decision_and_counter_at_watermark() {
+    use crossbeam_channel::bounded;
+    use ramshield::ipc::server::should_shed;
+    use ramshield_metrics::Metrics;
+    use std::sync::atomic::Ordering;
+
+    let (tx, rx) = bounded::<usize>(16);
+    let capacity = 16;
+    let watermark = (capacity * 3) / 4;
+
+    // Below the watermark: nothing is shed, even routine traffic.
+    for i in 0..(watermark - 1) {
+        assert!(tx.try_send(i).is_ok());
+    }
+    assert!(!should_shed(tx.len(), capacity, 200, 0, 64));
+
+    // Top up to the watermark: low-signal is now shedable, high-signal is not.
+    assert!(tx.try_send(99usize).is_ok());
+    assert_eq!(tx.len(), watermark);
+    assert!(
+        should_shed(tx.len(), capacity, 200, 0, 64),
+        "low-signal shed at watermark"
+    );
+    assert!(
+        !should_shed(tx.len(), capacity, 401, 0, 64),
+        "high-signal never shed"
+    );
+    assert!(
+        !should_shed(tx.len(), capacity, 200, 7, 64),
+        "anomalous fp never shed"
+    );
+    assert!(
+        !should_shed(tx.len(), capacity, 200, 0, 65_537),
+        "oversize never shed"
+    );
+
+    // The production counter path: shed decisions increment events_shed,
+    // non-shed decisions do not.
+    let metrics = Metrics::new();
+    for _ in 0..5 {
+        if should_shed(tx.len(), capacity, 200, 0, 64) {
+            metrics.inc_shed(1);
+        }
+        if should_shed(tx.len(), capacity, 401, 0, 64) {
+            metrics.inc_shed(1);
+        }
+    }
+    assert_eq!(
+        metrics.events_shed.load(Ordering::Relaxed),
+        5,
+        "only the 5 low-signal decisions may be shed"
+    );
+
+    while rx.try_recv().is_ok() {}
+}

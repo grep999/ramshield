@@ -213,7 +213,17 @@ jobs:
           # available, say so and skip rather than fail for a reason that
           # has nothing to do with the fixture.
           if ! sudo modprobe nft_synproxy 2>/dev/null && ! lsmod | grep -q '^nft_synproxy'; then
-            echo "::notice::nft_synproxy is not available on this runner - skipping the nft syntax check"
+            # T9: a skip must be VISIBLE, not a silent pass. Emit a warning
+            # annotation and a step-summary line so the fixture stays
+            # unverified-on-this-runner in the open instead of reading green.
+            echo "::warning title=nft fixture unverified::nft_synproxy is unavailable on this runner - tests/fixtures/synproxy.nft was NOT syntax-checked"
+            {
+              echo "### nft SYNPROXY fixture: SKIPPED (needs attention)"
+              echo ""
+              echo "nft_synproxy is not loadable on this runner, so \`nft -c\` could not"
+              echo "validate tests/fixtures/synproxy.nft. Re-run the check on a runner"
+              echo "with the module (or in netns/image with it) before a release."
+            } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           sudo nft -c -f tests/fixtures/synproxy.nft
