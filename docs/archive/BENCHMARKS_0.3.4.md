@@ -1,4 +1,4 @@
-# Benchmarks — RamShield v0.3.4
+# Benchmarks — RamShield v0.3.4 (ARCHIVED — DO NOT CITE)
 
 All numbers below were measured on 2026-10-05, on the machine running this repo, with the pinned nightly toolchain. They are **measured**, not estimated. The original raw files (`/tmp/ramshield_bench_hot.txt`, `/tmp/ramshield_bench_field.txt`) were not retained in this checkout; every figure below cites its in-tree source and the single-run caveat at the end of this document applies.
 
@@ -234,3 +234,5 @@ cargo bench --bench field_day --features full
 The 21-phase suite ran against a live daemon over synthetic IPC events — no packets leave the host — on IPC `127.0.0.1:7890` and dashboard `:9999`. Its script and reference doc were removed from this checkout; no runnable suite is claimed here, and the figures above are historical single-run results from 2026-10-05 (prior suite run @ `61b9a78`, 2026-09-05).
 
 **Methodology caveats:** both benches are single-run, single-machine, no statistical repetition — treat them as an order-of-magnitude characterization, not a publication-grade measurement. The pipeline benches measure in-process paths only; IPC serialization, HMAC verification, and the daemon's own tokio scheduling are outside the measured region and are what make the end-to-end eps (126K–154K) lower than the primitive ops/s figures above. Any number here that is not reproducible from `benches/hot_paths.rs` or `benches/field_day.rs` is a historical claim I did not re-measure in this checkout, and is labeled as such by its citation.
+
+> **DO NOT CITE.** Unretained single-session E1 numbers. Raw data not in-tree. Historical record only — docs/BOUNDARIES.md and docs/REPRODUCE.md govern what may be quoted publicly.
