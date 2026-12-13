@@ -67,8 +67,16 @@ fn emergency_burst_block_latency_within_budget() {
         sender.send(e.clone()).expect("event channel");
     }
 
-    let cmd = erx
-        .blocking_recv()
+    // T7: bound the wait. blocking_recv() hangs forever if a regression
+    // stops blocks from being emitted; a 5s timeout turns that into a
+    // failure with the budget context visible.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    let cmd = rt
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), erx.recv()).await })
+        .expect("emergency block must arrive within 5s (budget is 2s)")
         .expect("emergency block must be emitted");
     let latency = start.elapsed();
     println!("emergency block latency: {latency:?} (budget 2s)");

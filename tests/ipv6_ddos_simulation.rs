@@ -233,3 +233,22 @@ fn ipv6_dos_report() {
         "100k-event bulk flush must be sub-30s, took {elapsed:?}"
     );
 }
+
+/// T4 (Phase 5): negative block check — the 60-IP/50-event swarm must be
+/// blocked at the subnet gate, and a single benign v6 IP at 1 event must not
+/// be. Guards against a promotion threshold flipped to "always block".
+#[test]
+fn ipv6_benign_single_event_is_not_blocked() {
+    let (eng, store) = make_engine();
+    let benign = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0xaaaa, 0, 0, 0, 0, 7));
+    eng.flush_events(&[ev(benign, 0)]);
+    assert!(
+        !store.get(&benign).map(|v| v.is_blocked()).unwrap_or(false),
+        "one benign v6 event must not produce a block"
+    );
+    assert_eq!(
+        store.is_blocked_by_cidr(&benign),
+        None,
+        "one benign v6 event must not produce a CIDR block"
+    );
+}

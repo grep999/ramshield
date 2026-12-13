@@ -40,7 +40,8 @@ fn ipc_wiring_binds_and_accepts() {
 #[test]
 fn ipc_wiring_rejects_invalid_json() {
     let mut cfg = Config::default();
-    cfg.ipc.tcp_addr = "127.0.0.1:17891".into();
+    let ipc2 = ephemeral_addr();
+    cfg.ipc.tcp_addr = ipc2.clone();
 
     let store = Arc::new(ramshield::storage::Store::new(cfg.engine.shard_count));
     let metrics = Arc::new(ramshield::metrics::Metrics::new());
@@ -48,7 +49,7 @@ fn ipc_wiring_rejects_invalid_json() {
     let _handle = engine.clone().start_async().expect("start");
     std::thread::sleep(Duration::from_secs(1));
 
-    let mut stream = TcpStream::connect("127.0.0.1:17891").expect("connect");
+    let mut stream = TcpStream::connect(&ipc2).expect("connect");
     writeln!(stream, "not json").expect("write");
     let mut resp = String::new();
     BufReader::new(&stream).read_line(&mut resp).expect("read");
