@@ -262,7 +262,7 @@ workspace-crate dependency — it never touches `Store`.
 
 ## Benchmarks
 
-Measured in the workspace `hot_paths` bench (see `docs/BENCHMARKS.md`):
+Measured in the workspace `hot_paths` bench (see `docs/archive/BENCHMARKS_0.3.4.md`):
 
 | Operation | ns/op | ops/s |
 |---|---:|---:|

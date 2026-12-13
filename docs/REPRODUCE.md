@@ -37,11 +37,11 @@ cargo bench --bench hot_paths
 cargo bench --bench field_day
 ```
 
-Numbers quoted in `README.md` and `docs/BENCHMARKS.md` are historical single-run E1 results. Raw data is not in-tree. Do not present them as wire-rate, independent, or reproducible until raw data and five sessions exist.
+Numbers quoted in `README.md` and `docs/archive/BENCHMARKS_0.3.4.md` are historical single-run E1 results. Raw data is not in-tree. Do not present them as wire-rate, independent, or reproducible until raw data and five sessions exist.
 
 ## Failures
 
-Do not hide failed cases. `docs/BENCHMARKS.md` records T19, T13 and T8 failures. Any public claim must keep them attached.
+Do not hide failed cases. `docs/archive/BENCHMARKS_0.3.4.md` records T19, T13 and T8 failures. Any public claim must keep them attached.
 
 ## Report template
 

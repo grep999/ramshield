@@ -5,10 +5,12 @@
 # unless raw data + repeated sessions are published; every public claim needs
 # a mechanism anchor; a glyph negative about a named third party is a claim.
 #
-# Scope is deliberately narrow: README.md, the first page anyone reads.
-# Internal evidence files (docs/BENCHMARKS.md, CHANGELOG.md, docs/archive/**)
-# are exempt — they are the record, not the pitch. Extend SCOPE only after the
-# file has been re-checked against docs/BOUNDARIES.md by hand.
+# Scope is deliberately narrow: README.md and QUICKSTART.md, the two pages an
+# installer reads, plus perf-unit numbers under docs/ (archive and
+# docs/BENCHMARKS.md exempt — they are the record, not the pitch). Glyph
+# negatives outside README need a hand re-check against docs/BOUNDARIES.md
+# before they join GLYPH_SCOPE (three comparison/qualification docs pending).
+# Extend scope only after the file has been re-checked by hand.
 #
 # Usage: scripts/claim_guard.sh [--self-test]
 set -euo pipefail
@@ -18,7 +20,7 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # Perf units. Any of these next to a number is a held claim. Separators include
 # NBSP (U+00A0) and thin space (U+2009): a doc pasted from a browser uses them,
 # and skipping them lets `95 pps` (NBSP) pass.
-METRIC_RE=$(printf '[0-9][0-9 \u00a0\u2009]*(ns/op|ops/s|eps\\b|pps\\b|Mpps|Gbps|M ops/s)')
+METRIC_RE=$(printf '[0-9][0-9 \u00a0\u2009]*(ns/op|ops/s|eps\\b|pps\\b|Mpps|M pps|Gbps|M ops/s)')
 # Glyph negatives need a source or a delete. Bare U+26A0 matches both the
 # emoji (U+26A0 U+FE0F) and text presentations.
 GLYPH_RE=$(printf '\u274c|\u26a0|\u2717|\u2718|\u2716|\U0001f6ab')
@@ -48,42 +50,63 @@ err() { printf 'CLAIM_GUARD: %s\n' "$*" >&2; fail=1; }
 
 scan() { # file list, regex, message
     local -n _files=$1
-    local re=$2 msg=$3 f
+    local re=$2 msg=$3 f hit
+    local hits=()
     for f in "${_files[@]}"; do
         [[ -f $f && -r $f ]] || { err "$f — not found or unreadable"; continue; }
-        while IFS= read -r hit; do
+        mapfile -t hits < <(grep -naE "$re" "$f" || true)
+        for hit in "${hits[@]}"; do
             [[ -z $hit ]] && continue
             err "$f:$hit — $msg"
-        done < <(grep -naE "$re" "$f" || true)
+        done
     done
 }
+
 
 scan SCOPE "$METRIC_RE" "held performance number (docs/BOUNDARIES.md: E1 only, raw data not in-tree)"
 scan GLYPH_SCOPE "$GLYPH_RE" "glyph negative about a third party; cite a source or delete the row"
 scan GLYPH_SCOPE 'fleet signals' "mesh is disabled in production; do not claim fleet-derived enforcement"
 
-# README install pins must agree with the newest tag and with each other.
-# Uniqueness is checked even without tags: a fork with no tags still must not
-# pin two versions.
-pins=$(grep -oE -- '--version [0-9]+\.[0-9]+\.[0-9]+' README.md | awk '{print $2}' | sort -u || true)
-n=$(printf '%s' "$pins" | grep -c . || true)
-[[ ${n:-0} -le 1 ]] || err "README.md — $n distinct install versions pinned; pin one"
-if git rev-parse --git-dir >/dev/null 2>&1; then
-    # sort ascending + tail: `head -1` closes the pipe and SIGPIPEs git at ~500 tags.
-    tags=$(git tag --list 'v*' --sort=v:refname | tail -1)
-    if [[ -n $tags ]]; then
-        latest=${tags#v}
-        while IFS= read -r v; do
-            [[ -z $v ]] && continue
-            [[ $v == "$latest" ]] || err "README.md — install pins $v, newest tag is $latest"
-        done <<<"$pins"
-    fi
+# Perf units under docs/ get the same rule. docs/archive/** and
+# docs/BENCHMARKS.md stay exempt: the record, not the pitch.
+doc_files=()
+while IFS= read -r f; do doc_files+=("$f"); done < <(
+    find docs -name '*.md' -not -path 'docs/archive/*' -not -path 'docs/process/*'
+)
+if [[ ${#doc_files[@]} -eq 0 ]]; then
+    err "no docs/ files found (docs/ missing or unreadable)"
 fi
+scan doc_files "$METRIC_RE" "held performance number (docs/BOUNDARIES.md: E1 only, raw data not in-tree)"
+
+# Install pins must agree with the newest tag and with each other, in every
+# page an installer reads. Uniqueness is checked even without tags: a fork
+# with no tags still must not pin two versions.
+check_pins() {
+    local file=$1 pins n tags latest v
+    pins=$(grep -oE -- '--version [0-9]+\.[0-9]+\.[0-9]+' "$file" | awk '{print $2}' | sort -u || true)
+    n=$(printf '%s' "$pins" | grep -c . || true)
+    [[ ${n:-0} -le 1 ]] || err "$file — $n distinct install versions pinned; pin one"
+    if git rev-parse --git-dir >/dev/null 2>&1; then
+        # sort ascending + tail: `head -1` closes the pipe and SIGPIPEs git at ~500 tags.
+        tags=$(git tag --list 'v*' --sort=v:refname | tail -1)
+        if [[ -n $tags ]]; then
+            latest=${tags#v}
+            while IFS= read -r v; do
+                [[ -z $v ]] && continue
+                [[ $v == "$latest" ]] || err "$file — install pins $v, newest tag is $latest"
+            done <<<"$pins"
+        fi
+        [[ -r $file ]] || err "$file — not found or unreadable; cannot verify pins against tags"
+    fi
+}
+check_pins README.md
+check_pins QUICKSTART.md
 
 if [[ ${1:-} == --self-test ]]; then
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    cp -r scripts docs README.md "$tmp"/ 2>/dev/null || true
+    cp -r scripts docs README.md QUICKSTART.md "$tmp"/ 2>/dev/null || true
+    [ -x "$tmp/scripts/claim_guard.sh" ] || { echo "SELF-TEST FAIL: claim_guard.sh missing after copy" >&2; exit 1; }
     printf '\n| Throughput | 95 653 eps |\n' >>"$tmp/README.md"
     if (cd "$tmp" && bash scripts/claim_guard.sh >/dev/null 2>&1); then
         echo "SELF-TEST FAIL: seeded eps claim passed" >&2
