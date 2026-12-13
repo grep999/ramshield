@@ -6,6 +6,8 @@
 
 > **2026-12-13 phase-0 patch baseline (HEAD `eec33f94`):** Doc-drift sync only — baseline bumped from the stale `02368628` reference. No invariant text changed. CF-09 (`deny_unknown_fields` absence) and CF-04 (unblock tombstone capacity gate) dispositions above remain as previously recorded; the 2026-12-13 patch set did not alter the config crate.
 
+> **2026-12-13 audit follow-up (HEAD `276cad11`):** Invariant 8 / CF-09: **SATISFIED** at source — `deny_unknown_fields` present on all 9 config sections (`sections/{wal,forecasting,dashboard,engine,bgp,detection,xdp,ipc,security}.rs`) plus `lib.rs` top-level config (16 sites, verified by grep). The 2026-12-11 F-06 note above predates the fix and is historical.
+
 ---
 
 # ramshield-config — Invariants

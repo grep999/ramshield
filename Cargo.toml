@@ -68,8 +68,6 @@ ahash             = "0.8"
 arc-swap          = "1"
 bytes               = "1"
 crossbeam-channel = "0.5"
-crossbeam-queue = "0.3"
-crc32fast         = "1"
 thiserror         = "2"
 anyhow            = "1"
 tracing           = "0.1"
@@ -79,8 +77,6 @@ toml              = "1"
 axum              = "0.7"
 tower             = { version = "0.5", features = ["util"] }
 tower-http        = { version = "0.5", features = ["cors"] }
-sysinfo           = "0.39"
-memmap2           = "0.9"
 hmac = "0.12"
 sha2 = "0.10"
 hex = "0.4"
@@ -88,10 +84,9 @@ libc = "0.2"
 rand = "0.9"
 argon2 = "0.5"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
-async-trait = "0.1"
 futures-util = "0.3"
 aya = { version = "0.14", optional = true }
-ramshield-xdp = { path = "crates/ramshield-xdp", version = "0.1.0", default-features = false, features = ["elf"], optional = true }
+ramshield-xdp = { path = "crates/ramshield-xdp", version = "0.1.0", default-features = false, optional = true }
 ramshield-types = { path = "crates/ramshield-types", version = "0.1.0" }
 ramshield-config = { path = "crates/ramshield-config", version = "0.1.0" }
 ramshield-storage = { path = "crates/ramshield-storage", version = "0.1.0" }

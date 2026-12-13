@@ -293,12 +293,8 @@ mod pulse_tracker_tests {
 ///
 /// Solution: Extended 11-second window covering 2 full cycles
 /// with jitter tolerance and subnet correlation.
-pub const PULSE_WINDOW_NS: u64 = 11_000_000_000; // 11 seconds (2 full T13 cycles)
 pub const PULSE_CYCLE_NS: u64 = 5_000_000_000; // 5 seconds (2s on + 3s off)
 pub const PULSE_ACTIVE_NS: u64 = 2_000_000_000; // 2 seconds active phase
-pub const PULSE_MIN_BURSTS: u8 = 2; // Minimum 2 bursts for detection
-pub const PULSE_REFIRE_TTL_NS: u64 = 15_000_000_000; // 15 seconds refire TTL
-pub const PULSE_REFIRE_COOLDOWN_NS: u64 = 1_000_000_000; // 1 second cooldown
 /// Helper function for jitter-aware burst gap checking
 pub fn is_pulse_gap(previous_ns: u64, current_ns: u64) -> bool {
     let gap = current_ns.saturating_sub(previous_ns);

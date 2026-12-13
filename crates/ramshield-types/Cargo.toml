@@ -12,8 +12,5 @@ uuid = { version = "1", features = ["v4", "serde"] }
 [dev-dependencies]
 serde_json = "1"
 
-[features]
-storage = []
-
 [lints]
 workspace = true

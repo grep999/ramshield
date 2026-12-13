@@ -246,13 +246,6 @@ pub enum Origin {
     Incomplete = 2,
 }
 
-/// AS_PATH segment types
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AsPathSegType {
-    AsSet = 1,
-    AsSequence = 2,
-}
-
 /// NEXT_HOP attribute encoding
 pub fn encode_next_hop(ip: IpAddr) -> Vec<u8> {
     match ip {

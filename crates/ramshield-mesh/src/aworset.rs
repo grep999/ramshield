@@ -15,11 +15,6 @@ use std::sync::{
 };
 use uuid::Uuid;
 
-#[derive(Debug)]
-pub enum MeshError {
-    DotCounterExhausted,
-}
-
 /// Epoch tracking for peer acknowledgment safety
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PeerEpoch {
@@ -140,13 +135,6 @@ impl AworsetSnapshot {
         }
         Ok(())
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Element {
-    pub key: String,
-    pub dot: Dot,
-    pub removed: bool,
 }
 
 /// A recorded removal (tombstone) together with the per-peer acknowledgment

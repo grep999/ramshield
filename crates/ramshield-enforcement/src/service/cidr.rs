@@ -1,39 +1,6 @@
 use crate::*;
 
 impl EnforcementService {
-    /// Snapshot CIDR state for checkpoint: extracts absolute deadline from
-    /// the active expiration schedule. Permanent CIDRs (no expiration) are
-    /// emitted as `expires_at_ns: None`.
-    pub fn checkpoint_cidr_state(&self) -> Vec<CidrSnapshot> {
-        let now_unix_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let snapshots: Vec<CidrSnapshot> = self
-            .store
-            .active_cidrs
-            .iter()
-            .map(|e| *e.key())
-            .map(|network| CidrSnapshot {
-                network,
-                expires_at_ns: self
-                    .cidr_expirations
-                    .get(&network)
-                    .map(|&deadline| unix_ns_from_instant(deadline, now_unix_ns)),
-            })
-            .collect();
-        // N3: the ceiling counter and the active set must agree at this cold
-        // boundary. A panic between reserve's CAS and the map insert aborts the
-        // process (panic=abort) and replay rebuilds both, so this only catches a
-        // logic regression — but a silent drift would otherwise never surface.
-        debug_assert_eq!(
-            self.store.active_cidrs_len.load(Ordering::Relaxed),
-            snapshots.len(),
-            "active_cidrs_len drifted from active_cidrs set size"
-        );
-        snapshots
-    }
-
     pub fn remove_restored_cidr(&mut self, network: IpNetwork) {
         self.store.remove_active_cidr(&network);
         self.cidr_expirations.remove(&network);

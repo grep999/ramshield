@@ -16,7 +16,6 @@ libc = "0.2"
 
 [features]
 default = []
-elf = []
 
 [lints]
 workspace = true

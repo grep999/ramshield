@@ -13,7 +13,7 @@ use anyhow::Result;
 use ramshield_metrics::Metrics;
 use ramshield_storage::{
     BlockState, CidrReservation, IpRecord, Store, Value,
-    checkpoint_shared::{CheckpointShared, CidrSnapshot, SharedState},
+    checkpoint_shared::{CheckpointShared, SharedState},
     wal::{Wal, WalEntry},
 };
 use ramshield_types::{

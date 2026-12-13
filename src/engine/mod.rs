@@ -12,8 +12,6 @@ pub mod rss;
 pub mod synproxy;
 pub mod upstream;
 
-pub mod adapters;
-
 mod boot;
 
 use boot::boot_pipeline;
