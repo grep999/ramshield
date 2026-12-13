@@ -762,9 +762,29 @@ impl EnforcementService {
                     } else {
                         wal_lsn = self.append_mesh_wal_batch(&mutations)?;
                     }
+                    let mut crdt_rejected = false;
                     for delta in &deltas {
                         // F-019: record the removal's WAL position.
-                        mesh.merge_unblock_delta_at(delta, wal_lsn.unwrap_or(0));
+                        // CONC-001: refuse to unblock if the CRDT rejected the
+                        // tombstone (capacity/invalid dot). WAL is durable, so
+                        // report committed-but-not-applied like the block path
+                        // instead of diverging Store/XDP from the CRDT.
+                        // deepseek-review: no early return mid-loop — a partial
+                        // apply would diverge more; merge every delta, keep the
+                        // first rejection, fail the command at the end.
+                        if !mesh.merge_unblock_delta_at(delta, wal_lsn.unwrap_or(0)) {
+                            crdt_rejected = true;
+                        }
+                    }
+                    if crdt_rejected {
+                        return Ok(EnforceResult {
+                            decision_id: cmd.decision_id,
+                            committed: true,
+                            applied: false,
+                            wal_lsn,
+                            xdp_applied: false,
+                            error: Some("CRDT merge failed".into()),
+                        });
                     }
                     // Broadcast happens after the Store mutation, in the
                     // Unblock arm below, for the complete tombstone set.

@@ -115,7 +115,13 @@ impl EnforcementService {
         }
         if let Some(mesh) = &self.mesh_blocklist {
             // F-019: journal the removal's WAL position when we appended one.
-            mesh.merge_unblock_delta_at(delta, self.last_wal_lsn.unwrap_or(0));
+            // CONC-001: a CRDT-rejected tombstone must not proceed to release
+            // the aggregate Store projection; WAL is durable, surface failure.
+            if !mesh.merge_unblock_delta_at(delta, self.last_wal_lsn.unwrap_or(0)) {
+                return Err(EnforcementError::Crdt(
+                    "CRDT merge failed for unblock tombstone".into(),
+                ));
+            }
         }
         Ok(())
     }

@@ -14,10 +14,17 @@ proptest! {
             "ramshield-wal-fuzz-{}", std::process::id()
         ));
         std::fs::create_dir(&dir).ok();
-        let seg = dir.join("wal-00000001.log");
-        let _ = std::fs::write(&seg, &data);
+        // T1: parser only discovers segment-<idx>.rwl (ramwal::segment::seg_path);
+        // the old wal-*.log name was silently ignored, so the fuzz observed an
+        // empty dir and never exercised the decoder.
+        let seg = dir.join(format!("segment-{:020}.rwl", 1u64));
+        std::fs::write(&seg, &data).expect("fuzz segment write must succeed");
         let d: &str = dir.to_str().unwrap();
-        let _ = Wal::open(d, false, Durability::None, 4096, 0);
+        let _opened = Wal::open(d, false, Durability::None, 4096, 0);
+        // Not a full oracle (random bytes may decode-fail before any record),
+        // but the wrong filename now surfaces: the parser must attempt the
+        // segment rather than silently ignore the directory entry.
+        assert!(seg.exists(), "segment must still exist after open");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

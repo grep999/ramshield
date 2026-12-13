@@ -10,7 +10,7 @@ use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -571,6 +571,14 @@ fn complete_recovery(
         frame_count,
     };
     session.completed_proof = Some(proof.clone());
+    // F57-N3: a completed session's frames no longer count against the global
+    // recovery budget. Without this refund, every completed recovery left its
+    // entry_count charged forever and MAX_RECOVERY_TOTAL_ENTRIES became a
+    // permanent leak. The completed_proof is retained so a replayed Complete
+    // still returns the same proof (idempotent, checked above).
+    session.entry_count = 0;
+    session.frames.clear();
+    session.frames.shrink_to_fit();
     Some(proof)
 }
 
@@ -1973,6 +1981,22 @@ const MAX_REPLAY_CACHE: usize = MAX_RECOVERY_FRAMES + 4_096;
 
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Per-process random seed so a restart cannot reproduce another process's
+/// nonce stream. N4: `nanos ^ counter` alone could repeat after a restart
+/// inside a receiver's replay window (same subsec_nanos + same counter),
+/// causing a fail-closed drop. `RandomState` is the stdlib entropy source that
+/// needs no extra crate.
+static NONCE_SEED: OnceLock<u64> = OnceLock::new();
+
+fn nonce_seed() -> u64 {
+    *NONCE_SEED.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+    })
+}
+
 /// Unique-per-process nonce. Combined with the millisecond timestamp and the
 /// HMAC over (ts, nonce, node_id, body), a captured frame is distinguishable
 /// from a fresh one for as long as the timestamp window is open.
@@ -1983,7 +2007,7 @@ fn next_nonce() -> u64 {
         .map(|d| d.subsec_nanos() as u64)
         .unwrap_or_default();
     // Mix so two processes started in the same nanosecond still differ.
-    (nanos.rotate_left(17) ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1
+    (nonce_seed() ^ nanos.rotate_left(17) ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1
 }
 
 /// Bounded per-peer nonce replay cache.
@@ -2018,9 +2042,9 @@ mod frame_tests {
         MAX_READERS_PER_IP, MAX_SYNC_FRAME_ENTRIES, MeshHandle, MeshMessage, MeshMutationKind,
         MeshPeer, PeerSendOutcome, ReceivedMeshMessage, ReceivedRecovery, RecoveryAssembly,
         RecoveryProof, RecoveryWireMessage, ReplicatedMeshMutation, TombstoneAck, WireMessage,
-        canonical_tombstone_acks, chunk_sync, now_ms, push_frame_bytes, read_bounded_frame,
-        read_bounded_frame_with_timeout, sign, valid_message, valid_tombstone_acks,
-        validate_bind_args, verify, with_timeout, write_ack_with_timeout,
+        canonical_tombstone_acks, chunk_sync, next_nonce, now_ms, push_frame_bytes,
+        read_bounded_frame, read_bounded_frame_with_timeout, sign, valid_message,
+        valid_tombstone_acks, validate_bind_args, verify, with_timeout, write_ack_with_timeout,
     };
     use crate::aworset::{
         AworsetBlocklist, ClusterBlockDelta, ClusterDot, ClusterUnblockDelta, PeerEpoch,
@@ -3330,6 +3354,72 @@ mod frame_tests {
         assert!(
             ack.recovery_proof.is_none(),
             "no completion proof without a durable local LSN"
+        );
+    }
+
+    /// N4: nonces from next_nonce must never repeat within a window (a repeat
+    /// across a sender restart would trip the receiver replay cache).
+    #[test]
+    fn nonces_never_repeat() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..4096 {
+            assert!(seen.insert(next_nonce()), "nonce repeated");
+        }
+    }
+
+    /// F57-N3: completing a recovery must refund the session's global budget    /// (entry_count + frames) so repeated recoveries cannot permanently
+    /// exhaust MAX_RECOVERY_TOTAL_ENTRIES. The proof must stay idempotent.
+    #[test]
+    fn completed_recovery_refunds_the_global_budget() {
+        let generation = 7u64;
+        let recovery_id = uuid::Uuid::from_u128(99);
+        let boundary_lsn = 128u64;
+        let snap = super::canonical_snapshot(super::AworsetSnapshot::default()).expect("canonical");
+        let digest = super::canonical_snapshot_digest(&snap).expect("digest");
+        let sessions = std::sync::Arc::new(std::sync::Mutex::new(HashMap::from([(
+            2u32,
+            RecoveryAssembly {
+                generation,
+                recovery_id,
+                boundary_lsn,
+                snapshot_digest: digest.clone(),
+                frame_count: 1,
+                frames: vec![Some(super::RecoveryFramePayload {
+                    blocks: vec![],
+                    unblocks: vec![],
+                })],
+                entry_count: super::MAX_RECOVERY_TOTAL_ENTRIES,
+                completed_proof: None,
+            },
+        )])));
+        let proof = super::complete_recovery(
+            &sessions,
+            2,
+            generation,
+            recovery_id,
+            boundary_lsn,
+            &digest,
+            1,
+        )
+        .expect("well-formed recovery completes");
+        let guard = sessions.lock().unwrap();
+        let session = guard.get(&2).expect("session present");
+        assert!(
+            session.completed_proof.is_some(),
+            "completion keeps the proof for idempotent replay"
+        );
+        assert_eq!(
+            session.completed_proof.as_ref(),
+            Some(&proof),
+            "a replayed Complete returns the same proof"
+        );
+        assert_eq!(
+            session.entry_count, 0,
+            "completed session must refund the global entry budget (F57-N3)"
+        );
+        assert!(
+            session.frames.is_empty(),
+            "completed frames are reclaimed, not held against the frame budget"
         );
     }
 }

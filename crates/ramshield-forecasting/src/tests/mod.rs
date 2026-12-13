@@ -140,9 +140,14 @@ fn forecast_is_prior_and_non_mutating() {
 #[test]
 fn all_zero_window_skipped() {
     let store = Arc::new(Store::new(4));
-    let cfg = ForecastingConfig::default();
+    let cfg = ramshield_config::Config::default();
     let (tx, _rx) = mpsc::channel(8);
-    let fc = Forecaster::new(store.clone(), cfg, tx, Arc::new(Metrics::new()));
+    let fc = Forecaster::new(
+        store.clone(),
+        cfg.into_handle(),
+        tx,
+        Arc::new(Metrics::new()),
+    );
     // Must not panic / must early-return on all-zero subnet_window.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -158,9 +163,14 @@ fn all_zero_window_skipped() {
 #[test]
 fn preemptive_block_emits_for_hot_threats() {
     let store = Arc::new(Store::new(4));
-    let cfg = ForecastingConfig::default();
+    let cfg = ramshield_config::Config::default();
     let (tx, mut rx) = mpsc::channel(8);
-    let fc = Arc::new(Forecaster::new(store, cfg, tx, Arc::new(Metrics::new())));
+    let fc = Arc::new(Forecaster::new(
+        store,
+        cfg.into_handle(),
+        tx,
+        Arc::new(Metrics::new()),
+    ));
     let hot: std::net::IpAddr = "10.0.0.1".parse().unwrap();
     let cold: std::net::IpAddr = "10.0.0.2".parse().unwrap();
     let sample = vec![(hot, 0.9f32), (cold, 0.3f32)];
@@ -184,7 +194,7 @@ fn preemptive_block_emits_for_hot_threats() {
 #[test]
 fn rejected_forecast_block_is_not_counted_as_a_block() {
     let store = Arc::new(Store::new(4));
-    let cfg = ForecastingConfig::default();
+    let cfg = ramshield_config::Config::default();
     // Capacity 1, pre-filled: every try_send in preemptive_block must fail.
     let (tx, _rx) = mpsc::channel(1);
     tx.try_send(EnforceCommand {
@@ -202,7 +212,12 @@ fn rejected_forecast_block_is_not_counted_as_a_block() {
     })
     .expect("filler must fit in the empty channel");
     let metrics = Arc::new(Metrics::new());
-    let fc = Arc::new(Forecaster::new(store, cfg, tx, metrics.clone()));
+    let fc = Arc::new(Forecaster::new(
+        store,
+        cfg.into_handle(),
+        tx,
+        metrics.clone(),
+    ));
     let hot: std::net::IpAddr = "10.0.0.1".parse().unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -236,10 +251,15 @@ fn rejected_forecast_block_is_not_counted_as_a_block() {
 #[test]
 fn accepted_forecast_block_is_counted_once() {
     let store = Arc::new(Store::new(4));
-    let cfg = ForecastingConfig::default();
+    let cfg = ramshield_config::Config::default();
     let (tx, mut rx) = mpsc::channel(8);
     let metrics = Arc::new(Metrics::new());
-    let fc = Arc::new(Forecaster::new(store, cfg, tx, metrics.clone()));
+    let fc = Arc::new(Forecaster::new(
+        store,
+        cfg.into_handle(),
+        tx,
+        metrics.clone(),
+    ));
     let hot: std::net::IpAddr = "10.0.0.1".parse().unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -478,5 +498,26 @@ fn bayesian_cold_start_requires_higher_confidence() {
         warm_decision.is_some(),
         "warm system should detect sustained attack: {:?}",
         warm_decision
+    );
+}
+
+/// ARCH-01: the forecaster must read config live from the shared handle, not a
+/// clone frozen at boot, or a dashboard config swap never reaches forecasting.
+#[test]
+fn arch01_config_is_read_live_not_frozen_at_boot() {
+    let store = Arc::new(Store::new(4));
+    let (tx, _rx) = mpsc::channel(8);
+    let mut cfg = ramshield_config::Config::default();
+    cfg.forecasting.min_entropy = 1.0;
+    let handle = cfg.into_handle();
+    let fc = Forecaster::new(store, handle.clone(), tx, Arc::new(Metrics::new()));
+    assert_eq!(fc.current_config().min_entropy, 1.0);
+    let mut next = ramshield_config::Config::default();
+    next.forecasting.min_entropy = 2.0;
+    handle.store(Arc::new(next));
+    assert_eq!(
+        fc.current_config().min_entropy,
+        2.0,
+        "forecaster still sees the boot-time config (ARCH-01 regression)"
     );
 }

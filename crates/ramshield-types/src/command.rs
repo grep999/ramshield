@@ -62,6 +62,8 @@ pub enum EnforcementError {
     Storage(String),
     #[error("XDP error: {0}")]
     Xdp(String),
+    #[error("CRDT error: {0}")]
+    Crdt(String),
     #[error("Duplicate decision_id: {0}")]
     Duplicate(Uuid),
     #[error("Invalid command: {0}")]

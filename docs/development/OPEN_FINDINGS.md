@@ -81,6 +81,11 @@ are the ones used here.
 | F19 | Two helper scripts read `config.prod.toml.example`, which does not exist on master | P3 | **FIXED** — the dead read is gone and the other script reads the baseline | no |
 | F20 | `scripts/network_create.py`'s `dual` family produces IPv4 only | P3 | **FIXED** — `dual` now emits a /24 and a /64 per index | no |
 | F21 | `scripts/xdp_netns_sim.py` ignores `--dashboard` in its pre-flight check | P3 | **FIXED** — the pre-flight uses the parsed dashboard URL | no |
+| **F55** | **#99 forgeable shared peer HMAC identity** | **P1 (security)** | **OPEN — VALID, verified against source**; scope widened to per-origin op signing (N1) + recipient binding (N2). Blocked on protocol decision. See `docs/process/REVIEW_LOG/issue-verification-2026-12-13.md` (`3d980ace`) | **yes** — per-origin signing vs recipient binding vs wire rule |
+| F56 | #100 independent adversarial review gate | P1 (process) | **OPEN — BLOCKED on F55**: no asymmetric code exists to review | no |
+| **F57** | **#101 recovery state + causal ACK restart-safety** | **P2** | **OPEN — PARTIAL**: durable-ack gate + proof landed; restart reconstruction absent. NEW sub-defects: **N3 (eviction leak) FIXED in working tree** — `complete_recovery` now refunds entry_count+frames on completion (test `completed_recovery_refunds_the_global_budget`); **N4** (nonce repeat) **FIXED in working tree** — `next_nonce` seeds from a per-process random mix (test `nonces_never_repeat`) | **yes** — digest invariant conflicts with F-037's exclusion of tombstone epochs/acks |
+| **F58** | **#17 mesh acceptance blockers** | **P1 (acceptance)** | **OPEN — VALID**: P1 = F55 gap (no forged-origin negative test); P2 convergence still a prototype; P3 no default-enable path | no — depends on F55 |
+| F59 | #35 resource optimization (mesh-relevant) | P3 (optimization) | **OPEN — PARTIAL**: bounds exist (`MAX_INCOMING_QUEUE=2048`, `MAX_RECOVERY_ENTRIES/MIN_TOTAL=65_536`, `MAX_RECOVERY_SNAPSHOT_BYTES=64MiB`, `MAX_CONFIGURED_PEERS=256`); the shared N3 leak is tracked under F57; baseline-config claims ungroundable in mesh sources | no — see F57 |
 
 ---
 
@@ -1903,5 +1908,117 @@ Found by the 2026-10-22 full-codebase audit.
 ### Closure criterion
 
 The scheduled workflows either target the default branch or are deleted.
+
+---
+
+## F55 — #99 forgeable shared peer HMAC identity
+
+**Status:** OPEN — VALID (verified against source; blocked on owner protocol decision)
+**Files:** `crates/ramshield-mesh/src/transport.rs` (`:587`, `:628`, `:1325`, `:1461`, `:1681`–`:1714`)
+**Severity:** P1 (security)
+**Source:** `docs/process/REVIEW_LOG/issue-verification-2026-12-13.md` (`3d980ace`), hive round 2, base `origin/master 36a2c8b3`.
+
+### The defect
+
+Symmetric HMAC only — `type HmacSha256 = Hmac<Sha256>`; `trusted_keys: Arc<HashMap<u32, Vec<u8>>>` (`transport.rs:587`, built `:628`) means every node holds every peer's key, so node A can sign a frame that claims to be node B. The MAC payload `serde_json::to_vec(&(ts_ms, nonce, self.node_id, &body))` (`:1325`) binds ts, nonce, sender, body — **no recipient, no protocol version, no message-kind domain tag** — so a captured A→B frame replays and verifies at C.
+
+### Required fix
+
+Raise to per-origin operation signing (N1) and recipient binding (N2) so a peer holding shared keys still cannot forge another origin:
+
+- N1: Block/Sync dots are only checked `!= 0` (`:1681`–`:1714`); `read_stream` rejects only `WalBatch { source_node_id != env.node_id }` (`:1461`). Operations must be signed per origin, or origin≠sender rejected at the wire.
+- N2: add recipient id and a message-kind domain tag to the MAC input.
+
+### Closure criterion
+
+A negative test proves a compromised peer cannot forge a Block/Sync delta attributed to another origin, and a captured frame does not verify at a third node.
+
+### Notes for whoever picks it up
+
+Envelope-level signing alone cannot satisfy #17-P1. The remediation bar is higher than the #99 text states: it must cover N1 + N2. Owner must choose the wire shape (per-origin per-op signatures vs reject-origin≠sender) before code. **Update (2026-12-13, verified): reject-origin≠sender is INVALID** — direct Block/Unblock messages are gossip-relayed (a peer re-broadcasts another origin's delta for duplicate-delivery convergence; `three_node_duplicate_converges_over_real_tcp` fails if origin is bound to sender). The only correct shape is per-origin operation signing (N1) plus recipient binding (N2).
+
+---
+
+## F56 — #100 independent adversarial review gate
+
+**Status:** OPEN — BLOCKED on F55
+**Files:** n/a (gate)
+**Severity:** P1 (process/security)
+**Source:** `issue-verification-2026-12-13.md` (`3d980ace`).
+
+### What it is
+
+#100 asks for an independent adversarial review gate on the mesh crypto. No asymmetric implementation exists (only `HmacSha256`/`sign`/`verify`), so there is nothing to review until F55 produces code.
+
+### Closure criterion
+
+The gate exists and reviews the asymmetric/provenance code F55 lands; keep open, blocked-on-F55 until then.
+
+---
+
+## F57 — #101 recovery state + causal ACK restart-safety
+
+**Status:** OPEN — PARTIAL (durable-ack gate landed; restart reconstruction absent; N3/N4 new)
+**Files:** `crates/ramshield-mesh/src/{lib,condition_sync,transport}.rs`
+**Severity:** P2 (durability)
+**Source:** `issue-verification-2026-12-13.md` (`3d980ace`).
+
+### What landed
+
+Durable-ack gate (`acknowledge_inner`: `accepted && recovery_durable`), proof struct with `boundary_lsn`, sender-side completion gating; test `recovery_completion_proof_requires_a_durable_ack_lsn`. Verified present.
+
+### The remaining defect
+
+`receiver_recovery` / `sync_states` are plain in-memory maps, never serialized — no restart reconstruction (verified: no serde/restore path). Design conflict: `canonical_snapshot_digest` excludes tombstone epochs + peer acks by F-037 rationale (wire projection only), which conflicts with the issue's digest invariant — protocol decision, not a bug fix.
+
+### NEW sub-defects (verified)
+
+- **N3 (P2, eviction leak) — FIXED in working tree (2026-12-13):** `complete_recovery` now zeroes `entry_count` and releases `frames` once `completed_proof` is set, keeping the proof for idempotent replay. `MAX_RECOVERY_TOTAL_ENTRIES` is a live sum over `sessions[].entry_count` (`transport.rs:456`), so the refund is a true refund. Test: `completed_recovery_refunds_the_global_budget`. Residual: the per-peer session entry itself stays (keyed by `node_id`, replaced on the next recovery generation — bounded by `MAX_CONFIGURED_PEERS`, not unbounded).
+- **N4 (P3, nonce repeat) — FIXED in working tree (2026-12-13):** `next_nonce()` mixes a per-process random seed, so a restart no longer re-emits nonces a receiver still holds in its replay window. Test: `nonces_never_repeat`.
+
+### Closure criterion
+
+Restart reconstructs recovery/ack state durably; N3 has an eviction/refund path proven by a test that runs >65,536 completed sessions and still admits a new one; N4 proven not to repeat within the replay window, or the window handles it without permanent drop.
+
+### Notes for whoever picks it up
+
+N3 is small and independent — it can land before the digest/restart protocol decision. Suggested order per the ledger: F55 → F56 → F57-N3 → F59 measurement.
+
+---
+
+## F58 — #17 mesh acceptance blockers
+
+**Status:** OPEN — VALID (P1/P2 open; depends on F55)
+**Files:** `crates/ramshield-mesh/src/condition_sync.rs` (header), `Cargo.toml` (feature gating)
+**Severity:** P1 (acceptance)
+**Source:** `issue-verification-2026-12-13.md` (`3d980ace`).
+
+### What it is
+
+- P1 = F55 gap: no asymmetric code and no forged-origin negative test.
+- P2: `condition_sync.rs`'s own header says convergence guarantees "remain a prototype until network-fault and concurrent-pagination acceptance tests pass".
+- P3: mesh has no default-enable path (explicit `bind` only).
+- P0 items are CI/workflow, not crate sources.
+
+### Closure criterion
+
+All P1/P2/P3 mesh acceptance items pass with the named tests; P0 CI tracked separately.
+
+---
+
+## F59 — #35 resource optimization (mesh-relevant)
+
+**Status:** OPEN — PARTIAL (bounds exist; N3 leak tracked under F57)
+**Files:** `crates/ramshield-mesh/src/lib.rs` (bound constants)
+**Severity:** P3 (optimization)
+**Source:** `issue-verification-2026-12-13.md` (`3d980ace`).
+
+### What it is
+
+Baseline-config claims in #35 are ungroundable in mesh sources. Mesh-relevant: bounds exist (`MAX_INCOMING_QUEUE=2048`, `MAX_RECOVERY_ENTRIES=65_536`, `MAX_RECOVERY_SNAPSHOT_BYTES=64MiB`, `MAX_CONFIGURED_PEERS=256`), but N3 (F57) shows `MAX_RECOVERY_TOTAL_ENTRIES` behaves as a permanent leak — a #35 "no unbounded growth" acceptance item.
+
+### Closure criterion
+
+N3 fixed (via F57) closes the mesh-side growth item; remaining #35 work is baseline measurement, out of mesh-crate scope.
 
 ---

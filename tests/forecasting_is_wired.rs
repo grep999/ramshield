@@ -42,7 +42,7 @@ fn the_daemon_constructs_the_forecaster() {
 fn the_forecaster_reads_the_min_entropy_knob() {
     let forecaster = read("crates/ramshield-forecasting/src/forecaster.rs");
     assert!(
-        forecaster.contains("self.config.min_entropy"),
+        forecaster.contains("self.config.load().forecasting.min_entropy"),
         "the forecaster must read forecasting.min_entropy, or the knob is validated and \
          never read"
     );

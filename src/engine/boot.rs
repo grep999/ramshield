@@ -736,7 +736,8 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
     if cfg_snapshot.forecasting.enabled {
         let forecaster = Arc::new(ramshield_forecasting::Forecaster::new(
             store.clone(),
-            cfg_snapshot.forecasting.clone(),
+            // ARCH-01: live handle so dashboard config changes reach forecasting.
+            cfg_handle.clone(),
             engine.enforcement_tx.clone(),
             metrics.clone(),
         ));
@@ -807,6 +808,15 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
         ));
         tracing::info!(peer = %cfg_snapshot.bgp.peer_ip, "BGP RTBH speaker task started");
     }
+    // ARCH-02: fail closed like mesh instead of silently ignoring bgp.enabled
+    // when the binary was built without the bgp feature.
+    #[cfg(not(feature = "bgp"))]
+    if cfg_snapshot.bgp.enabled {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "bgp.enabled=true but this binary was built without the bgp feature",
+        ));
+    }
 
     // Capture for checkpoint loop before store is moved into server.
     let store_arc = store.clone();
@@ -833,6 +843,21 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
     // Pipeline is genuinely serving: enforcement, detection, IPC all running.
     // boot_pipeline blocks in select! below until shutdown, so this is the
     // one place readiness can be observed while the daemon is live.
+    // CF-08: the enforcement actor runs its initial store→XDP reconcile in its
+    // own task (service/run.rs) and boot does not await it, so reporting ready
+    // here could say Protected while blocked entries are not yet projected.
+    // Wait (bounded) for that first reconcile to succeed; a failing reconcile
+    // leaves the stale flag set, so health still surfaces it as Degraded/Failed
+    // instead of hanging boot.
+    // ponytail: 2s poll; swap for a oneshot from the actor if boot latency matters.
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while metrics.reconcile_last_success_unix.load(Ordering::Acquire) == 0
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
     engine.pipeline_ready.store(true, Ordering::Release);
     // Signal startup readiness to main BEFORE blocking on shutdown select!.
     // boot_pipeline only returns when shutdown fires, so we send here.

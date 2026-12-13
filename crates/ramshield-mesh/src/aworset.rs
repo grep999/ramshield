@@ -744,6 +744,10 @@ impl AworsetBlocklist {
     /// F-019: record the local WAL LSN of the removal so GC can require the
     /// peer's acknowledged LSN to cover it. Callers without an LSN keep the
     /// legacy epoch-only rule (removal_lsn = 0).
+    /// Returns ACCEPTANCE, not "changed": `true` when the tombstone holds
+    /// (including idempotent duplicate redelivery), `false` only when the dot
+    /// was rejected (invalid dot, or refused at recovery capacity) — a
+    /// duplicate must not fail closed the unblock path.
     pub fn merge_unblock_delta_at(&self, delta: &ClusterUnblockDelta, removal_lsn: u64) -> bool {
         self.merge_unblock_delta_inner(delta, Some(removal_lsn))
     }
@@ -779,23 +783,27 @@ impl AworsetBlocklist {
             );
             return false;
         }
-        let mut changed = false;
         let created_at_epochs = self.ack_baseline();
+        let created_at_epochs_for_update = created_at_epochs.clone();
         self.tombstones
             .entry(key)
             .and_modify(|existing| {
                 if delta.dot.counter > existing.counter {
                     existing.counter = delta.dot.counter;
-                    changed = true;
+                    // CONC-002: a higher-counter re-removal is a new event; its
+                    // GC baseline and WAL watermark must advance too, otherwise
+                    // gc_tombstones can collect on acks predating this removal
+                    // and a delayed stale block resurrects.
+                    if let Some(lsn) = removal_lsn {
+                        existing.removal_lsn = lsn;
+                    }
+                    existing.created_at_epochs = created_at_epochs_for_update.clone();
                 }
             })
-            .or_insert_with(|| {
-                changed = true;
-                TombstoneState {
-                    counter: delta.dot.counter,
-                    removal_lsn: removal_lsn.unwrap_or(0),
-                    created_at_epochs,
-                }
+            .or_insert_with(|| TombstoneState {
+                counter: delta.dot.counter,
+                removal_lsn: removal_lsn.unwrap_or(0),
+                created_at_epochs,
             });
         // ponytail: avoid let-chains; drop the DashMap guard before remove.
         if self
@@ -803,9 +811,13 @@ impl AworsetBlocklist {
             .get(&key)
             .is_some_and(|entry| entry.value().0 <= delta.dot.counter)
         {
-            changed |= self.entries.remove(&key).is_some();
+            let _ = self.entries.remove(&key);
         }
-        changed
+        // CONC-001/glm-review: `changed == false` also covers a benign duplicate
+        // redelivery (counter <= existing counter). The boolean is ACCEPTANCE,
+        // not "changed": rejected only when invalid dot / capacity refusal left
+        // no tombstone. A duplicate must not fail closed the unblock path.
+        self.tombstones.contains_key(&key)
     }
     pub fn merge_unblock_delta(&self, delta: &ClusterUnblockDelta) -> bool {
         self.merge_unblock_delta_inner(delta, None)

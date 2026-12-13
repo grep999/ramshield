@@ -328,7 +328,7 @@ pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Result
             };
             // Store-level TTL (secs) for its passive expiry wheel; the
             // enforcement ring re-arms below from the same deadline.
-            let _ttl_secs = match verdict {
+            let ttl_secs = match verdict {
                 ExpiryVerdict::Live { remaining_ns } => {
                     let secs = remaining_ns.div_ceil(1_000_000_000);
                     if let Some(deadline) = snap_ip.expires_at_ns {
@@ -343,7 +343,7 @@ pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Result
             // full replay with NO seed, so the replay cleanup has no seed IPs
             // and a stale record (unblocked in the WAL tail) would survive.
             // Clear everything restored so far before propagating the error.
-            if let Err(e) = store.insert(snap_ip.ip, Value::IpRecord(rec), None, ram_lim) {
+            if let Err(e) = store.insert(snap_ip.ip, Value::IpRecord(rec), ttl_secs, ram_lim) {
                 for ip in &snapshot_blocked_ips {
                     store.remove(ip);
                 }

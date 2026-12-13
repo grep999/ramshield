@@ -15,7 +15,7 @@
 //! - **PeakReservoir**: Empirical quantile of forecast residuals (legacy,
 //!   transitional — remove v0.4).
 
-use ramshield_config::ForecastingConfig;
+use ramshield_config::ConfigHandle;
 use ramshield_metrics::Metrics;
 use ramshield_storage::Store;
 use ramshield_types::{EnforceAction, EnforceCommand};
@@ -131,7 +131,11 @@ pub struct HypothesisTracker {
 /// - Shannon entropy computed inline in tick_hw for Bayesian input
 pub struct Forecaster {
     store: Arc<Store>,
-    config: ForecastingConfig,
+    // ARCH-01: live handle, not an owned clone. The daemon swaps the whole
+    // Config in an ArcSwap (engine.config); an owned ForecastingConfig froze
+    // the forecaster's view at boot, so a dashboard config change never
+    // reached forecasting. Read through the handle at each use.
+    config: ConfigHandle,
     enforcement_tx: mpsc::Sender<EnforceCommand>,
     metrics: Arc<Metrics>,
     hw: tokio::sync::Mutex<HoltWinters>,

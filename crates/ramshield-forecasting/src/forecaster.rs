@@ -61,17 +61,29 @@ impl PeakReservoir {
 }
 
 impl Forecaster {
+    /// ARCH-01 test hook: the config the next tick would read.
+    #[cfg(test)]
+    pub(crate) fn current_config(&self) -> ramshield_config::ForecastingConfig {
+        self.config.load().forecasting.clone()
+    }
+
     pub fn new(
         store: Arc<Store>,
-        config: ForecastingConfig,
+        config: ConfigHandle,
         enforcement_tx: mpsc::Sender<EnforceCommand>,
         metrics: Arc<Metrics>,
     ) -> Self {
+        // Seed the Holt-Winters tunables from the boot-time config. ARCH-01
+        // only makes min_entropy / anomaly_zscore live (re-read per tick below):
+        // re-seeding alpha/beta/gamma/seasonality mid-stream invalidates the
+        // fitted filter state and needs a deliberate reset path.
+        // ponytail: extend to live HW tunables when such a reset path exists.
+        let fc = config.load().forecasting.clone();
         let hw = HoltWinters::new(
-            config.ewma_alpha,
-            config.hw_beta,
-            config.hw_gamma,
-            config.seasonality_period,
+            fc.ewma_alpha,
+            fc.hw_beta,
+            fc.hw_gamma,
+            fc.seasonality_period,
         );
         Self {
             store,
@@ -194,7 +206,7 @@ impl Forecaster {
         // legitimate spread-out surge) but a narrowing - the anomaly the
         // forecaster exists to see. The knob was validated and
         // documented and never read (F-23).
-        let concentrated = h < self.config.min_entropy;
+        let concentrated = h < self.config.load().forecasting.min_entropy;
 
         // ── Bayesian update ──────────────────────────────────────────────────
         let hypothesis = {
@@ -267,7 +279,11 @@ impl Forecaster {
                     // spreading out - it is a narrowing.
                     warn!(
                         "BAYESIAN H3 ENTROPY-ANOMALY conf={:.2} ΔH(1t)={:.2} entropy={:.2} < min_entropy={:.2} rps={:.1} — no block",
-                        conf, delta_h, h, self.config.min_entropy, rps
+                        conf,
+                        delta_h,
+                        h,
+                        self.config.load().forecasting.min_entropy,
+                        rps
                     );
                 } else {
                     info!(
@@ -291,14 +307,19 @@ impl Forecaster {
         }
 
         // ── Legacy fallback: EWMA peak alarm (transitional, remove in v0.4) ─
-        let spot_alarm = self.peaks.lock().await.extreme_quantile(0.001).map_or(
-            z > self.config.anomaly_zscore,
-            |q| {
-                let dev = (rps - f).abs();
-                dev > q
-            },
-        );
-        if spot_alarm && z > self.config.anomaly_zscore && hypothesis.is_none() {
+        // ARCH-01: single load per tick — two loads could straddle a config
+        // swap and suppress an already-computed alarm.
+        let anomaly_zscore = self.config.load().forecasting.anomaly_zscore;
+        let spot_alarm =
+            self.peaks
+                .lock()
+                .await
+                .extreme_quantile(0.001)
+                .map_or(z > anomaly_zscore, |q| {
+                    let dev = (rps - f).abs();
+                    dev > q
+                });
+        if spot_alarm && z > anomaly_zscore && hypothesis.is_none() {
             warn!("LEGACY SPOT z={:.2} rps={:.1}", z, rps);
             self.preemptive_block(&threat_sample).await;
         }

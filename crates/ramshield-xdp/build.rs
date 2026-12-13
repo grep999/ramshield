@@ -14,6 +14,10 @@ fn main() {
     println!("cargo:rerun-if-changed=ramshield-xdp-bpf/src/main.rs");
     println!("cargo:rerun-if-changed=ramshield-xdp-bpf/Cargo.toml");
     println!("cargo:rerun-if-changed=bpf/main.rs");
+    // RS-A8-01: the BPF map size is baked at compile time from BLOCKLIST_CAP.
+    // Without this the outer build script is cached and a changed cap yields a
+    // stale-size kernel ELF while userspace admit_resident uses the new value.
+    println!("cargo:rerun-if-env-changed=BLOCKLIST_CAP");
 
     let out_dir = match env::var("OUT_DIR") {
         Ok(v) => PathBuf::from(v),
@@ -71,6 +75,11 @@ fn try_aya_build(dest: &Path) -> bool {
     // Strip both wrappers so the child uses the real rustc.
     cmd.env_remove("RUSTC_WORKSPACE_WRAPPER");
     cmd.env_remove("RUSTC_WRAPPER");
+    // RS-A8-01: pass BLOCKLIST_CAP explicitly so the nested build cannot
+    // inherit a stale value and diverge from the userspace capacity read.
+    if let Ok(cap) = env::var("BLOCKLIST_CAP") {
+        cmd.env("BLOCKLIST_CAP", cap);
+    }
     if let Some(home) = env::var_os("HOME") {
         let extra = PathBuf::from(home).join(".local/bin");
         let path = env::var("PATH").unwrap_or_default();
