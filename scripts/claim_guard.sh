@@ -71,7 +71,7 @@ scan GLYPH_SCOPE 'fleet signals' "mesh is disabled in production; do not claim f
 # docs/BENCHMARKS.md stay exempt: the record, not the pitch.
 doc_files=()
 while IFS= read -r f; do doc_files+=("$f"); done < <(
-    find docs -name '*.md' -not -path 'docs/archive/*' ! -path 'docs/BENCHMARKS.md'
+    find docs -name '*.md' -not -path 'docs/archive/*' -not -path 'docs/process/*'
 )
 if [[ ${#doc_files[@]} -eq 0 ]]; then
     err "no docs/ files found (docs/ missing or unreadable)"
