@@ -202,6 +202,7 @@ mod tests {
         let intent = Intent::new(&base, "e", 0, 60).unwrap();
         let setters: &[fn(&mut Decision)] = &[
             |d| d.action.as_mut().unwrap().target = Some(1),
+            |d| d.action.as_mut().unwrap().kind = ActionKind::Flowspec,
             |d| d.action.as_mut().unwrap().effect = 0.5,
             |d| d.action.as_mut().unwrap().efficacy = Some(crate::efficacy::Beta::new(2.0, 3.0)),
             |d| d.action.as_mut().unwrap().collateral = 0.5,
