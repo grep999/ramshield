@@ -624,6 +624,10 @@ pub struct MeshHandle {
     signing: Arc<SigningKey>,
     /// Monotonic per-destination frame sequence (transcript-bound).
     send_seq: Arc<StdMutex<HashMap<u32, u64>>>,
+    /// Per-peer epoch bump (MESH-08): epochs derive from boot time and only
+    /// move forward; a resync request raises this peer's epoch past the
+    /// receiver's observed epoch without a restart.
+    send_epoch_bump: Arc<StdMutex<HashMap<u32, u64>>>,
     /// Highest sequence accepted per sender; strict increase required within
     /// an epoch, rebase on epoch change (F55/#99 F2).
     recv_seq: Arc<StdMutex<HashMap<u32, u64>>>,
@@ -761,7 +765,9 @@ impl MeshHandle {
         let local_addr = listener.local_addr()?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let recv_seq = Arc::new(StdMutex::new(match &seq_state_path {
-            Some(path) => Self::load_seq_state(path),
+            // MESH-06: fail closed — a corrupt existing state file aborts bind
+            // instead of silently resetting replay protection.
+            Some(path) => Self::load_seq_state(path)?,
             None => HashMap::new(),
         }));
         let handle = Self {
@@ -771,6 +777,7 @@ impl MeshHandle {
             trusted_keys: Arc::new(trusted_keys),
             signing: Arc::new(signing),
             send_seq: Arc::new(StdMutex::new(HashMap::new())),
+            send_epoch_bump: Arc::new(StdMutex::new(HashMap::new())),
             recv_seq,
             ack_seq_seen: Arc::new(StdMutex::new(HashMap::new())),
             resync_sent: Arc::new(StdMutex::new(HashMap::new())),
@@ -1417,48 +1424,51 @@ impl MeshHandle {
     }
 
     /// Load the persisted per-peer last-accepted sequence map (F55/#99 F4). A
-    /// missing file is a fresh node; a corrupt file must not block mesh startup,
-    /// so it is treated as fresh with a warning (the replay window reopens only
-    /// for frames still inside the clock-skew window).
-    fn load_seq_state(path: &Path) -> HashMap<u32, u64> {
+    /// Load the persisted per-peer last-accepted sequence map (MESH-06,
+    /// fail closed): a genuinely absent file is a fresh node and starts with
+    /// empty slots; a corrupt, truncated, or unreadable EXISTING file must
+    /// never silently reset replay protection, so bind fails.
+    fn load_seq_state(path: &Path) -> std::io::Result<HashMap<u32, u64>> {
         match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                warn!(
-                    path = %path.display(),
-                    error = %error,
-                    "mesh sequence state file unreadable; starting with empty receive slots"
-                );
-                HashMap::new()
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
+                std::io::Error::other(format!(
+                    "mesh sequence state file {} is corrupt ({}); refusing to reset replay protection; delete the file only after confirming the node is being reinitialized",
+                    path.display(),
+                    error
+                ))
             }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-            Err(error) => {
-                warn!(
-                    path = %path.display(),
-                    error = %error,
-                    "mesh sequence state file unreadable; starting with empty receive slots"
-                );
-                HashMap::new()
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+            Err(error) => Err(std::io::Error::other(format!(
+                "mesh sequence state file {} unreadable ({}); refusing to reset replay protection",
+                path.display(),
+                error
+            ))),
         }
     }
 
-    /// Atomic write-through of the per-peer last-accepted sequence map
-    /// (F55/#99 F4). Write-to-temp + rename, so a crash mid-write never leaves a
-    /// torn state file behind.
-    fn persist_seq_state(path: &Path, seqs: &HashMap<u32, u64>) {
+    /// Durable write-through of the per-peer last-accepted sequence map
+    /// (MESH-07): the temporary file is fsynced before rename and the
+    /// containing directory is fsynced after, so a crash mid-write never
+    /// leaves a torn or lost state file behind. Errors propagate: the caller
+    /// must refuse a durable-acceptance ACK when this fails.
+    fn persist_seq_state(path: &Path, seqs: &HashMap<u32, u64>) -> std::io::Result<()> {
+        use std::io::Write as _;
         let tmp = path.with_extension("json.tmp");
-        let write = || -> std::io::Result<()> {
-            let bytes = serde_json::to_vec(seqs).map_err(std::io::Error::other)?;
-            std::fs::write(&tmp, bytes)?;
-            std::fs::rename(&tmp, path)
-        };
-        if let Err(error) = write() {
-            warn!(
-                path = %path.display(),
-                error = %error,
-                "mesh sequence state persist failed; replay window may reopen on restart"
-            );
+        let bytes = serde_json::to_vec(seqs).map_err(std::io::Error::other)?;
+        {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
         }
+        std::fs::rename(&tmp, path)?;
+        // ponytail: nested if reads clearer than a tuple-let here.
+        #[allow(clippy::collapsible_if)]
+        if let Some(dir) = path.parent() {
+            if let Ok(handle) = std::fs::File::open(dir) {
+                let _ = handle.sync_all();
+            }
+        }
+        Ok(())
     }
 
     async fn send_to_ack<B: Into<WireMessage>>(
@@ -1487,7 +1497,9 @@ impl MeshHandle {
                 .send_seq
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let seq = seqs.entry(peer_node_id).or_insert_with(seq_epoch_base);
+            let seq = seqs
+                .entry(peer_node_id)
+                .or_insert_with(|| self.seq_epoch_base_for(peer_node_id));
             *seq += 1;
             *seq
         };
@@ -1657,14 +1669,32 @@ impl MeshHandle {
             );
             return;
         }
-        // Strict monotonic per-sender sequence within an epoch (F55/#99 F1/F2):
-        // high bits of seq carry the sender's per-process epoch; a new epoch
-        // means the sender restarted (or resynced) and rebases. A forward jump
-        // beyond SEQ_MAX_JUMP inside one epoch is treated as sequence
-        // poisoning: the frame is rejected and a signed resync request asks
-        // the sender to move into a fresh epoch.
-        let mut seq_advanced = false;
+        // Replay defence FIRST (MESH-10): the nonce is admitted before any
+        // sequence mutation, so a replayed nonce can never consume accepted
+        // sequence state. Nonce and sequence admission below form one
+        // transaction: a frame is either fully accepted or leaves the durable
+        // replay state untouched.
+        {
+            let mut cache = self.replay_cache.lock().await;
+            if !cache.insert(env.node_id, env.ts_ms, env.nonce, now_ms()) {
+                warn!(
+                    node_id = env.node_id,
+                    nonce = env.nonce,
+                    "mesh frame rejected: replayed nonce"
+                );
+                return;
+            }
+        }
+        // Strict monotonic per-sender sequence within an epoch (MESH-08):
+        // high bits of seq carry the sender's epoch, which is derived from
+        // the sender's boot time and only ever moves FORWARD (bumped past the
+        // receiver's observed epoch on resync). An epoch OLDER than the
+        // stored one is a rollback attempt and is rejected, never rebased.
+        // A forward jump beyond SEQ_MAX_JUMP inside one epoch is treated as
+        // sequence poisoning: the frame is rejected and a signed resync
+        // request asks the sender to move into a newer epoch.
         let mut seq_poisoned = false;
+        let mut persist_failed = false;
         {
             let mut seqs = self
                 .recv_seq
@@ -1673,11 +1703,20 @@ impl MeshHandle {
             let last = seqs.entry(env.node_id).or_insert(0);
             let last_epoch = *last >> SEQ_COUNTER_BITS;
             let epoch = env.seq >> SEQ_COUNTER_BITS;
-            if epoch != last_epoch {
-                // New epoch: rebase. The nonce cache and timestamp window
-                // still block pre-restart replayed frames during the rebase.
+            if epoch < last_epoch {
+                warn!(
+                    node_id = env.node_id,
+                    seq = env.seq,
+                    last = *last,
+                    "mesh frame rejected: stale epoch (rollback)"
+                );
+                return;
+            } else if epoch > last_epoch || *last == 0 {
+                // First contact (whole-slot sentinel 0) or a strictly newer
+                // epoch: legitimate restart/resync, rebase. The nonce
+                // admission above plus the timestamp window block pre-restart
+                // replayed frames.
                 *last = env.seq;
-                seq_advanced = true;
             } else if env.seq <= *last {
                 warn!(
                     node_id = env.node_id,
@@ -1697,39 +1736,46 @@ impl MeshHandle {
                 seq_poisoned = true;
             } else {
                 *last = env.seq;
-                seq_advanced = true;
             }
-        }
-        if seq_advanced {
-            // F55/#99 F4: write-through the receive slots so a captured frame
-            // cannot be replayed after this node restarts.
-            // ponytail: per-accept atomic write; batch if profiling shows I/O
-            // pressure (bounded by frame rate, not by peer count).
-            if let Some(path) = &self.seq_state_path {
-                let seqs = self
-                    .recv_seq
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone();
-                Self::persist_seq_state(path, &seqs);
+            if !seq_poisoned {
+                // MESH-09: persist while holding the receive lock, so two
+                // concurrent receive tasks can never write an older snapshot
+                // over a newer one — the last writer observed the newest map.
+                // ponytail: one fsynced write per accepted frame; batch or
+                // offload to a persistence actor if profiling shows I/O is
+                // the bottleneck.
+                if let Some(path) = &self.seq_state_path {
+                    let updated = seqs.clone();
+                    if let Err(error) = Self::persist_seq_state(path, &updated) {
+                        warn!(
+                            path = %path.display(),
+                            error = %error,
+                            "mesh sequence state persist failed; frame NOT durably accepted"
+                        );
+                        persist_failed = true;
+                    }
+                }
             }
         }
         if seq_poisoned {
             self.request_resync(env.node_id).await;
             return;
         }
-        // Replay defence: remember each accepted nonce per peer so a captured
-        // frame is rejected on its second copy even inside the skew window.
-        {
-            let mut cache = self.replay_cache.lock().await;
-            if !cache.insert(env.node_id, env.ts_ms, env.nonce, now_ms()) {
-                warn!(
-                    node_id = env.node_id,
-                    nonce = env.nonce,
-                    "mesh frame rejected: replayed nonce"
-                );
-                return;
-            }
+        if persist_failed {
+            // MESH-07: never ACK durable acceptance when the security state
+            // did not persist; the frame is refused and the peer retries.
+            self.send_ack_frame(
+                &mut stream,
+                env.nonce,
+                env.node_id,
+                AckResponse {
+                    accepted: false,
+                    ack_lsn: None,
+                    recovery_proof: None,
+                },
+            )
+            .await;
+            return;
         }
         // Resync request handling (F55/#99 F1): an authenticated peer whose
         // receiver slot saw a sequence jump asks us to renumber our per-peer
@@ -1743,11 +1789,25 @@ impl MeshHandle {
         }) = &env.body
         {
             {
+                // MESH-08: the new epoch must be strictly NEWER than the
+                // receiver's observed epoch (and never older than our boot
+                // epoch), so a resync can never move the pair backwards.
+                let target_epoch = observed_epoch
+                    .checked_add(1)
+                    .unwrap_or(EPOCH_MAX)
+                    .max(boot_epoch())
+                    .min(EPOCH_MAX);
+                let mut bumps = self
+                    .send_epoch_bump
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let bump = bumps.entry(requester_node_id).or_insert(0);
+                *bump = target_epoch.saturating_sub(boot_epoch());
                 let mut seqs = self
                     .send_seq
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                seqs.insert(requester_node_id, seq_epoch_base());
+                seqs.insert(requester_node_id, target_epoch << SEQ_COUNTER_BITS);
             }
             warn!(
                 node_id = requester_node_id,
@@ -1913,7 +1973,9 @@ impl MeshHandle {
                 .send_seq
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let seq = seqs.entry(requester_node_id).or_insert_with(seq_epoch_base);
+            let seq = seqs
+                .entry(requester_node_id)
+                .or_insert_with(|| self.seq_epoch_base_for(requester_node_id));
             *seq += 1;
             *seq
         };
@@ -1979,6 +2041,19 @@ impl MeshHandle {
         }
         *last = ack_seq;
         Ok(())
+    }
+    /// Per-peer send-sequence base (MESH-08): boot-time epoch plus this
+    /// peer's resync bump, packed into the high bits. Epochs only move
+    /// forward; the bump is raised by the resync handshake past the
+    /// receiver's observed epoch.
+    fn seq_epoch_base_for(&self, peer_node_id: u32) -> u64 {
+        let bump = *self
+            .send_epoch_bump
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&peer_node_id)
+            .unwrap_or(&0);
+        ((boot_epoch().saturating_add(bump)).min(EPOCH_MAX)) << SEQ_COUNTER_BITS
     }
 
     /// Ask `peer_node_id` to renumber its per-peer send sequence into a fresh
@@ -2456,13 +2531,28 @@ fn nonce_seed() -> u64 {
 /// transcript, so packing the epoch here authenticates a sender restart
 /// without a new wire field. A receiver that sees a new epoch knows the
 /// sender restarted and rebases instead of rejecting forever.
-const SEQ_COUNTER_BITS: u32 = 40;
+/// ponytail: 32-bit epoch of 16 ms windows (~2.2 y wrap, resync+restart
+/// recovers) + 32-bit counter (~4 G frames per epoch). 16 ms granularity
+/// guarantees a restarted sender's epoch is strictly newer than the previous
+/// boot's, so receiver/ACK gates never reject a legitimate restart.
+const SEQ_COUNTER_BITS: u32 = 32;
 
-fn seq_epoch_base() -> u64 {
-    // `| 1` keeps the epoch non-zero so it never collides with the `0`
-    // sentinel an untouched receiver slot starts at.
-    ((nonce_seed() & 0x00FF_FFFF) | 1) << SEQ_COUNTER_BITS
+/// Boot-time epoch (MESH-08): unix time divided into 16 ms windows over 32
+/// bits. Two boots at least 16 ms apart therefore always produce strictly
+/// ordered epochs, so restarts rebase without a resync round-trip. A clock
+/// step backwards or the ~2.2-year wrap is recovered by the resync
+/// handshake, which bumps past the receiver's observed epoch.
+fn boot_epoch() -> u64 {
+    (SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+        >> 4)
+        & 0xFFFF_FFFF
 }
+
+/// Highest representable epoch in `SEQ_COUNTER_BITS` headroom.
+const EPOCH_MAX: u64 = 0xFFFF_FFFF;
 
 /// Largest forward sequence jump accepted within one sender epoch. A frame
 /// further ahead is treated as sequence poisoning: it is rejected and the
@@ -4124,7 +4214,7 @@ mod recovery_cap_tests {
 #[cfg(test)]
 mod f55_security_tests {
     use super::frame_tests::{TAG_A, TAG_B, TAG_C, node_keys};
-    use super::{AckEnvelope, RecoveryProof, SEQ_MAX_JUMP};
+    use super::{AckEnvelope, RecoveryProof, SEQ_COUNTER_BITS, SEQ_MAX_JUMP};
     use crate::aworset::{AworsetBlocklist, ClusterBlockDelta, ClusterDot};
     use crate::transport::{
         Envelope, MeshHandle, MeshMessage, MeshPeer, WireMessage, frame_transcript, kind_tag,
@@ -4610,6 +4700,264 @@ mod f55_security_tests {
             MeshHandle::enforce_ack_sequence(&mut seen, 3, 1).is_ok(),
             "another peer's ACK slot must be independent"
         );
+    }
+
+    /// MESH-06: a corrupt sequence-state file must refuse bind (fail closed)
+    /// instead of silently resetting replay protection.
+    #[test]
+    fn corrupt_sequence_state_file_refuses_bind() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let state_path = std::env::temp_dir().join(format!(
+                "mesh_seq_corrupt_{}.json",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::write(&state_path, b"\x00\xff not json at all").expect("write corrupt state");
+            let (peer_a, peer_b, _priv_a, _priv_b) = peer_config();
+            let result = MeshHandle::bind_persistent(
+                3,
+                Arc::new(AworsetBlocklist::new(3)),
+                "127.0.0.1:0".parse().expect("listen address"),
+                vec![peer_a, peer_b],
+                node_keys(TAG_C).0,
+                Some(state_path.clone()),
+            )
+            .await;
+            let error = result
+                .map(|handle| handle.shutdown())
+                .expect_err("a corrupt state file must refuse bind");
+            assert!(
+                error
+                    .to_string()
+                    .contains("refusing to reset replay protection"),
+                "corrupt state must fail closed, got: {error}"
+            );
+            let _ = std::fs::remove_file(&state_path);
+        });
+    }
+
+    /// MESH-06: a truncated sequence-state file must also refuse bind.
+    #[test]
+    fn truncated_sequence_state_file_refuses_bind() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let state_path = std::env::temp_dir().join(format!(
+                "mesh_seq_trunc_{}.json",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::write(&state_path, b"{\"2\": 2").expect("write truncated state");
+            let (peer_a, peer_b, _priv_a, _priv_b) = peer_config();
+            let result = MeshHandle::bind_persistent(
+                3,
+                Arc::new(AworsetBlocklist::new(3)),
+                "127.0.0.1:0".parse().expect("listen address"),
+                vec![peer_a, peer_b],
+                node_keys(TAG_C).0,
+                Some(state_path.clone()),
+            )
+            .await;
+            assert!(
+                result.is_err(),
+                "a truncated state file must refuse bind (fail closed)"
+            );
+            let _ = std::fs::remove_file(&state_path);
+        });
+    }
+
+    /// MESH-06: an ABSENT state file is a fresh node and binds normally.
+    #[test]
+    fn absent_sequence_state_file_binds_fresh() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let state_path = std::env::temp_dir().join(format!(
+                "mesh_seq_absent_{}.json",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let (peer_a, peer_b, _priv_a, _priv_b) = peer_config();
+            let result = MeshHandle::bind_persistent(
+                3,
+                Arc::new(AworsetBlocklist::new(3)),
+                "127.0.0.1:0".parse().expect("listen address"),
+                vec![peer_a, peer_b],
+                node_keys(TAG_C).0,
+                Some(state_path.clone()),
+            )
+            .await;
+            let handle = result.expect("an absent state file is a fresh node");
+            handle.shutdown();
+            let _ = std::fs::remove_file(&state_path);
+        });
+    }
+
+    /// MESH-07: when sequence-state persistence fails, the frame must NOT be
+    /// durably accepted (no positive ACK, nothing reaches the queue).
+    #[test]
+    fn persistence_failure_refuses_durable_acceptance() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            // A path inside a nonexistent directory makes every persist
+            // attempt fail with ENOENT.
+            let state_path = std::env::temp_dir()
+                .join(format!(
+                    "mesh_seq_missing_dir_{}",
+                    uuid::Uuid::new_v4().simple()
+                ))
+                .join("state.json");
+            let (peer_a, peer_b, _priv_a, priv_b) = peer_config();
+            let (c, addr) = {
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind C");
+                let address = listener.local_addr().expect("receiver address");
+                let handle = MeshHandle::bind_from_listener_with_state(
+                    3,
+                    Arc::new(AworsetBlocklist::new(3)),
+                    listener,
+                    vec![peer_a, peer_b],
+                    node_keys(TAG_C).0,
+                    Some(state_path),
+                )
+                .await
+                .expect("bind C");
+                (handle, address)
+            };
+            let envelope = signed_envelope(
+                &priv_b,
+                2,
+                3,
+                2,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(addr, &envelope).await;
+            assert!(
+                c.drain().await.is_empty(),
+                "a frame whose sequence state could not be persisted must be refused, not accepted"
+            );
+            c.shutdown();
+        });
+    }
+
+    /// MESH-08: an epoch OLDER than the stored one is a rollback attempt and
+    /// must be rejected even with a fresh nonce and higher in-epoch sequence.
+    #[test]
+    fn lower_epoch_is_rejected() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let (peer_a, peer_b, _priv_a, priv_b) = peer_config();
+            let (c, addr) = receiver_for(vec![peer_a, peer_b]).await;
+            let newer = signed_envelope(
+                &priv_b,
+                2,
+                3,
+                (5u64 << SEQ_COUNTER_BITS) | 2,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(addr, &newer).await;
+            assert_eq!(
+                c.drain().await.len(),
+                1,
+                "a strictly newer epoch must rebase"
+            );
+            let rollback = signed_envelope(
+                &priv_b,
+                2,
+                3,
+                (3u64 << SEQ_COUNTER_BITS) | 9,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(addr, &rollback).await;
+            assert!(
+                c.drain().await.is_empty(),
+                "an older epoch must be rejected, never rebased"
+            );
+            c.shutdown();
+        });
+    }
+
+    /// MESH-10: a replayed nonce must not consume accepted sequence state.
+    #[test]
+    fn duplicate_nonce_does_not_consume_sequence() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let (peer_a, peer_b, _priv_a, priv_b) = peer_config();
+            let (c, addr) = receiver_for(vec![peer_a, peer_b]).await;
+            let first = signed_envelope(
+                &priv_b,
+                2,
+                3,
+                2,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(addr, &first).await;
+            assert_eq!(c.drain().await.len(), 1, "the first frame must be accepted");
+
+            // Same nonce, NEW sequence: the nonce gate must refuse it without
+            // advancing the sequence slot.
+            let mut replay_with_new_seq = signed_envelope(
+                &priv_b,
+                2,
+                3,
+                3,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            replay_with_new_seq.nonce = first.nonce;
+            replay_with_new_seq.ts_ms = first.ts_ms;
+            let payload = frame_transcript(
+                replay_with_new_seq.ts_ms,
+                replay_with_new_seq.nonce,
+                3,
+                2,
+                3,
+                "block",
+                &serde_json::to_vec(&replay_with_new_seq.body).expect("body"),
+            )
+            .expect("transcript");
+            replay_with_new_seq.sig = sign(&priv_b, &payload).expect("sign");
+            send_raw(addr, &replay_with_new_seq).await;
+            assert!(
+                c.drain().await.is_empty(),
+                "a replayed nonce must be refused without consuming sequence state"
+            );
+
+            // The next frame with the same sequence but a fresh nonce must
+            // still be accepted — proof the rejected replay consumed nothing.
+            let follow_up = signed_envelope(
+                &priv_b,
+                2,
+                3,
+                3,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(addr, &follow_up).await;
+            assert_eq!(
+                c.drain().await.len(),
+                1,
+                "sequence 3 must still be acceptable after the rejected replay"
+            );
+            c.shutdown();
+        });
     }
 
     /// The recovery completion proof is bound to the ACK transcript
