@@ -619,6 +619,15 @@ fn complete_recovery(
     Some(proof)
 }
 
+/// Persisted mesh sequence state (MESH-06/F4 + ACK gate). `ack` is Option so
+/// the legacy bare-map upgrade path stays deserializable.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedSeqState {
+    recv: HashMap<u32, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ack: Option<HashMap<u32, u64>>,
+}
+
 #[derive(Clone)]
 pub struct MeshHandle {
     node_id: u32,
@@ -775,12 +784,13 @@ impl MeshHandle {
             .collect::<std::io::Result<HashMap<_, _>>>()?;
         let local_addr = listener.local_addr()?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let recv_seq = Arc::new(StdMutex::new(match &seq_state_path {
+        let (loaded_recv, loaded_ack) = match &seq_state_path {
             // MESH-06: fail closed — a corrupt existing state file aborts bind
             // instead of silently resetting replay protection.
             Some(path) => Self::load_seq_state(path)?,
-            None => HashMap::new(),
-        }));
+            None => (HashMap::new(), HashMap::new()),
+        };
+        let recv_seq = Arc::new(StdMutex::new(loaded_recv));
         let handle = Self {
             node_id,
             blocklist,
@@ -790,7 +800,7 @@ impl MeshHandle {
             send_seq: Arc::new(StdMutex::new(HashMap::new())),
             send_epoch_bump: Arc::new(StdMutex::new(HashMap::new())),
             recv_seq,
-            ack_seq_seen: Arc::new(StdMutex::new(HashMap::new())),
+            ack_seq_seen: Arc::new(StdMutex::new(loaded_ack)),
             resync_sent: Arc::new(StdMutex::new(HashMap::new())),
             seq_state_path,
             incoming: Arc::new(Mutex::new(VecDeque::new())),
@@ -1441,16 +1451,29 @@ impl MeshHandle {
     /// fail closed): a genuinely absent file is a fresh node and starts with
     /// empty slots; a corrupt, truncated, or unreadable EXISTING file must
     /// never silently reset replay protection, so bind fails.
-    fn load_seq_state(path: &Path) -> std::io::Result<HashMap<u32, u64>> {
+    fn load_seq_state(path: &Path) -> std::io::Result<(HashMap<u32, u64>, HashMap<u32, u64>)> {
         match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
-                std::io::Error::other(format!(
-                    "mesh sequence state file {} is corrupt ({}); refusing to reset replay protection; delete the file only after confirming the node is being reinitialized",
-                    path.display(),
-                    error
-                ))
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+            Ok(bytes) => {
+                // Current format: {"recv":{...},"ack":{...}}. Legacy format:
+                // a bare {node:seq} map (recv slots only; the ACK gate starts
+                // empty after an upgrade, its replay binding is the nonce
+                // echo, so this is safe).
+                if let Ok(state) = serde_json::from_slice::<PersistedSeqState>(&bytes) {
+                    return Ok((state.recv, state.ack.unwrap_or_default()));
+                }
+                serde_json::from_slice::<HashMap<u32, u64>>(&bytes)
+                    .map(|recv| (recv, HashMap::new()))
+                    .map_err(|error| {
+                        std::io::Error::other(format!(
+                            "mesh sequence state file {} is corrupt ({}); refusing to reset replay protection; delete the file only after confirming the node is being reinitialized",
+                            path.display(),
+                            error
+                        ))
+                    })
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok((HashMap::new(), HashMap::new()))
+            }
             Err(error) => Err(std::io::Error::other(format!(
                 "mesh sequence state file {} unreadable ({}); refusing to reset replay protection",
                 path.display(),
@@ -1464,10 +1487,18 @@ impl MeshHandle {
     /// containing directory is fsynced after, so a crash mid-write never
     /// leaves a torn or lost state file behind. Errors propagate: the caller
     /// must refuse a durable-acceptance ACK when this fails.
-    fn persist_seq_state(path: &Path, seqs: &HashMap<u32, u64>) -> std::io::Result<()> {
+    fn persist_seq_state(
+        path: &Path,
+        seqs: &HashMap<u32, u64>,
+        acks: &HashMap<u32, u64>,
+    ) -> std::io::Result<()> {
         use std::io::Write as _;
         let tmp = path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec(seqs).map_err(std::io::Error::other)?;
+        let bytes = serde_json::to_vec(&PersistedSeqState {
+            recv: seqs.clone(),
+            ack: Some(acks.clone()),
+        })
+        .map_err(std::io::Error::other)?;
         {
             let mut file = std::fs::File::create(&tmp)?;
             file.write_all(&bytes)?;
@@ -1599,14 +1630,30 @@ impl MeshHandle {
         // whose sequence is not strictly newer than the last one accepted
         // from this peer, so replayed or reordered ACKs cannot satisfy a new
         // request even if some other binding were ever weakened.
-        Self::enforce_ack_sequence(
-            &mut self
+        {
+            let mut seen = self
                 .ack_seq_seen
                 .lock()
-                .unwrap_or_else(|error| error.into_inner()),
-            peer_node_id,
-            ack.seq,
-        )?;
+                .unwrap_or_else(|error| error.into_inner());
+            Self::enforce_ack_sequence(&mut seen, peer_node_id, ack.seq)?;
+            // Write-through the ACK gate together with the receive slots (one
+            // file, one fsync) so a restart cannot wind the ACK gate back.
+            if let Some(path) = &self.seq_state_path {
+                let updated = seen.clone();
+                let recv = self
+                    .recv_seq
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone();
+                if let Err(error) = Self::persist_seq_state(path, &recv, &updated) {
+                    warn!(
+                        path = %path.display(),
+                        error = %error,
+                        "mesh ACK-gate persist failed; primary replay binding remains the echoed nonce"
+                    );
+                }
+            }
+        }
         if !ack.accepted {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
@@ -1775,7 +1822,12 @@ impl MeshHandle {
                 if let Some(path) = &self.seq_state_path {
                     let mut updated = seqs.clone();
                     updated.insert(env.node_id, env.seq);
-                    if let Err(error) = Self::persist_seq_state(path, &updated) {
+                    let acks = self
+                        .ack_seq_seen
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .clone();
+                    if let Err(error) = Self::persist_seq_state(path, &updated, &acks) {
                         warn!(
                             path = %path.display(),
                             error = %error,
@@ -5150,6 +5202,71 @@ mod f55_security_tests {
                 "a resync request signed with the wrong key must be rejected"
             );
             c.shutdown();
+        });
+    }
+
+    /// Legacy state-file upgrade: a pre-ACK-gate bare {node:seq} map loads
+    /// as receive slots (ACK gate starts empty; its replay binding is the
+    /// echoed nonce, so this is safe) and the next write-through upgrades
+    /// the file to the {"recv":{},"ack":{}} format.
+    #[test]
+    fn legacy_sequence_state_upgrades_on_first_write() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let state_path = std::env::temp_dir().join(format!(
+                "mesh_seq_legacy_{}.json",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::write(&state_path, br#"{"2": 5}"#).expect("write legacy state");
+            let (peer_a, peer_b, _priv_a, priv_b) = peer_config();
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind C");
+            let c = MeshHandle::bind_from_listener_with_state(
+                3,
+                Arc::new(AworsetBlocklist::new(3)),
+                listener,
+                vec![peer_a, peer_b],
+                node_keys(TAG_C).0,
+                Some(state_path.clone()),
+            )
+            .await
+            .expect("legacy state must load as receive slots");
+            // seq 5 is below the loaded slot -> stale, no write.
+            let stale = signed_envelope(
+                &priv_b,
+                2,
+                3,
+                5,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(c.local_addr(), &stale).await;
+            assert!(
+                c.drain().await.is_empty(),
+                "legacy-loaded slot must gate sequences"
+            );
+            // seq 6 is accepted and triggers the first write-through, which
+            // must upgrade the file to the new format.
+            let fresh = signed_envelope(
+                &priv_b,
+                2,
+                3,
+                6,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(c.local_addr(), &fresh).await;
+            assert_eq!(c.drain().await.len(), 1, "seq 6 must be accepted");
+            c.shutdown();
+            // First write-through must upgrade the format.
+            let contents = std::fs::read_to_string(&state_path).expect("state file");
+            assert!(
+                contents.contains("\"recv\"") && contents.contains("\"ack\""),
+                "state file must upgrade to the new format: {contents}"
+            );
+            let _ = std::fs::remove_file(&state_path);
         });
     }
 
