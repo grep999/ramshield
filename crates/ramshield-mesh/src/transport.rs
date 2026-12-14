@@ -493,8 +493,19 @@ fn record_recovery_frame(
             if current.boundary_lsn != boundary_lsn
                 || current.snapshot_digest != snapshot_digest
                 || current.frame_count != frame_count
-                || index >= current.frames.len()
             {
+                return false;
+            }
+            if current.completed_proof.is_some() {
+                // Completed session: frames were cleared after the proof was
+                // produced. Accept an in-range frame replay idempotently so a
+                // lost or timed-out Complete ACK cannot wedge the recovery
+                // retry cycle (review lane N6): the retried frame is
+                // acknowledged, the retry reaches Complete, and the retained
+                // proof replays unchanged.
+                return index < frame_count_usize;
+            }
+            if index >= current.frames.len() {
                 return false;
             }
             if let Some(existing) = current.frames[index].as_ref() {
@@ -1492,14 +1503,16 @@ impl MeshHandle {
         let nonce = next_nonce();
         let request_nonce = nonce;
         // Monotonic per-destination sequence, bound into the transcript.
+        // Lock order (MESH-08/N5): the per-peer epoch bump map is always
+        // taken BEFORE send_seq; nesting in the other order deadlocks against
+        // the resync handler.
+        let base = self.seq_epoch_base_for(peer_node_id);
         let seq = {
             let mut seqs = self
                 .send_seq
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let seq = seqs
-                .entry(peer_node_id)
-                .or_insert_with(|| self.seq_epoch_base_for(peer_node_id));
+            let seq = seqs.entry(peer_node_id).or_insert(base);
             *seq += 1;
             *seq
         };
@@ -1685,6 +1698,23 @@ impl MeshHandle {
                 return;
             }
         }
+        if matches!(
+            &env.body,
+            WireMessage::Standard(MeshMessage::WalBatch { source_node_id, .. }) if *source_node_id != env.node_id
+        ) {
+            warn!(
+                node_id = env.node_id,
+                "mesh WAL batch source identity does not match authenticated envelope"
+            );
+            return;
+        }
+        if !valid_wire_message(&env.body, now_ms()) {
+            warn!(
+                node_id = env.node_id,
+                "mesh frame rejected: message fields outside accepted bounds"
+            );
+            return;
+        }
         // Strict monotonic per-sender sequence within an epoch (MESH-08):
         // high bits of seq carry the sender's epoch, which is derived from
         // the sender's boot time and only ever moves FORWARD (bumped past the
@@ -1695,6 +1725,8 @@ impl MeshHandle {
         // request asks the sender to move into a newer epoch.
         let mut seq_poisoned = false;
         let mut persist_failed = false;
+        let mut seq_rejected = false;
+        let mut rollback_epoch = false;
         {
             let mut seqs = self
                 .recv_seq
@@ -1710,7 +1742,11 @@ impl MeshHandle {
                     last = *last,
                     "mesh frame rejected: stale epoch (rollback)"
                 );
-                return;
+                // N1: refuse the frame explicitly AND ask the sender to move
+                // into a newer epoch, so a clock rollback or epoch wrap cannot
+                // strand the channel in a silent one-way partition.
+                rollback_epoch = true;
+                seq_rejected = true;
             } else if epoch > last_epoch || *last == 0 {
                 // First contact (whole-slot sentinel 0) or a strictly newer
                 // epoch: legitimate restart/resync, rebase. The nonce
@@ -1724,7 +1760,8 @@ impl MeshHandle {
                     last = *last,
                     "mesh frame rejected: stale sequence"
                 );
-                return;
+                // Refuse explicitly; the sender's retry cycle re-delivers.
+                seq_rejected = true;
             } else if env.seq > last.saturating_add(SEQ_MAX_JUMP) {
                 warn!(
                     node_id = env.node_id,
@@ -1757,8 +1794,23 @@ impl MeshHandle {
                 }
             }
         }
-        if seq_poisoned {
+        if rollback_epoch {
             self.request_resync(env.node_id).await;
+        }
+        if seq_poisoned || seq_rejected {
+            // Refuse with an explicit negative ACK so the sender learns the
+            // frame was rejected (not lost) and can retry or resync.
+            self.send_ack_frame(
+                &mut stream,
+                env.nonce,
+                env.node_id,
+                AckResponse {
+                    accepted: false,
+                    ack_lsn: None,
+                    recovery_proof: None,
+                },
+            )
+            .await;
             return;
         }
         if persist_failed {
@@ -1802,7 +1854,9 @@ impl MeshHandle {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
                 let bump = bumps.entry(requester_node_id).or_insert(0);
-                *bump = target_epoch.saturating_sub(boot_epoch());
+                // Never lower the epoch: the requester's observed epoch may be
+                // stale; our own bump may already be past it.
+                *bump = (*bump).max(target_epoch.saturating_sub(boot_epoch()));
                 let mut seqs = self
                     .send_seq
                     .lock()
@@ -1826,23 +1880,6 @@ impl MeshHandle {
                 },
             )
             .await;
-            return;
-        }
-        if matches!(
-            &env.body,
-            WireMessage::Standard(MeshMessage::WalBatch { source_node_id, .. }) if *source_node_id != env.node_id
-        ) {
-            warn!(
-                node_id = env.node_id,
-                "mesh WAL batch source identity does not match authenticated envelope"
-            );
-            return;
-        }
-        if !valid_wire_message(&env.body, now_ms()) {
-            warn!(
-                node_id = env.node_id,
-                "mesh frame rejected: message fields outside accepted bounds"
-            );
             return;
         }
         let (message, recovery) = match env.body {
@@ -1968,14 +2005,13 @@ impl MeshHandle {
         let ts_ms = now_ms();
         // The ACK is signed by the receiver's own key and bound to the
         // requester (recipient) and the echoed request nonce (F55/#99).
+        let ack_base = self.seq_epoch_base_for(requester_node_id);
         let ack_seq = {
             let mut seqs = self
                 .send_seq
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let seq = seqs
-                .entry(requester_node_id)
-                .or_insert_with(|| self.seq_epoch_base_for(requester_node_id));
+            let seq = seqs.entry(requester_node_id).or_insert(ack_base);
             *seq += 1;
             *seq
         };
@@ -2033,6 +2069,13 @@ impl MeshHandle {
         let last = seen.entry(peer_node_id).or_insert(0);
         let last_epoch = *last >> SEQ_COUNTER_BITS;
         let epoch = ack_seq >> SEQ_COUNTER_BITS;
+        if epoch < last_epoch {
+            // Epoch rollback in an ACK is refused, mirroring the data path.
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stale application ACK epoch",
+            ));
+        }
         if epoch == last_epoch && ack_seq <= *last {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -4214,14 +4257,22 @@ mod recovery_cap_tests {
 #[cfg(test)]
 mod f55_security_tests {
     use super::frame_tests::{TAG_A, TAG_B, TAG_C, node_keys};
-    use super::{AckEnvelope, RecoveryProof, SEQ_COUNTER_BITS, SEQ_MAX_JUMP};
+    use super::{
+        AckEnvelope, RecoveryAssembly, RecoveryProof, SEQ_COUNTER_BITS, SEQ_MAX_JUMP,
+        canonical_snapshot, canonical_snapshot_digest, complete_recovery, record_recovery_frame,
+    };
     use crate::aworset::{AworsetBlocklist, ClusterBlockDelta, ClusterDot};
     use crate::transport::{
         Envelope, MeshHandle, MeshMessage, MeshPeer, WireMessage, frame_transcript, kind_tag,
         next_nonce, now_ms, sign,
     };
     use ed25519_dalek::SigningKey;
-    use std::{net::IpAddr, sync::Arc, time::Duration};
+    use std::{
+        collections::HashMap,
+        net::IpAddr,
+        sync::{Arc, Mutex as StdMutex},
+        time::Duration,
+    };
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
@@ -4958,6 +5009,70 @@ mod f55_security_tests {
             );
             c.shutdown();
         });
+    }
+
+    /// N6 (review lane): after a recovery completes, a replayed recovery
+    /// frame must be acknowledged idempotently so a lost Complete ACK cannot
+    /// wedge the retry cycle, and the retained proof replays unchanged.
+    #[test]
+    fn completed_recovery_accepts_frame_replay_and_replays_proof() {
+        let sessions: Arc<StdMutex<HashMap<u32, RecoveryAssembly>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        // The session digest must match the canonical digest of the frame
+        // payload, exactly as the wire path computes it.
+        // One delta instance: the stored frame payload must byte-match the
+        // digest input, and valid_block_delta() stamps fresh timestamps per
+        // call, so build the digest from the SAME delta that is recorded.
+        let delta = valid_block_delta();
+        let snapshot = crate::aworset::AworsetSnapshot {
+            blocks: vec![delta.clone()],
+            ..Default::default()
+        };
+        let canonical = canonical_snapshot(snapshot).expect("canonical snapshot");
+        let digest = canonical_snapshot_digest(&canonical).expect("digest");
+        // One-frame recovery session.
+        assert!(record_recovery_frame(
+            &sessions,
+            2,
+            1,
+            uuid::Uuid::nil(),
+            10,
+            &digest,
+            0,
+            1,
+            std::slice::from_ref(&delta),
+            &[]
+        ));
+        // Complete it: proof produced, frames cleared, budget refunded.
+        let proof = complete_recovery(&sessions, 2, 1, uuid::Uuid::nil(), 10, &digest, 1)
+            .expect("recovery completes");
+        {
+            let sessions = sessions.lock().unwrap_or_else(|error| error.into_inner());
+            let session = sessions.get(&2).expect("session retained");
+            assert!(session.completed_proof.is_some());
+            assert_eq!(session.entry_count, 0);
+            assert!(session.frames.is_empty());
+        }
+        // Replay the frame after completion: accepted idempotently, and the
+        // retained proof replays unchanged (retry reaches Complete again).
+        assert!(
+            record_recovery_frame(
+                &sessions,
+                2,
+                1,
+                uuid::Uuid::nil(),
+                10,
+                &digest,
+                0,
+                1,
+                &[valid_block_delta()],
+                &[]
+            ),
+            "a replayed frame after completion must be acknowledged idempotently"
+        );
+        let replayed = complete_recovery(&sessions, 2, 1, uuid::Uuid::nil(), 10, &digest, 1)
+            .expect("completed session replays its proof");
+        assert_eq!(proof, replayed, "the proof must replay unchanged");
     }
 
     /// The recovery completion proof is bound to the ACK transcript
