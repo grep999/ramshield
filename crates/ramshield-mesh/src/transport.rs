@@ -1483,7 +1483,10 @@ impl MeshHandle {
         let request_nonce = nonce;
         // Monotonic per-destination sequence, bound into the transcript.
         let seq = {
-            let mut seqs = self.send_seq.lock().unwrap();
+            let mut seqs = self
+                .send_seq
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             let seq = seqs.entry(peer_node_id).or_insert_with(seq_epoch_base);
             *seq += 1;
             *seq
@@ -1570,7 +1573,10 @@ impl MeshHandle {
         // from this peer, so replayed or reordered ACKs cannot satisfy a new
         // request even if some other binding were ever weakened.
         Self::enforce_ack_sequence(
-            &mut self.ack_seq_seen.lock().unwrap(),
+            &mut self
+                .ack_seq_seen
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
             peer_node_id,
             ack.seq,
         )?;
@@ -1660,7 +1666,10 @@ impl MeshHandle {
         let mut seq_advanced = false;
         let mut seq_poisoned = false;
         {
-            let mut seqs = self.recv_seq.lock().unwrap();
+            let mut seqs = self
+                .recv_seq
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             let last = seqs.entry(env.node_id).or_insert(0);
             let last_epoch = *last >> SEQ_COUNTER_BITS;
             let epoch = env.seq >> SEQ_COUNTER_BITS;
@@ -1697,7 +1706,11 @@ impl MeshHandle {
             // ponytail: per-accept atomic write; batch if profiling shows I/O
             // pressure (bounded by frame rate, not by peer count).
             if let Some(path) = &self.seq_state_path {
-                let seqs = self.recv_seq.lock().unwrap().clone();
+                let seqs = self
+                    .recv_seq
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone();
                 Self::persist_seq_state(path, &seqs);
             }
         }
@@ -1730,7 +1743,10 @@ impl MeshHandle {
         }) = &env.body
         {
             {
-                let mut seqs = self.send_seq.lock().unwrap();
+                let mut seqs = self
+                    .send_seq
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
                 seqs.insert(requester_node_id, seq_epoch_base());
             }
             warn!(
@@ -1893,7 +1909,10 @@ impl MeshHandle {
         // The ACK is signed by the receiver's own key and bound to the
         // requester (recipient) and the echoed request nonce (F55/#99).
         let ack_seq = {
-            let mut seqs = self.send_seq.lock().unwrap();
+            let mut seqs = self
+                .send_seq
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             let seq = seqs.entry(requester_node_id).or_insert_with(seq_epoch_base);
             *seq += 1;
             *seq
@@ -1967,7 +1986,10 @@ impl MeshHandle {
     /// fall back to the sender's retry cycle or its next restart.
     async fn request_resync(&self, peer_node_id: u32) {
         {
-            let mut sent = self.resync_sent.lock().unwrap();
+            let mut sent = self
+                .resync_sent
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             let now = Instant::now();
             if sent
                 .get(&peer_node_id)
@@ -1986,7 +2008,7 @@ impl MeshHandle {
             let observed = handle
                 .recv_seq
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|error| error.into_inner())
                 .get(&peer_node_id)
                 .copied()
                 .unwrap_or(0);
@@ -3938,7 +3960,7 @@ mod frame_tests {
             1,
         )
         .expect("well-formed recovery completes");
-        let guard = sessions.lock().unwrap();
+        let guard = sessions.lock().unwrap_or_else(|error| error.into_inner());
         let session = guard.get(&2).expect("session present");
         assert!(
             session.completed_proof.is_some(),
