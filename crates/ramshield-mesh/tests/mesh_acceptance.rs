@@ -1,9 +1,10 @@
 //! End-to-end tests for the public mesh transport boundary.
 //!
 //! These tests intentionally use loopback TCP sockets rather than only testing
-//! frame helpers, so they exercise listener startup, framing, HMAC validation,
-//! and the receive queue together.
+//! frame helpers, so they exercise listener startup, framing, signature
+//! validation, and the receive queue together.
 
+use ed25519_dalek::SigningKey;
 use ramshield_mesh::{
     aworset::{AworsetBlocklist, ClusterBlockDelta, ClusterDot},
     transport::{MeshHandle, MeshMessage, MeshPeer, ReceivedMeshMessage},
@@ -19,9 +20,16 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-const NODE_1_KEY: &[u8] = b"mesh-node-one-auth-key-at-least-32-bytes";
-const NODE_2_KEY: &[u8] = b"mesh-node-two-auth-key-at-least-32-bytes";
-const NODE_3_KEY: &[u8] = b"mesh-node-three-auth-key-at-least-32-bytes";
+/// Deterministic Ed25519 test keypair per node tag: (private, public).
+const NODE_TAGS: [u8; 3] = [0x11, 0x22, 0x33];
+
+fn node_keys(tag: u8) -> (Vec<u8>, Vec<u8>) {
+    let signing = SigningKey::from_bytes(&[tag; 32]);
+    (
+        signing.to_bytes().to_vec(),
+        signing.verifying_key().as_bytes().to_vec(),
+    )
+}
 
 #[test]
 fn mesh_peer_debug_redacts_auth_key() {
@@ -145,14 +153,17 @@ async fn drain_for(handle: &MeshHandle, state: &Arc<AworsetBlocklist>, duration:
 #[tokio::test]
 async fn three_node_duplicate_converges_over_real_tcp() {
     let addresses = [free_addr().await, free_addr().await, free_addr().await];
-    let keys: [&[u8]; 3] = [NODE_1_KEY, NODE_2_KEY, NODE_3_KEY];
+    let keys: Vec<(Vec<u8>, Vec<u8>)> = NODE_TAGS.iter().map(|tag| node_keys(*tag)).collect();
     let states: Vec<Arc<AworsetBlocklist>> = (1..=3)
         .map(|node_id| Arc::new(AworsetBlocklist::new(node_id)))
         .collect();
     let peers_for = |local: usize| -> Vec<MeshPeer> {
         (0..3)
             .filter(|index| *index != local)
-            .map(|index| MeshPeer::new((index + 1) as u32, addresses[index], keys[index].to_vec()))
+            .map(|index| {
+                // Peers are configured with the peer's PUBLIC key only.
+                MeshPeer::new((index + 1) as u32, addresses[index], keys[index].1.clone())
+            })
             .collect()
     };
 
@@ -164,7 +175,7 @@ async fn three_node_duplicate_converges_over_real_tcp() {
                 states[index].clone(),
                 addresses[index],
                 peers_for(index),
-                keys[index].to_vec(),
+                keys[index].0.clone(),
             )
             .await
             .expect("bind mesh node"),
@@ -234,8 +245,8 @@ async fn authenticated_block_crosses_real_tcp_transport() {
         2,
         Arc::new(AworsetBlocklist::new(2)),
         receiver_addr,
-        vec![MeshPeer::new(1, sender_addr, NODE_1_KEY.to_vec())],
-        NODE_2_KEY.to_vec(),
+        vec![MeshPeer::new(1, sender_addr, node_keys(NODE_TAGS[0]).1)],
+        node_keys(NODE_TAGS[1]).0,
     )
     .await
     .expect("bind receiver");
@@ -244,8 +255,8 @@ async fn authenticated_block_crosses_real_tcp_transport() {
         1,
         Arc::new(AworsetBlocklist::new(1)),
         sender_addr,
-        vec![MeshPeer::new(2, receiver_addr, NODE_2_KEY.to_vec())],
-        NODE_1_KEY.to_vec(),
+        vec![MeshPeer::new(2, receiver_addr, node_keys(NODE_TAGS[1]).1)],
+        node_keys(NODE_TAGS[0]).0,
     )
     .await
     .expect("bind sender");
@@ -289,14 +300,18 @@ async fn authenticated_block_crosses_real_tcp_transport() {
 }
 
 #[tokio::test]
-async fn invalid_hmac_frame_never_enters_receive_queue() {
+async fn invalid_signature_frame_never_enters_receive_queue() {
     let receiver_addr = free_addr().await;
     let receiver = MeshHandle::bind(
         2,
         Arc::new(AworsetBlocklist::new(2)),
         receiver_addr,
-        vec![MeshPeer::new(1, free_addr().await, NODE_1_KEY.to_vec())],
-        NODE_2_KEY.to_vec(),
+        vec![MeshPeer::new(
+            1,
+            free_addr().await,
+            node_keys(NODE_TAGS[0]).1,
+        )],
+        node_keys(NODE_TAGS[1]).0,
     )
     .await
     .expect("bind receiver");
@@ -304,7 +319,11 @@ async fn invalid_hmac_frame_never_enters_receive_queue() {
     let created_at_ms = now_ms();
     let forged = serde_json::json!({
         "ts_ms": created_at_ms,
+        "nonce": 1,
+        "seq": 1,
         "node_id": 1,
+        "recipient": 2,
+        "kind": "block",
         "body": {
             "Block": {
                 "ip": "192.0.2.92",
@@ -314,7 +333,7 @@ async fn invalid_hmac_frame_never_enters_receive_queue() {
                 "tier": 1
             }
         },
-        "mac": "00"
+        "sig": "00"
     });
 
     let mut stream = TcpStream::connect(receiver_addr)

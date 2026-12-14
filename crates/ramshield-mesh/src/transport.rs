@@ -1,7 +1,7 @@
 use crate::aworset::PeerEpoch;
 use crate::aworset::{AworsetBlocklist, AworsetSnapshot, ClusterBlockDelta, ClusterUnblockDelta};
 use crate::condition_sync::{ConditionSyncPlanner, SyncCondition, SyncPolicy};
-use hmac::{Hmac, Mac};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -9,6 +9,7 @@ use std::{
     fmt,
     future::Future,
     net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -24,7 +25,9 @@ use tokio::{
 };
 use tracing::{debug, warn};
 
-type HmacSha256 = Hmac<Sha256>;
+/// Domain-separation prefix for every mesh signature transcript (F55/#99).
+/// Must not collide with any other subsystem's transcript prefix.
+const SIG_DOMAIN: &str = "ramshield-mesh/1";
 const MAX_FRAME: usize = 64 * 1024;
 const MAX_CLOCK_SKEW_MS: u64 = 30_000;
 const MAX_SYNC_FRAME_ENTRIES: usize = 16;
@@ -82,19 +85,20 @@ pub enum MeshMessage {
 }
 
 /// A configured mesh peer: its node identity, its transport address, and the
-/// per-peer key that peer signs outbound frames and application ACKs with.
+/// peer's Ed25519 PUBLIC verification key (F55/#99).
 ///
-/// Every peer owns a distinct key, so an authenticated frame is only accepted
-/// when the node identity inside the envelope matches a configured peer. A
-/// peer can therefore never speak for the local node or for another
-/// configured peer.
+/// Identity is authenticated with per-node asymmetric keys: each node holds
+/// only its own private signing key; peers receive only the public key bound
+/// to the configured node_id. A compromised peer therefore cannot sign
+/// frames or ACKs for any other node. (Legacy shared-HMAC keys are rejected
+/// at bind time: a verification key must be exactly 32 bytes.)
 #[derive(Clone, PartialEq, Eq)]
 pub struct MeshPeer {
     /// Stable node identity of the peer.
     pub node_id: u32,
     /// Address the peer listens on.
     pub address: SocketAddr,
-    /// Per-peer key the peer signs with.
+    /// Peer's Ed25519 public verification key (32 bytes).
     pub auth_key: Vec<u8>,
 }
 
@@ -174,6 +178,15 @@ enum RecoveryWireMessage {
         /// One entry per peer, ordered by `peer_node_id`.
         tombstone_acks: Vec<TombstoneAck>,
     },
+    /// Receiver-to-sender sequence resync request (F55/#99 F1): the receiver
+    /// saw a sequence jump beyond `SEQ_MAX_JUMP` and asks the sender to move
+    /// its per-peer counter into a fresh epoch. Authenticated like any frame;
+    /// the worst a forged one can do is make the sender renumber its OWN
+    /// counter towards the requester.
+    Resync {
+        observed_epoch: u64,
+        observed_last: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -240,19 +253,25 @@ impl BroadcastReport {
                 .all(|p| p.outcome == PeerSendOutcome::Written)
     }
 }
+/// Wire frame. The signature covers a domain-separated transcript binding
+/// protocol domain, sender, RECIPIENT, message kind, freshness (ts+nonce),
+/// monotonic per-peer sequence, and the exact body bytes (F55/#99).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Envelope {
     ts_ms: u64,
-    /// Unique per frame. Replays of a captured frame are otherwise accepted
-    /// for the whole MAX_CLOCK_SKEW_MS window, because the timestamp is the
-    /// only freshness signal and the MAC does not cover a counter.
-    /// ponytail: 64 random bits; a per-peer seen-set holds the last
-    /// MAX_REPLAY_CACHE entries. Widen to a sequence counter if a peer ever
-    /// sends more than MAX_REPLAY_CACHE frames inside the skew window.
+    /// Unique per frame (process-random). Combined with `seq` for freshness.
     nonce: u64,
+    /// Monotonic per-sender sequence; receivers require strict increase.
+    seq: u64,
     node_id: u32,
+    /// Intended recipient node ID: a frame addressed elsewhere is refused
+    /// (reflection + wrong-recipient defence).
+    recipient: u32,
+    /// Message kind tag, must match the body variant (kind-confusion defence).
+    kind: String,
     body: WireMessage,
-    mac: String,
+    /// Hex Ed25519 signature over the transcript (sender's private key).
+    sig: String,
 }
 struct PeerSyncState {
     planner: ConditionSyncPlanner,
@@ -424,12 +443,19 @@ struct AckEnvelope {
     /// satisfy an application acknowledgement either.
     #[serde(default)]
     nonce: u64,
+    /// Monotonic per-sender sequence (transcript-bound like data frames).
+    #[serde(default)]
+    seq: u64,
     node_id: u32,
+    /// Intended recipient (the node whose request is being answered).
+    #[serde(default)]
+    recipient: u32,
     accepted: bool,
     ack_lsn: Option<u64>,
     #[serde(default)]
     recovery_proof: Option<RecoveryProof>,
-    mac: String,
+    /// Hex Ed25519 signature by the ACKing node's own private key.
+    sig: String,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -591,9 +617,25 @@ pub struct MeshHandle {
     local_addr: SocketAddr,
     blocklist: Arc<AworsetBlocklist>,
     peers: Arc<Vec<MeshPeer>>,
-    /// Key each configured peer signs with, keyed by peer node ID.
-    trusted_keys: Arc<HashMap<u32, Vec<u8>>>,
-    auth_key: Arc<Vec<u8>>,
+    /// Ed25519 PUBLIC verification key of each configured peer, keyed by peer
+    /// node ID (F55/#99): identity is bound to the key, not to a shared secret.
+    trusted_keys: Arc<HashMap<u32, VerifyingKey>>,
+    /// Local node's private Ed25519 signing key. Never leaves this process.
+    signing: Arc<SigningKey>,
+    /// Monotonic per-destination frame sequence (transcript-bound).
+    send_seq: Arc<StdMutex<HashMap<u32, u64>>>,
+    /// Highest sequence accepted per sender; strict increase required within
+    /// an epoch, rebase on epoch change (F55/#99 F2).
+    recv_seq: Arc<StdMutex<HashMap<u32, u64>>>,
+    /// Highest application-ACK sequence accepted per peer; strictly
+    /// increasing, so a captured old ACK can never be reused (F55/#99 F6).
+    ack_seq_seen: Arc<StdMutex<HashMap<u32, u64>>>,
+    /// Last resync request time per peer; paces the F1 resync path.
+    resync_sent: Arc<StdMutex<HashMap<u32, Instant>>>,
+    /// Optional path for the persisted receive-sequence state (F55/#99 F4).
+    /// When set, the per-peer last-accepted sequence survives restarts, so a
+    /// captured frame cannot be replayed after this node reboots.
+    seq_state_path: Option<PathBuf>,
     incoming: Arc<Mutex<VecDeque<IncomingFrame>>>,
     readers: Arc<Semaphore>,
     /// ponytail: one global map, per-IP semaphores if fairness matters.
@@ -614,10 +656,32 @@ impl MeshHandle {
         blocklist: Arc<AworsetBlocklist>,
         listen: SocketAddr,
         peers: Vec<MeshPeer>,
-        auth_key: Vec<u8>,
+        signing_key: Vec<u8>,
+    ) -> std::io::Result<Self> {
+        Self::bind_persistent(node_id, blocklist, listen, peers, signing_key, None).await
+    }
+
+    /// Bind with persisted receive-sequence state (F55/#99 F4): the per-peer
+    /// last-accepted sequence survives restarts at `seq_state_path`, closing
+    /// the post-restart replay window.
+    pub async fn bind_persistent(
+        node_id: u32,
+        blocklist: Arc<AworsetBlocklist>,
+        listen: SocketAddr,
+        peers: Vec<MeshPeer>,
+        signing_key: Vec<u8>,
+        seq_state_path: Option<PathBuf>,
     ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(listen).await?;
-        Self::bind_from_listener(node_id, blocklist, listener, peers, auth_key).await
+        Self::bind_from_listener_with_state(
+            node_id,
+            blocklist,
+            listener,
+            peers,
+            signing_key,
+            seq_state_path,
+        )
+        .await
     }
 
     /// Construct a handle on an already-bound listener. The caller keeps
@@ -629,14 +693,47 @@ impl MeshHandle {
         blocklist: Arc<AworsetBlocklist>,
         listener: TcpListener,
         peers: Vec<MeshPeer>,
-        auth_key: Vec<u8>,
+        signing_key: Vec<u8>,
     ) -> std::io::Result<Self> {
-        validate_bind_args(node_id, &peers, &auth_key)?;
+        Self::bind_from_listener_with_state(node_id, blocklist, listener, peers, signing_key, None)
+            .await
+    }
+
+    /// Like `bind_from_listener`, with persisted receive-sequence state
+    /// (F55/#99 F4).
+    pub async fn bind_from_listener_with_state(
+        node_id: u32,
+        blocklist: Arc<AworsetBlocklist>,
+        listener: TcpListener,
+        peers: Vec<MeshPeer>,
+        signing_key: Vec<u8>,
+        seq_state_path: Option<PathBuf>,
+    ) -> std::io::Result<Self> {
+        validate_bind_args(node_id, &peers, &signing_key)?;
         let replay_cache: Arc<Mutex<ReplayCache>> = Arc::new(Mutex::new(ReplayCache::default()));
-        let trusted_keys: HashMap<u32, Vec<u8>> = peers
+        let signing = SigningKey::from_bytes(signing_key.as_slice().try_into().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid mesh signing key")
+        })?);
+        let trusted_keys: HashMap<u32, VerifyingKey> = peers
             .iter()
-            .map(|peer| (peer.node_id, peer.auth_key.clone()))
-            .collect();
+            .map(|peer| {
+                let vk = VerifyingKey::from_bytes(peer.auth_key.as_slice().try_into().map_err(
+                    |_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("invalid Ed25519 verification key for peer {}", peer.node_id),
+                        )
+                    },
+                )?)
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid Ed25519 verification key for peer {}", peer.node_id),
+                    )
+                })?;
+                Ok((peer.node_id, vk))
+            })
+            .collect::<std::io::Result<HashMap<_, _>>>()?;
         // Tombstone collection waits for an acknowledgment from every
         // configured peer, so the blocklist must know the peer set.
         blocklist.set_expected_peers(peers.iter().map(|peer| peer.node_id));
@@ -663,12 +760,21 @@ impl MeshHandle {
             .collect::<std::io::Result<HashMap<_, _>>>()?;
         let local_addr = listener.local_addr()?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let recv_seq = Arc::new(StdMutex::new(match &seq_state_path {
+            Some(path) => Self::load_seq_state(path),
+            None => HashMap::new(),
+        }));
         let handle = Self {
             node_id,
             blocklist,
             peers: Arc::new(peers),
             trusted_keys: Arc::new(trusted_keys),
-            auth_key: Arc::new(auth_key),
+            signing: Arc::new(signing),
+            send_seq: Arc::new(StdMutex::new(HashMap::new())),
+            recv_seq,
+            ack_seq_seen: Arc::new(StdMutex::new(HashMap::new())),
+            resync_sent: Arc::new(StdMutex::new(HashMap::new())),
+            seq_state_path,
             incoming: Arc::new(Mutex::new(VecDeque::new())),
             readers: Arc::new(Semaphore::new(MAX_PEER_READERS)),
             reader_ips: Arc::new(StdMutex::new(HashMap::new())),
@@ -1310,6 +1416,51 @@ impl MeshHandle {
         self.send_to_ack(peer, body).await.map(|_| ())
     }
 
+    /// Load the persisted per-peer last-accepted sequence map (F55/#99 F4). A
+    /// missing file is a fresh node; a corrupt file must not block mesh startup,
+    /// so it is treated as fresh with a warning (the replay window reopens only
+    /// for frames still inside the clock-skew window).
+    fn load_seq_state(path: &Path) -> HashMap<u32, u64> {
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+                warn!(
+                    path = %path.display(),
+                    error = %error,
+                    "mesh sequence state file unreadable; starting with empty receive slots"
+                );
+                HashMap::new()
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(error) => {
+                warn!(
+                    path = %path.display(),
+                    error = %error,
+                    "mesh sequence state file unreadable; starting with empty receive slots"
+                );
+                HashMap::new()
+            }
+        }
+    }
+
+    /// Atomic write-through of the per-peer last-accepted sequence map
+    /// (F55/#99 F4). Write-to-temp + rename, so a crash mid-write never leaves a
+    /// torn state file behind.
+    fn persist_seq_state(path: &Path, seqs: &HashMap<u32, u64>) {
+        let tmp = path.with_extension("json.tmp");
+        let write = || -> std::io::Result<()> {
+            let bytes = serde_json::to_vec(seqs).map_err(std::io::Error::other)?;
+            std::fs::write(&tmp, bytes)?;
+            std::fs::rename(&tmp, path)
+        };
+        if let Err(error) = write() {
+            warn!(
+                path = %path.display(),
+                error = %error,
+                "mesh sequence state persist failed; replay window may reopen on restart"
+            );
+        }
+    }
+
     async fn send_to_ack<B: Into<WireMessage>>(
         &self,
         peer: SocketAddr,
@@ -1330,15 +1481,34 @@ impl MeshHandle {
         let ts_ms = now_ms();
         let nonce = next_nonce();
         let request_nonce = nonce;
-        let payload = serde_json::to_vec(&(ts_ms, nonce, self.node_id, &body))
-            .map_err(std::io::Error::other)?;
-        let mac = sign(&self.auth_key, &payload)?;
+        // Monotonic per-destination sequence, bound into the transcript.
+        let seq = {
+            let mut seqs = self.send_seq.lock().unwrap();
+            let seq = seqs.entry(peer_node_id).or_insert_with(seq_epoch_base);
+            *seq += 1;
+            *seq
+        };
+        let kind = kind_tag(&body);
+        let body_bytes = serde_json::to_vec(&body).map_err(std::io::Error::other)?;
+        let payload = frame_transcript(
+            ts_ms,
+            nonce,
+            seq,
+            self.node_id,
+            peer_node_id,
+            kind,
+            &body_bytes,
+        )?;
+        let sig = sign(&self.signing, &payload)?;
         let frame = serde_json::to_vec(&Envelope {
             ts_ms,
             nonce,
+            seq,
             node_id: self.node_id,
+            recipient: peer_node_id,
+            kind: kind.to_string(),
             body,
-            mac,
+            sig,
         })
         .map_err(std::io::Error::other)?;
         if frame.len() > MAX_FRAME {
@@ -1362,38 +1532,48 @@ impl MeshHandle {
         let ack_line = ack_frame.strip_suffix(b"\n").unwrap_or(&ack_frame);
         let ack_line = ack_line.strip_suffix(b"\r").unwrap_or(ack_line);
         let ack: AckEnvelope = serde_json::from_slice(ack_line).map_err(std::io::Error::other)?;
-        let ack_payload = serde_json::to_vec(&(
+        // Transcript binds the ACK to the requester (recipient), the echoed
+        // request nonce, and the ACKing node's own identity (F55/#99).
+        let ack_payload = frame_transcript(
             ack.ts_ms,
             ack.nonce,
+            ack.seq,
             ack.node_id,
-            ack.accepted,
-            ack.ack_lsn,
-            &ack.recovery_proof,
-        ))
-        .map_err(std::io::Error::other)?;
+            ack.recipient,
+            "ack",
+            &serde_json::to_vec(&(&ack.accepted, &ack.ack_lsn, &ack.recovery_proof))
+                .map_err(std::io::Error::other)?,
+        )?;
         // The ACK must come from the configured peer itself and be signed
-        // with that peer's own key: a shared or local key would let any peer
-        // answer on behalf of another one.
-        let peer_key = self
-            .trusted_keys
-            .get(&peer_node_id)
-            .map(Vec::as_slice)
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "mesh peer is not configured",
-                )
-            })?;
+        // with that peer's own private key: identity is bound to the key, so
+        // a compromised peer can never answer on behalf of another node.
+        let peer_key = self.trusted_keys.get(&peer_node_id).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "mesh peer is not configured",
+            )
+        })?;
         if ack.node_id != peer_node_id
+            || ack.recipient != self.node_id
             || ack.nonce != request_nonce
             || now_ms().abs_diff(ack.ts_ms) > MAX_CLOCK_SKEW_MS
-            || !verify(peer_key, &ack_payload, &ack.mac)
+            || !verify(peer_key, &ack_payload, &ack.sig)
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "peer application ACK authentication failed",
             ));
         }
+        // ACK sequence monotonicity (F55/#99 F6): a captured old ACK is bound
+        // by the echoed request nonce already; this also refuses any ACK
+        // whose sequence is not strictly newer than the last one accepted
+        // from this peer, so replayed or reordered ACKs cannot satisfy a new
+        // request even if some other binding were ever weakened.
+        Self::enforce_ack_sequence(
+            &mut self.ack_seq_seen.lock().unwrap(),
+            peer_node_id,
+            ack.seq,
+        )?;
         if !ack.accepted {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
@@ -1426,16 +1606,15 @@ impl MeshHandle {
             Ok(v) => v,
             Err(_) => return,
         };
-        let payload = match serde_json::to_vec(&(env.ts_ms, env.nonce, env.node_id, &env.body)) {
+        let body_bytes = match serde_json::to_vec(&env.body) {
             Ok(v) => v,
             Err(_) => return,
         };
         if env.node_id == self.node_id {
             return;
         }
-        // Only a configured peer may deliver frames, and every peer is
-        // verified with its own key: a peer can never authenticate as the
-        // local node or as another configured peer.
+        // Only a configured peer may deliver frames; the frame must be
+        // addressed to THIS node and its kind tag must match its body.
         let Some(peer_key) = self.trusted_keys.get(&env.node_id) else {
             warn!(
                 node_id = env.node_id,
@@ -1443,12 +1622,87 @@ impl MeshHandle {
             );
             return;
         };
-        if now_ms().abs_diff(env.ts_ms) > MAX_CLOCK_SKEW_MS || !verify(peer_key, &payload, &env.mac)
+        if env.recipient != self.node_id || env.kind != kind_tag(&env.body) {
+            warn!(
+                node_id = env.node_id,
+                recipient = env.recipient,
+                kind = %env.kind,
+                "mesh frame rejected: wrong recipient or kind tag"
+            );
+            return;
+        }
+        let payload = match frame_transcript(
+            env.ts_ms,
+            env.nonce,
+            env.seq,
+            env.node_id,
+            env.recipient,
+            &env.kind,
+            &body_bytes,
+        ) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        if now_ms().abs_diff(env.ts_ms) > MAX_CLOCK_SKEW_MS || !verify(peer_key, &payload, &env.sig)
         {
             warn!(
                 node_id = env.node_id,
                 "mesh frame rejected: authentication or timestamp invalid"
             );
+            return;
+        }
+        // Strict monotonic per-sender sequence within an epoch (F55/#99 F1/F2):
+        // high bits of seq carry the sender's per-process epoch; a new epoch
+        // means the sender restarted (or resynced) and rebases. A forward jump
+        // beyond SEQ_MAX_JUMP inside one epoch is treated as sequence
+        // poisoning: the frame is rejected and a signed resync request asks
+        // the sender to move into a fresh epoch.
+        let mut seq_advanced = false;
+        let mut seq_poisoned = false;
+        {
+            let mut seqs = self.recv_seq.lock().unwrap();
+            let last = seqs.entry(env.node_id).or_insert(0);
+            let last_epoch = *last >> SEQ_COUNTER_BITS;
+            let epoch = env.seq >> SEQ_COUNTER_BITS;
+            if epoch != last_epoch {
+                // New epoch: rebase. The nonce cache and timestamp window
+                // still block pre-restart replayed frames during the rebase.
+                *last = env.seq;
+                seq_advanced = true;
+            } else if env.seq <= *last {
+                warn!(
+                    node_id = env.node_id,
+                    seq = env.seq,
+                    last = *last,
+                    "mesh frame rejected: stale sequence"
+                );
+                return;
+            } else if env.seq > last.saturating_add(SEQ_MAX_JUMP) {
+                warn!(
+                    node_id = env.node_id,
+                    seq = env.seq,
+                    last = *last,
+                    max_jump = SEQ_MAX_JUMP,
+                    "mesh frame rejected: sequence jump beyond accept window"
+                );
+                seq_poisoned = true;
+            } else {
+                *last = env.seq;
+                seq_advanced = true;
+            }
+        }
+        if seq_advanced {
+            // F55/#99 F4: write-through the receive slots so a captured frame
+            // cannot be replayed after this node restarts.
+            // ponytail: per-accept atomic write; batch if profiling shows I/O
+            // pressure (bounded by frame rate, not by peer count).
+            if let Some(path) = &self.seq_state_path {
+                let seqs = self.recv_seq.lock().unwrap().clone();
+                Self::persist_seq_state(path, &seqs);
+            }
+        }
+        if seq_poisoned {
+            self.request_resync(env.node_id).await;
             return;
         }
         // Replay defence: remember each accepted nonce per peer so a captured
@@ -1463,6 +1717,40 @@ impl MeshHandle {
                 );
                 return;
             }
+        }
+        // Resync request handling (F55/#99 F1): an authenticated peer whose
+        // receiver slot saw a sequence jump asks us to renumber our per-peer
+        // counter into a fresh epoch. The worst a forged resync can do is
+        // make us renumber our OWN counter towards the requester.
+        let request_nonce = env.nonce;
+        let requester_node_id = env.node_id;
+        if let WireMessage::Recovery(RecoveryWireMessage::Resync {
+            observed_epoch,
+            observed_last,
+        }) = &env.body
+        {
+            {
+                let mut seqs = self.send_seq.lock().unwrap();
+                seqs.insert(requester_node_id, seq_epoch_base());
+            }
+            warn!(
+                node_id = requester_node_id,
+                observed_epoch,
+                observed_last,
+                "mesh resync: renumbering per-peer send sequence into a fresh epoch"
+            );
+            self.send_ack_frame(
+                &mut stream,
+                request_nonce,
+                requester_node_id,
+                AckResponse {
+                    accepted: true,
+                    ack_lsn: None,
+                    recovery_proof: None,
+                },
+            )
+            .await;
+            return;
         }
         if matches!(
             &env.body,
@@ -1541,8 +1829,12 @@ impl MeshHandle {
                     }),
                 )
             }
+            WireMessage::Recovery(RecoveryWireMessage::Resync { .. }) => {
+                // Handled (and answered) before the application queue; kept
+                // here only for match exhaustiveness.
+                return;
+            }
         };
-        let request_nonce = env.nonce;
         let (ack_tx, ack_rx) = oneshot::channel();
         let mut q = self.incoming.lock().await;
         let overflow = q.len() >= MAX_INCOMING_QUEUE;
@@ -1582,53 +1874,163 @@ impl MeshHandle {
                 return;
             }
         };
+        self.send_ack_frame(&mut stream, request_nonce, requester_node_id, ack_response)
+            .await;
+    }
+
+    /// Build, sign, and write the application ACK for one received frame.
+    /// Shared by the normal receive path and the resync path (F55/#99): both
+    /// ACKs are signed by THIS node's own key and bound to the requester and
+    /// the echoed request nonce.
+    async fn send_ack_frame(
+        &self,
+        stream: &mut TcpStream,
+        request_nonce: u64,
+        requester_node_id: u32,
+        ack_response: AckResponse,
+    ) {
         let ts_ms = now_ms();
-        let ack_payload = match serde_json::to_vec(&(
-            ts_ms,
-            request_nonce,
-            self.node_id,
-            ack_response.accepted,
-            ack_response.ack_lsn,
+        // The ACK is signed by the receiver's own key and bound to the
+        // requester (recipient) and the echoed request nonce (F55/#99).
+        let ack_seq = {
+            let mut seqs = self.send_seq.lock().unwrap();
+            let seq = seqs.entry(requester_node_id).or_insert_with(seq_epoch_base);
+            *seq += 1;
+            *seq
+        };
+        let ack_body = match serde_json::to_vec(&(
+            &ack_response.accepted,
+            &ack_response.ack_lsn,
             &ack_response.recovery_proof,
         )) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let ack_payload = match frame_transcript(
+            ts_ms,
+            request_nonce,
+            ack_seq,
+            self.node_id,
+            requester_node_id,
+            "ack",
+            &ack_body,
+        ) {
             Ok(payload) => payload,
             Err(_) => return,
         };
-        let mac = match sign(&self.auth_key, &ack_payload) {
-            Ok(mac) => mac,
+        let sig = match sign(&self.signing, &ack_payload) {
+            Ok(sig) => sig,
             Err(_) => return,
         };
         let ack_frame = match serde_json::to_vec(&AckEnvelope {
             ts_ms,
             nonce: request_nonce,
+            seq: ack_seq,
             node_id: self.node_id,
+            recipient: requester_node_id,
             accepted: ack_response.accepted,
             ack_lsn: ack_response.ack_lsn,
             recovery_proof: ack_response.recovery_proof,
-            mac,
+            sig,
         }) {
             Ok(frame) => frame,
             Err(_) => return,
         };
-        let _ = write_ack_with_timeout(&mut stream, &ack_frame, MAX_PEER_WRITE_TIMEOUT).await;
+        let _ = write_ack_with_timeout(stream, &ack_frame, MAX_PEER_WRITE_TIMEOUT).await;
+    }
+
+    /// ACK sequence monotonicity gate (F55/#99 F6): an ACK whose sequence is
+    /// not strictly newer than the last one accepted from this peer is
+    /// refused — WITHIN one sender epoch. A different epoch means the peer
+    /// restarted (or resynced) and renumbers, so the slot rebases, mirroring
+    /// the data-frame receive path.
+    fn enforce_ack_sequence(
+        seen: &mut HashMap<u32, u64>,
+        peer_node_id: u32,
+        ack_seq: u64,
+    ) -> std::io::Result<()> {
+        let last = seen.entry(peer_node_id).or_insert(0);
+        let last_epoch = *last >> SEQ_COUNTER_BITS;
+        let epoch = ack_seq >> SEQ_COUNTER_BITS;
+        if epoch == last_epoch && ack_seq <= *last {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stale application ACK sequence",
+            ));
+        }
+        *last = ack_seq;
+        Ok(())
+    }
+
+    /// Ask `peer_node_id` to renumber its per-peer send sequence into a fresh
+    /// epoch (F55/#99 F1). Paced by `RESYNC_COOLDOWN`; best-effort, failures
+    /// fall back to the sender's retry cycle or its next restart.
+    async fn request_resync(&self, peer_node_id: u32) {
+        {
+            let mut sent = self.resync_sent.lock().unwrap();
+            let now = Instant::now();
+            if sent
+                .get(&peer_node_id)
+                .is_some_and(|t| now.duration_since(*t) < RESYNC_COOLDOWN)
+            {
+                return;
+            }
+            sent.insert(peer_node_id, now);
+        }
+        let Some(peer) = self.peers.iter().find(|p| p.node_id == peer_node_id) else {
+            return;
+        };
+        let address = peer.address;
+        let handle = self.clone();
+        tokio::spawn(async move {
+            let observed = handle
+                .recv_seq
+                .lock()
+                .unwrap()
+                .get(&peer_node_id)
+                .copied()
+                .unwrap_or(0);
+            let body = WireMessage::Recovery(RecoveryWireMessage::Resync {
+                observed_epoch: observed >> SEQ_COUNTER_BITS,
+                observed_last: observed & ((1 << SEQ_COUNTER_BITS) - 1),
+            });
+            if let Err(error) = handle.send_to_ack(address, body).await {
+                warn!(
+                    node_id = peer_node_id,
+                    error = %error,
+                    "mesh resync request failed; sender retry cycle or restart will recover"
+                );
+            }
+        });
     }
 }
 /// Validate the public library boundary as well as the higher-level config.
-fn validate_bind_args(node_id: u32, peers: &[MeshPeer], auth_key: &[u8]) -> std::io::Result<()> {
+fn validate_bind_args(node_id: u32, peers: &[MeshPeer], signing_key: &[u8]) -> std::io::Result<()> {
+    const KEY_LEN: usize = 32; // Ed25519: 32-byte private signing key, 32-byte public verification key.
     let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
     if node_id == 0 {
         return Err(invalid("mesh node_id must be non-zero"));
     }
-    if auth_key.len() < 16 {
-        return Err(invalid("mesh authentication key must be at least 16 bytes"));
+    if signing_key.len() != KEY_LEN {
+        return Err(invalid(
+            "mesh authentication key must be a 32-byte Ed25519 signing key (legacy shared HMAC keys are no longer accepted; regenerate mesh keys)",
+        ));
     }
     if peers.len() > MAX_CONFIGURED_PEERS {
         return Err(invalid("mesh peer list exceeds 256 peers"));
     }
     let mut node_ids = HashSet::new();
     let mut addresses = HashSet::new();
+    // Dedup on Ed25519 VERIFYING keys (F55/#99 F5): seeding this set with the
+    // local PRIVATE seed could never equal a peer's public key, so the reuse
+    // guard never fired (and it heap-copied the secret). Seed the local
+    // VERIFYING key instead, so a peer reusing our identity is rejected.
     let mut keys = HashSet::new();
-    keys.insert(auth_key.to_vec());
+    let signing =
+        SigningKey::from_bytes(signing_key.try_into().map_err(|_| {
+            invalid("mesh authentication key must be a 32-byte Ed25519 signing key")
+        })?);
+    keys.insert(signing.verifying_key().as_bytes().to_vec());
     for peer in peers {
         if peer.node_id == 0 || peer.node_id == node_id {
             return Err(invalid(
@@ -1646,9 +2048,9 @@ fn validate_bind_args(node_id: u32, peers: &[MeshPeer], auth_key: &[u8]) -> std:
         if !addresses.insert(peer.address) {
             return Err(invalid("mesh peer addresses must be unique"));
         }
-        if peer.auth_key.len() < 16 {
+        if peer.auth_key.len() != KEY_LEN {
             return Err(invalid(
-                "mesh peer authentication key must be at least 16 bytes",
+                "mesh peer authentication key must be a 32-byte Ed25519 public verification key",
             ));
         }
         // Reusing the local key (or another peer's key) would let a peer
@@ -1713,6 +2115,8 @@ fn valid_wire_message(message: &WireMessage, now_ms: u64) -> bool {
                 && *frame_count > 0
                 && (*frame_count as usize) <= MAX_RECOVERY_FRAMES
         }
+        // Resync carries only the receiver's observed slot; nothing to bound.
+        WireMessage::Recovery(RecoveryWireMessage::Resync { .. }) => true,
     }
 }
 
@@ -1946,23 +2350,51 @@ async fn read_bounded_frame<R: AsyncRead + Unpin>(
     }
 }
 
-fn sign(key: &[u8], payload: &[u8]) -> std::io::Result<String> {
-    let mut mac = HmacSha256::new_from_slice(key)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid mesh key"))?;
-    mac.update(payload);
-    Ok(hex::encode(mac.finalize().into_bytes()))
+fn sign(key: &SigningKey, payload: &[u8]) -> std::io::Result<String> {
+    Ok(hex::encode(key.sign(payload).to_bytes()))
 }
-fn verify(key: &[u8], payload: &[u8], signature: &str) -> bool {
+fn verify(key: &VerifyingKey, payload: &[u8], signature: &str) -> bool {
     let bytes = match hex::decode(signature) {
         Ok(v) => v,
         Err(_) => return false,
     };
-    let mut mac = match HmacSha256::new_from_slice(key) {
-        Ok(v) => v,
+    let sig = match Signature::from_slice(&bytes) {
+        Ok(sig) => sig,
         Err(_) => return false,
     };
-    mac.update(payload);
-    mac.verify_slice(&bytes).is_ok()
+    key.verify(payload, &sig).is_ok()
+}
+
+/// Domain-separated transcript head + raw body bytes (F55/#99): the signature
+/// binds protocol domain, freshness, sender, recipient, kind, sequence and the
+/// exact body serialization.
+fn frame_transcript(
+    ts_ms: u64,
+    nonce: u64,
+    seq: u64,
+    node_id: u32,
+    recipient: u32,
+    kind: &str,
+    body_bytes: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    let mut payload =
+        serde_json::to_vec(&(SIG_DOMAIN, ts_ms, nonce, seq, node_id, recipient, kind))
+            .map_err(std::io::Error::other)?;
+    payload.extend_from_slice(body_bytes);
+    Ok(payload)
+}
+
+/// Kind tag bound into the frame transcript; must match the body variant.
+fn kind_tag(message: &WireMessage) -> &'static str {
+    match message {
+        WireMessage::Standard(MeshMessage::Block(_)) => "block",
+        WireMessage::Standard(MeshMessage::Unblock(_)) => "unblock",
+        WireMessage::Standard(MeshMessage::Sync { .. }) => "sync",
+        WireMessage::Standard(MeshMessage::WalBatch { .. }) => "wal_batch",
+        WireMessage::Recovery(RecoveryWireMessage::Frame { .. }) => "recovery_frame",
+        WireMessage::Recovery(RecoveryWireMessage::Complete { .. }) => "recovery_complete",
+        WireMessage::Recovery(RecoveryWireMessage::Resync { .. }) => "resync",
+    }
 }
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -1997,9 +2429,34 @@ fn nonce_seed() -> u64 {
     })
 }
 
+/// Low 40 bits of `seq` are a monotonic counter; the high 24 bits carry a
+/// per-process epoch (F55/#99 F2). `seq` is already inside the signed
+/// transcript, so packing the epoch here authenticates a sender restart
+/// without a new wire field. A receiver that sees a new epoch knows the
+/// sender restarted and rebases instead of rejecting forever.
+const SEQ_COUNTER_BITS: u32 = 40;
+
+fn seq_epoch_base() -> u64 {
+    // `| 1` keeps the epoch non-zero so it never collides with the `0`
+    // sentinel an untouched receiver slot starts at.
+    ((nonce_seed() & 0x00FF_FFFF) | 1) << SEQ_COUNTER_BITS
+}
+
+/// Largest forward sequence jump accepted within one sender epoch. A frame
+/// further ahead is treated as sequence poisoning: it is rejected and the
+/// receiver asks the sender to resync into a fresh epoch (F55/#99 F1).
+/// ponytail: 2^20 signed frames is the poisoning cost; lower it if abuse
+/// shows up, raise it if concurrent sender streams overflow it.
+const SEQ_MAX_JUMP: u64 = 1 << 20;
+
+/// Minimum interval between resync requests to the same peer, so a
+/// pathological sender cannot turn the resync path into a packet amplifier.
+const RESYNC_COOLDOWN: Duration = Duration::from_secs(5);
+
 /// Unique-per-process nonce. Combined with the millisecond timestamp and the
-/// HMAC over (ts, nonce, node_id, body), a captured frame is distinguishable
-/// from a fresh one for as long as the timestamp window is open.
+/// Ed25519 transcript over (domain, ts, nonce, seq, sender, recipient, kind,
+/// body), a captured frame is distinguishable from a fresh one for as long as
+/// the timestamp window is open.
 fn next_nonce() -> u64 {
     let count = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
@@ -2042,13 +2499,14 @@ mod frame_tests {
         MAX_READERS_PER_IP, MAX_SYNC_FRAME_ENTRIES, MeshHandle, MeshMessage, MeshMutationKind,
         MeshPeer, PeerSendOutcome, ReceivedMeshMessage, ReceivedRecovery, RecoveryAssembly,
         RecoveryProof, RecoveryWireMessage, ReplicatedMeshMutation, TombstoneAck, WireMessage,
-        canonical_tombstone_acks, chunk_sync, next_nonce, now_ms, push_frame_bytes,
-        read_bounded_frame, read_bounded_frame_with_timeout, sign, valid_message,
+        canonical_tombstone_acks, chunk_sync, frame_transcript, kind_tag, next_nonce, now_ms,
+        push_frame_bytes, read_bounded_frame, read_bounded_frame_with_timeout, sign, valid_message,
         valid_tombstone_acks, validate_bind_args, verify, with_timeout, write_ack_with_timeout,
     };
     use crate::aworset::{
         AworsetBlocklist, ClusterBlockDelta, ClusterDot, ClusterUnblockDelta, PeerEpoch,
     };
+    use ed25519_dalek::{SigningKey, VerifyingKey};
     use std::time::Duration;
     use std::{
         collections::HashMap,
@@ -2086,16 +2544,16 @@ mod frame_tests {
                 1,
                 state_a.clone(),
                 addr_a,
-                vec![MeshPeer::new(2, addr_b, NODE_B_KEY.to_vec())],
-                NODE_A_KEY.to_vec(),
+                vec![MeshPeer::new(2, addr_b, node_keys(TAG_B).1)],
+                node_keys(TAG_A).0,
             )
             .await;
             let b = MeshHandle::bind(
                 2,
                 state_b.clone(),
                 addr_b,
-                vec![MeshPeer::new(1, addr_a, NODE_A_KEY.to_vec())],
-                NODE_B_KEY.to_vec(),
+                vec![MeshPeer::new(1, addr_a, node_keys(TAG_A).1)],
+                node_keys(TAG_B).0,
             )
             .await;
             match (a, b) {
@@ -2158,10 +2616,19 @@ mod frame_tests {
         });
     }
 
-    /// Distinct per-node keys: every node signs with its own key only.
-    const NODE_A_KEY: &[u8] = b"mesh-test-node-a-auth-key-0001";
-    const NODE_B_KEY: &[u8] = b"mesh-test-node-b-auth-key-0002";
-    const NODE_C_KEY: &[u8] = b"mesh-test-node-c-auth-key-0003";
+    /// Deterministic Ed25519 test keypairs: every node signs with its own
+    /// private key only; peers configure the matching public key.
+    /// Returns (private signing key, public verification key).
+    pub(super) const TAG_A: u8 = 0xA1;
+    pub(super) const TAG_B: u8 = 0xB2;
+    pub(super) const TAG_C: u8 = 0xC3;
+    pub(super) fn node_keys(tag: u8) -> (Vec<u8>, Vec<u8>) {
+        let signing = SigningKey::from_bytes(&[tag; 32]);
+        (
+            signing.to_bytes().to_vec(),
+            signing.verifying_key().as_bytes().to_vec(),
+        )
+    }
 
     /// An application ACK is only accepted when it comes from the peer the
     /// request was actually sent to: the claimed node id must be that peer,
@@ -2188,32 +2655,47 @@ mod frame_tests {
                     }
                     request.extend_from_slice(&chunk[..read]);
                 }
-                // Echo the request nonce: a real peer cannot know it, so the
-                // ACK is bound to the frame it answers.
+                // Echo the request nonce and bind the ACK to the requester
+                // (recipient): a real peer cannot know the nonce, and the
+                // signature covers the requester's identity.
                 let request_nonce = serde_json::from_slice::<Envelope>(&request)
-                    .map(|env| env.nonce)
-                    .unwrap_or(0);
+                    .map(|env| (env.nonce, env.node_id))
+                    .unwrap_or((0, 0));
+                let (request_nonce, recipient) = request_nonce;
+                let ack_seq = 1u64;
+                let ts_ms = now_ms();
+                let ack_body =
+                    serde_json::to_vec(&(&true, &Some(7u64), &Option::<RecoveryProof>::None))
+                        .expect("encode ack body");
+                let payload = frame_transcript(
+                    ts_ms,
+                    request_nonce,
+                    ack_seq,
+                    claimed_node_id,
+                    recipient,
+                    "ack",
+                    &ack_body,
+                )
+                .expect("encode ack transcript");
+                let sig = sign(
+                    &SigningKey::from_bytes(
+                        signing_key.as_slice().try_into().expect("32-byte key"),
+                    ),
+                    &payload,
+                )
+                .expect("sign ack");
                 let ack = AckEnvelope {
-                    ts_ms: now_ms(),
+                    ts_ms,
                     nonce: request_nonce,
+                    seq: ack_seq,
                     node_id: claimed_node_id,
+                    recipient,
                     accepted: true,
                     ack_lsn: Some(7),
                     recovery_proof: None,
-                    mac: String::new(),
+                    sig,
                 };
-                let payload = serde_json::to_vec(&(
-                    ack.ts_ms,
-                    ack.nonce,
-                    ack.node_id,
-                    ack.accepted,
-                    ack.ack_lsn,
-                    &ack.recovery_proof,
-                ))
-                .expect("encode ack payload");
-                let mac = sign(&signing_key, &payload).expect("sign ack");
-                let mut frame =
-                    serde_json::to_vec(&AckEnvelope { mac, ..ack }).expect("encode ack");
+                let mut frame = serde_json::to_vec(&ack).expect("encode ack");
                 frame.push(b'\n');
                 let _ = stream.write_all(&frame).await;
             });
@@ -2228,14 +2710,14 @@ mod frame_tests {
                 Arc::new(AworsetBlocklist::new(1)),
                 "127.0.0.1:0".parse().expect("listen address"),
                 vec![
-                    MeshPeer::new(2, peer_address, NODE_B_KEY.to_vec()),
+                    MeshPeer::new(2, peer_address, node_keys(TAG_B).1),
                     MeshPeer::new(
                         3,
                         "127.0.0.1:2".parse().expect("peer address"),
-                        NODE_C_KEY.to_vec(),
+                        node_keys(TAG_C).1,
                     ),
                 ],
-                NODE_A_KEY.to_vec(),
+                node_keys(TAG_A).0,
             )
             .await
             .expect("bind mesh")
@@ -2252,7 +2734,7 @@ mod frame_tests {
             };
 
             // Positive control: the intended peer's own key is accepted.
-            let honest = fake_peer(2, NODE_B_KEY.to_vec()).await;
+            let honest = fake_peer(2, node_keys(TAG_B).0).await;
             let handle = handle_for(honest).await;
             let acknowledged = handle
                 .send_wal_batch(honest, body.clone())
@@ -2263,7 +2745,7 @@ mod frame_tests {
 
             // An ACK that claims the intended peer but carries a MAC made
             // with another configured peer's key must be rejected.
-            let wrong_key = fake_peer(2, NODE_C_KEY.to_vec()).await;
+            let wrong_key = fake_peer(2, node_keys(TAG_C).0).await;
             let handle = handle_for(wrong_key).await;
             let error = handle
                 .send_wal_batch(wrong_key, body.clone())
@@ -2279,7 +2761,7 @@ mod frame_tests {
             // An ACK that is correctly signed by another configured peer but
             // claims that peer's identity must be rejected as well: the ACK
             // has to come from the peer the request was sent to.
-            let other_peer = fake_peer(3, NODE_C_KEY.to_vec()).await;
+            let other_peer = fake_peer(3, node_keys(TAG_C).0).await;
             let handle = handle_for(other_peer).await;
             let error = handle
                 .send_wal_batch(other_peer, body)
@@ -2540,15 +3022,24 @@ mod frame_tests {
 
     #[test]
     fn bind_rejects_duplicate_peer_identity_and_reused_keys() {
-        let local_key = vec![7u8; 32];
-        let peer_key = vec![9u8; 32];
+        let local_seed = [7u8; 32];
+        // What a peer must put in `auth_key` to reuse the local identity is
+        // the local VERIFYING key (not the private seed).
+        let local_key = SigningKey::from_bytes(&local_seed)
+            .verifying_key()
+            .as_bytes()
+            .to_vec();
+        let peer_key = SigningKey::from_bytes(&[9u8; 32])
+            .verifying_key()
+            .as_bytes()
+            .to_vec();
         let address = "127.0.0.1:1234".parse().expect("peer address");
 
-        // A peer may not reuse the local key: it would authenticate as us.
+        // A peer may not reuse the local verifying key: it would authenticate as us.
         let error = validate_bind_args(
             1,
             &[MeshPeer::new(2, address, local_key.clone())],
-            &local_key,
+            &local_seed,
         )
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
@@ -2557,7 +3048,7 @@ mod frame_tests {
         let error = validate_bind_args(
             1,
             &[MeshPeer::new(1, address, peer_key.clone())],
-            &local_key,
+            &local_seed,
         )
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
@@ -2569,7 +3060,7 @@ mod frame_tests {
                 MeshPeer::new(2, address, peer_key.clone()),
                 MeshPeer::new(2, "127.0.0.1:1235".parse().expect("peer address"), peer_key),
             ],
-            &local_key,
+            &local_seed,
         )
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
@@ -2775,9 +3266,12 @@ mod frame_tests {
         let envelope = Envelope {
             ts_ms: u64::MAX,
             nonce: u64::MAX,
+            seq: u64::MAX,
             node_id: u32::MAX,
+            recipient: u32::MAX,
+            kind: "sync".to_string(),
             body: WireMessage::Standard(message),
-            mac: "0".repeat(64),
+            sig: "0".repeat(128),
         };
         let encoded = serde_json::to_vec(&envelope).expect("serialize worst-case sync frame");
         assert!(
@@ -2948,45 +3442,70 @@ mod frame_tests {
         });
         let ts_ms = now_ms();
         let node_id = 2u32;
-        // The sender signs the canonical serialization of the body.
+        let (priv_b, pub_b) = node_keys(TAG_B);
+        let vk_b =
+            VerifyingKey::from_bytes(&pub_b.as_slice().try_into().expect("32B")).expect("vk");
+        // The sender signs the domain-separated transcript: head tuple plus
+        // the canonical serialization of the body.
         let nonce = 0x0BAD_C0DE_0BAD_C0DEu64;
-        let payload =
-            serde_json::to_vec(&(ts_ms, nonce, node_id, &body)).expect("canonical payload");
-        let mac = sign(NODE_B_KEY, &payload).expect("sign");
+        let seq = 1u64;
+        let recipient = 1u32;
+        let kind = kind_tag(&body);
+        let payload = frame_transcript(
+            ts_ms,
+            nonce,
+            seq,
+            node_id,
+            recipient,
+            kind,
+            &serde_json::to_vec(&body).expect("canonical body"),
+        )
+        .expect("canonical payload");
+        let sig = sign(
+            &SigningKey::from_bytes(&priv_b.as_slice().try_into().expect("32B")),
+            &payload,
+        )
+        .expect("sign");
         let frame = serde_json::to_vec(&Envelope {
             ts_ms,
             nonce,
+            seq,
             node_id,
+            recipient,
+            kind: kind.to_string(),
             body: body.clone(),
-            mac,
+            sig,
         })
         .expect("frame");
 
         // The receiver parses the frame into fresh instances and re-serializes
-        // the body for verification: the MAC must still verify.
+        // the body for verification: the signature must still verify.
         let envelope: Envelope = serde_json::from_slice(&frame).expect("parse envelope");
-        let receiver_payload = serde_json::to_vec(&(
+        let receiver_payload = frame_transcript(
             envelope.ts_ms,
             envelope.nonce,
+            envelope.seq,
             envelope.node_id,
-            &envelope.body,
-        ))
+            envelope.recipient,
+            &envelope.kind,
+            &serde_json::to_vec(&envelope.body).expect("receiver body"),
+        )
         .expect("receiver payload");
         assert_eq!(
             receiver_payload, payload,
             "completion body must serialize identically on both sides"
         );
         assert!(
-            verify(NODE_B_KEY, &receiver_payload, &envelope.mac),
-            "a valid multi-entry completion must pass MAC verification"
+            verify(&vk_b, &receiver_payload, &envelope.sig),
+            "a valid multi-entry completion must pass signature verification"
         );
 
-        // Tampering with a single acknowledgment must invalidate the MAC.
+        // Tampering with a single acknowledgment must invalidate the signature.
         let mut tampered = acks.clone();
         tampered[1].epoch = epoch(7, 4);
         assert!(
             valid_tombstone_acks(&tampered),
-            "the tampered list is well formed; only the MAC may reject it"
+            "the tampered list is well formed; only the signature may reject it"
         );
         let tampered_body = WireMessage::Recovery(RecoveryWireMessage::Complete {
             generation: 4,
@@ -3002,18 +3521,33 @@ mod frame_tests {
         };
         let wire = serde_json::to_vec(&tampered_envelope).expect("tampered wire frame");
         let parsed: Envelope = serde_json::from_slice(&wire).expect("parse tampered frame");
-        let tampered_payload =
-            serde_json::to_vec(&(parsed.ts_ms, parsed.nonce, parsed.node_id, &parsed.body))
-                .expect("tampered payload");
+        let tampered_payload = frame_transcript(
+            parsed.ts_ms,
+            parsed.nonce,
+            parsed.seq,
+            parsed.node_id,
+            parsed.recipient,
+            &parsed.kind,
+            &serde_json::to_vec(&parsed.body).expect("tampered body"),
+        )
+        .expect("tampered payload");
         assert_eq!(
-            serde_json::to_vec(&(parsed.ts_ms, parsed.nonce, parsed.node_id, &tampered_body))
-                .expect("sender-side payload"),
+            frame_transcript(
+                parsed.ts_ms,
+                parsed.nonce,
+                parsed.seq,
+                parsed.node_id,
+                parsed.recipient,
+                &parsed.kind,
+                &serde_json::to_vec(&tampered_body).expect("sender-side body"),
+            )
+            .expect("sender-side payload"),
             tampered_payload,
-            "tampered payload must use the receiver's canonical tuple shape"
+            "tampered payload must use the receiver's canonical transcript"
         );
         assert!(
-            !verify(NODE_B_KEY, &tampered_payload, &envelope.mac),
-            "a modified tombstone acknowledgment must fail MAC verification"
+            !verify(&vk_b, &tampered_payload, &envelope.sig),
+            "a modified tombstone acknowledgment must fail signature verification"
         );
     }
 
@@ -3175,13 +3709,15 @@ mod frame_tests {
             blocks: Vec::new(),
             unblocks: Vec::new(),
         };
-        let a = serde_json::to_vec(&(1u64, 1u64, 2u32, &body)).expect("payload a");
-        let b = serde_json::to_vec(&(1u64, 2u64, 2u32, &body)).expect("payload b");
-        assert_ne!(a, b, "nonce must be inside the MAC input");
+        let body_bytes = serde_json::to_vec(&body).expect("body");
+        let a = frame_transcript(1, 1, 1, 2, 3, "sync", &body_bytes).expect("payload a");
+        let b = frame_transcript(1, 2, 1, 2, 3, "sync", &body_bytes).expect("payload b");
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        assert_ne!(a, b, "nonce must be inside the signature input");
         assert_ne!(
-            sign(&[7u8; 16], &a).expect("sign a"),
-            sign(&[7u8; 16], &b).expect("sign b"),
-            "the same body signed twice must not produce the same MAC"
+            sign(&key, &a).expect("sign a"),
+            sign(&key, &b).expect("sign b"),
+            "the same body signed twice must not produce the same signature"
         );
     }
 
@@ -3200,7 +3736,7 @@ mod frame_tests {
                     Arc::new(AworsetBlocklist::new(1)),
                     candidate,
                     Vec::new(),
-                    NODE_A_KEY.to_vec(),
+                    node_keys(TAG_A).0,
                 )
                 .await;
                 match handle {
@@ -3560,5 +4096,590 @@ mod recovery_cap_tests {
             ),
             "one incomplete transfer must not block another peer's session"
         );
+    }
+}
+
+#[cfg(test)]
+mod f55_security_tests {
+    use super::frame_tests::{TAG_A, TAG_B, TAG_C, node_keys};
+    use super::{AckEnvelope, RecoveryProof, SEQ_MAX_JUMP};
+    use crate::aworset::{AworsetBlocklist, ClusterBlockDelta, ClusterDot};
+    use crate::transport::{
+        Envelope, MeshHandle, MeshMessage, MeshPeer, WireMessage, frame_transcript, kind_tag,
+        next_nonce, now_ms, sign,
+    };
+    use ed25519_dalek::SigningKey;
+    use std::{net::IpAddr, sync::Arc, time::Duration};
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// F55/#99 security tests: a compromised peer holding only its own key
+    /// must not be able to speak for another node.
+    fn valid_block_delta() -> ClusterBlockDelta {
+        let created_at_ms = now_ms();
+        ClusterBlockDelta {
+            ip: IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 10)),
+            dot: ClusterDot {
+                node_id: 2,
+                incarnation: uuid::Uuid::from_u128(0x42),
+                counter: 1,
+            },
+            created_at_ms,
+            expires_at_ms: created_at_ms + 60_000,
+            tier: 1,
+        }
+    }
+
+    /// Build a signed envelope the way a sender would: transcript head over
+    /// (domain, ts, nonce, seq, sender, recipient, kind) + raw body bytes.
+    fn signed_envelope(
+        signing: &SigningKey,
+        sender: u32,
+        recipient: u32,
+        seq: u64,
+        kind_override: Option<&str>,
+        body: WireMessage,
+    ) -> Envelope {
+        let kind = kind_override.unwrap_or_else(|| kind_tag(&body));
+        let ts_ms = now_ms();
+        let nonce = next_nonce();
+        let body_bytes = serde_json::to_vec(&body).expect("body");
+        let payload = frame_transcript(ts_ms, nonce, seq, sender, recipient, kind, &body_bytes)
+            .expect("transcript");
+        Envelope {
+            ts_ms,
+            nonce,
+            seq,
+            node_id: sender,
+            recipient,
+            kind: kind.to_string(),
+            body,
+            sig: sign(signing, &payload).expect("sign"),
+        }
+    }
+
+    async fn send_raw(receiver_addr: std::net::SocketAddr, envelope: &Envelope) {
+        let mut stream = TcpStream::connect(receiver_addr)
+            .await
+            .expect("connect receiver");
+        let mut frame = serde_json::to_vec(envelope).expect("encode frame");
+        frame.push(b'\n');
+        stream.write_all(&frame).await.expect("write frame");
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    async fn receiver_for(peers: Vec<MeshPeer>) -> (MeshHandle, std::net::SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind receiver");
+        let address = listener.local_addr().expect("receiver address");
+        let handle = MeshHandle::bind_from_listener(
+            3,
+            Arc::new(AworsetBlocklist::new(3)),
+            listener,
+            peers,
+            node_keys(TAG_C).0,
+        )
+        .await
+        .expect("mesh handle");
+        (handle, address)
+    }
+
+    fn peer_config() -> (MeshPeer, MeshPeer, SigningKey, SigningKey) {
+        let (priv_a, pub_a) = node_keys(TAG_A);
+        let (priv_b, pub_b) = node_keys(TAG_B);
+        (
+            MeshPeer::new(1, "127.0.0.1:2".parse().expect("peer address"), pub_a),
+            MeshPeer::new(2, "127.0.0.1:3".parse().expect("peer address"), pub_b),
+            SigningKey::from_bytes(&priv_a.as_slice().try_into().expect("32B")),
+            SigningKey::from_bytes(&priv_b.as_slice().try_into().expect("32B")),
+        )
+    }
+
+    /// Positive control: a correctly signed frame from a configured peer is
+    /// accepted and reaches the receive queue.
+    #[test]
+    fn valid_peer_frame_reaches_receive_queue() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let (peer_a, peer_b, _priv_a, priv_b) = peer_config();
+            let (c, addr) = receiver_for(vec![peer_a, peer_b]).await;
+            let envelope = signed_envelope(
+                &priv_b,
+                2,
+                3,
+                1,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(addr, &envelope).await;
+            assert_eq!(
+                c.drain().await.len(),
+                1,
+                "a correctly signed frame must reach the receive queue"
+            );
+            c.shutdown();
+        });
+    }
+
+    /// Node A (compromised, holds only its own key) cannot impersonate node B
+    /// to node C: the signature is verified under B's configured public key.
+    #[test]
+    fn a_cannot_impersonate_b_to_c() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let (peer_a, peer_b, priv_a, _priv_b) = peer_config();
+            let (c, addr) = receiver_for(vec![peer_a, peer_b]).await;
+            let envelope = signed_envelope(
+                &priv_a,
+                2,
+                3,
+                1,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(addr, &envelope).await;
+            assert!(
+                c.drain().await.is_empty(),
+                "a frame signed with A's key but claiming B must be rejected"
+            );
+            c.shutdown();
+        });
+    }
+
+    /// A correctly signed frame addressed to a different recipient is refused
+    /// (wrong-recipient / reflection defence).
+    #[test]
+    fn wrong_recipient_frame_is_rejected() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let (peer_a, peer_b, _priv_a, priv_b) = peer_config();
+            let (c, addr) = receiver_for(vec![peer_a, peer_b]).await;
+            let envelope = signed_envelope(
+                &priv_b,
+                2,
+                1,
+                1,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(addr, &envelope).await;
+            assert!(
+                c.drain().await.is_empty(),
+                "a frame addressed to another recipient must be rejected"
+            );
+            c.shutdown();
+        });
+    }
+
+    /// A frame whose kind tag does not match its body is refused
+    /// (kind-confusion defence: e.g. smuggling a Block as an Unblock).
+    #[test]
+    fn kind_mismatch_frame_is_rejected() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let (peer_a, peer_b, _priv_a, priv_b) = peer_config();
+            let (c, addr) = receiver_for(vec![peer_a, peer_b]).await;
+            let envelope = signed_envelope(
+                &priv_b,
+                2,
+                3,
+                1,
+                Some("unblock"),
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(addr, &envelope).await;
+            assert!(
+                c.drain().await.is_empty(),
+                "a frame whose kind tag contradicts its body must be rejected"
+            );
+            c.shutdown();
+        });
+    }
+
+    /// A frame whose sequence is not strictly newer than the last accepted one
+    /// from that sender is refused (stale-sequence / reorder defence).
+    #[test]
+    fn stale_sequence_frame_is_rejected() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let (peer_a, peer_b, _priv_a, priv_b) = peer_config();
+            let (c, addr) = receiver_for(vec![peer_a, peer_b]).await;
+            let first = signed_envelope(
+                &priv_b,
+                2,
+                3,
+                2,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(addr, &first).await;
+            assert_eq!(
+                c.drain().await.len(),
+                1,
+                "seq 2 is fresh and must be accepted"
+            );
+            let stale = signed_envelope(
+                &priv_b,
+                2,
+                3,
+                1,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(addr, &stale).await;
+            assert!(
+                c.drain().await.is_empty(),
+                "a frame with a sequence older than the last accepted one must be rejected"
+            );
+            c.shutdown();
+        });
+    }
+
+    /// A forward jump inside the accept window is accepted (partition-heal /
+    /// concurrent-stream case), while a jump beyond SEQ_MAX_JUMP is rejected
+    /// as sequence poisoning (F55/#99 F1).
+    #[test]
+    fn seq_window_bounds_are_enforced() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let (peer_a, peer_b, _priv_a, priv_b) = peer_config();
+            let (c, addr) = receiver_for(vec![peer_a, peer_b]).await;
+            let first = signed_envelope(
+                &priv_b,
+                2,
+                3,
+                2,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(addr, &first).await;
+            assert_eq!(c.drain().await.len(), 1, "seq 2 must be accepted");
+
+            let heal = signed_envelope(
+                &priv_b,
+                2,
+                3,
+                2 + SEQ_MAX_JUMP / 2,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(addr, &heal).await;
+            assert_eq!(
+                c.drain().await.len(),
+                1,
+                "a forward jump within the accept window must be accepted"
+            );
+
+            let poisoned = signed_envelope(
+                &priv_b,
+                2,
+                3,
+                2 + SEQ_MAX_JUMP * 2,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(addr, &poisoned).await;
+            assert!(
+                c.drain().await.is_empty(),
+                "a sequence jump beyond the accept window must be rejected"
+            );
+            c.shutdown();
+        });
+    }
+
+    /// Full resync handshake (F55/#99 F1/F2): after the receiver rejects a
+    /// poisoned sequence jump it sends a signed resync request; the sender
+    /// renumbers its per-peer counter into a fresh epoch and the next frame
+    /// is accepted through the epoch rebase.
+    #[test]
+    fn seq_poisoning_triggers_resync_and_recovery() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let c_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind C");
+            let c_addr = c_listener.local_addr().expect("C address");
+            let s_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind S");
+            let s_addr = s_listener.local_addr().expect("S address");
+            let (_priv_c, pub_c) = node_keys(TAG_C);
+            let (priv_s, pub_s) = node_keys(TAG_B);
+            let c = MeshHandle::bind_from_listener(
+                3,
+                Arc::new(AworsetBlocklist::new(3)),
+                c_listener,
+                vec![MeshPeer::new(2, s_addr, pub_s)],
+                node_keys(TAG_C).0,
+            )
+            .await
+            .expect("bind C");
+            let s = MeshHandle::bind_from_listener(
+                2,
+                Arc::new(AworsetBlocklist::new(2)),
+                s_listener,
+                vec![MeshPeer::new(3, c_addr, pub_c)],
+                priv_s,
+            )
+            .await
+            .expect("bind S");
+
+            // Poisoned jump: signed frame with a sequence far beyond the
+            // accept window must be rejected, not accepted.
+            let poisoned = signed_envelope(
+                &SigningKey::from_bytes(&node_keys(TAG_B).0.as_slice().try_into().expect("32B")),
+                2,
+                3,
+                SEQ_MAX_JUMP * 4,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(c_addr, &poisoned).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // The poisoned frame itself is refused (covered by
+            // seq_window_bounds_are_enforced with an unreachable peer). Post-
+            // resync broadcast traffic may already be queued and is
+            // legitimate; drain it so the explicit send below is isolated.
+            let _ = c.drain().await;
+
+            // The resync request renumbers S's counter into a fresh epoch;
+            // the next ordinary frame must be accepted via the epoch rebase.
+            // A background drainer must consume the queue and emit the
+            // durable application ACK, or the sender times out.
+            let drainer_handle = c.clone();
+            let drainer = tokio::spawn(async move {
+                for _ in 0..10 {
+                    let messages = drainer_handle.drain_with_ack().await;
+                    for message in messages {
+                        message.acknowledge_durable(true);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+
+            let response = s
+                .send_to_ack(
+                    c_addr,
+                    WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+                )
+                .await;
+            assert!(
+                response.is_ok(),
+                "post-resync frame must be accepted: {response:?}"
+            );
+            drainer.abort();
+            c.shutdown();
+            s.shutdown();
+        });
+    }
+
+    /// Persisted receive-sequence state (F55/#99 F4): after a receiver
+    /// restart, the same frame (same nonce and sequence) is still rejected
+    /// from the persisted slot instead of being replayed.
+    #[test]
+    fn receiver_restart_rejects_replayed_frame_with_persisted_state() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let state_path = std::env::temp_dir().join(format!(
+                "mesh_seq_state_test_{}.json",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let (peer_a, peer_b, _priv_a, priv_b) = peer_config();
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind C");
+            let c = MeshHandle::bind_from_listener_with_state(
+                3,
+                Arc::new(AworsetBlocklist::new(3)),
+                listener,
+                vec![peer_a.clone(), peer_b.clone()],
+                node_keys(TAG_C).0,
+                Some(state_path.clone()),
+            )
+            .await
+            .expect("bind C");
+            let envelope = signed_envelope(
+                &priv_b,
+                2,
+                3,
+                2,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(c.local_addr(), &envelope).await;
+            assert_eq!(c.drain().await.len(), 1, "first delivery must be accepted");
+            c.shutdown();
+            // Write-through is synchronous on accept; the file must already
+            // carry the accepted slot.
+            let persisted =
+                std::fs::read_to_string(&state_path).expect("sequence state file exists");
+            assert!(
+                persisted.contains('2'),
+                "persisted state must record the accepted sequence: {persisted}"
+            );
+
+            // Restart: a fresh handle on the same state file must refuse the
+            // replayed frame.
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("rebind C");
+            let c = MeshHandle::bind_from_listener_with_state(
+                3,
+                Arc::new(AworsetBlocklist::new(3)),
+                listener,
+                vec![peer_a, peer_b],
+                node_keys(TAG_C).0,
+                Some(state_path.clone()),
+            )
+            .await
+            .expect("rebind C");
+            send_raw(c.local_addr(), &envelope).await;
+            assert!(
+                c.drain().await.is_empty(),
+                "a replayed frame after restart must be rejected from persisted state"
+            );
+            c.shutdown();
+            let _ = std::fs::remove_file(&state_path);
+        });
+    }
+
+    /// ACK sequence monotonicity (F55/#99 F6): a second ACK reusing an older
+    /// sequence number is refused; the gate is per-peer and strictly
+    /// increasing. (Direct unit test: the send_to_ack integration path is
+    /// polluted by the 25 ms background sync broadcast, which connects to the
+    /// same fake peer and consumes its ACK slot.)
+    #[test]
+    fn stale_ack_sequence_is_rejected() {
+        let mut seen = std::collections::HashMap::new();
+        assert!(
+            MeshHandle::enforce_ack_sequence(&mut seen, 2, 1).is_ok(),
+            "the first ACK from a peer must be accepted"
+        );
+        let error = MeshHandle::enforce_ack_sequence(&mut seen, 2, 1)
+            .expect_err("a reused ACK sequence must be refused");
+        assert!(
+            error.to_string().contains("stale application ACK sequence"),
+            "second ACK must fail on sequence monotonicity, got: {error}"
+        );
+        assert!(
+            MeshHandle::enforce_ack_sequence(&mut seen, 2, 2).is_ok(),
+            "a strictly newer ACK sequence must be accepted"
+        );
+        assert!(
+            MeshHandle::enforce_ack_sequence(&mut seen, 3, 1).is_ok(),
+            "another peer's ACK slot must be independent"
+        );
+    }
+
+    /// The recovery completion proof is bound to the ACK transcript
+    /// (F55/#99 F3): an ACK whose recovery_proof was modified after signing
+    /// must fail authentication.
+    #[test]
+    fn tampered_recovery_proof_ack_is_rejected() {
+        async fn fake_peer_tampered_proof() -> std::net::SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("fake peer");
+            let address = listener.local_addr().expect("fake peer address");
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept request");
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !request.contains(&b'\n') {
+                    let read = stream.read(&mut chunk).await.expect("read request");
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let (request_nonce, recipient) = serde_json::from_slice::<Envelope>(&request)
+                    .map(|env| (env.nonce, env.node_id))
+                    .unwrap_or((0, 0));
+                let signing = SigningKey::from_bytes(
+                    &node_keys(TAG_B)
+                        .0
+                        .as_slice()
+                        .try_into()
+                        .expect("32-byte key"),
+                );
+                let proof = RecoveryProof {
+                    generation: 1,
+                    recovery_id: uuid::Uuid::nil(),
+                    boundary_lsn: 7,
+                    snapshot_digest: "a".repeat(64),
+                    frame_count: 1,
+                };
+                let ts_ms = now_ms();
+                let ack_body = serde_json::to_vec(&(&true, &Some(7u64), &Some(&proof)))
+                    .expect("encode ack body");
+                let payload =
+                    frame_transcript(ts_ms, request_nonce, 1, 2, recipient, "ack", &ack_body)
+                        .expect("encode ack transcript");
+                let mut ack = AckEnvelope {
+                    ts_ms,
+                    nonce: request_nonce,
+                    seq: 1,
+                    node_id: 2,
+                    recipient,
+                    accepted: true,
+                    ack_lsn: Some(7),
+                    recovery_proof: Some(proof),
+                    sig: sign(&signing, &payload).expect("sign ack"),
+                };
+                // Tamper AFTER signing: the signature no longer covers the
+                // transmitted proof.
+                ack.recovery_proof.as_mut().unwrap().boundary_lsn = 9;
+                let mut frame = serde_json::to_vec(&ack).expect("encode ack");
+                frame.push(b'\n');
+                let _ = stream.write_all(&frame).await;
+            });
+            address
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let peer_address = fake_peer_tampered_proof().await;
+            let handle = MeshHandle::bind(
+                1,
+                Arc::new(AworsetBlocklist::new(1)),
+                "127.0.0.1:0".parse().expect("listen address"),
+                vec![MeshPeer::new(2, peer_address, node_keys(TAG_B).1)],
+                node_keys(TAG_A).0,
+            )
+            .await
+            .expect("bind mesh");
+            let result = handle
+                .send_to_ack(
+                    peer_address,
+                    WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+                )
+                .await;
+            let error = result.expect_err("a tampered recovery proof must be refused");
+            assert!(
+                error.to_string().contains("authentication failed"),
+                "tampered proof must fail ACK authentication, got: {error}"
+            );
+            handle.shutdown();
+        });
     }
 }

@@ -36,34 +36,47 @@ struct Envelope {
 }
 ```
 
-**MAC input**: `serde_json::to_vec(&(ts_ms, nonce, node_id, &body))` —
-HMAC-SHA256, hex-encoded.
+**Signature input**: domain-separated transcript
+`serde_json::to_vec(("ramshield-mesh/1", ts_ms, nonce, seq, node_id, recipient, kind))`
+followed by the raw body bytes — Ed25519, hex-encoded.
 
-**Per-peer keys**: each configured peer has its own HMAC key
-(`peer_auth_keys`, parallel to `peers` and `peer_node_ids`). A frame's
-claimed `node_id` selects the one trusted key allowed to authenticate it.
-Unknown IDs and mismatched keys are rejected. The former cluster-wide
-shared-key arrangement is not supported: any holder of a shared key could
-forge another node's identity.
+**Per-node keys (F55/#99)**: each node signs with its own Ed25519 PRIVATE
+key; peers are configured with only the node's PUBLIC verification key
+(`peer_auth_keys`, parallel to `peers` and `peer_node_ids`). Identity is
+bound to the key: a compromised peer cannot sign frames or application
+ACKs for any other node. Legacy shared-HMAC keys are rejected at bind
+time (a key must be exactly 32 bytes; regenerate mesh keys).
 
-**Key requirements**: at least 16 decoded bytes, unique across node
-identities. Validation rejects duplicate keys, node ID 0, peer node ID
-equal to the local node ID, and more than 256 peers.
+**Key requirements**: local key = 32-byte Ed25519 signing key; peer keys =
+32-byte Ed25519 verification keys, unique across node identities.
+Validation rejects duplicate keys, node ID 0, peer node ID equal to the
+local node ID, and more than 256 peers.
 
-**Replay defence**: each accepted nonce is remembered per peer for the
-duration of the clock-skew window (`MAX_CLOCK_SKEW_MS = 30 s`). A captured
-frame is rejected on its second copy inside that window. The cache holds up
-to `MAX_REPLAY_CACHE = 4096` nonces per peer; once full, further unique
-nonces from that peer are rejected as replay until stale entries age out.
-This is a documented limit: raising it or moving to a per-peer sequence
-counter is the upgrade path once the peer protocol supports it.
+**Freshness defence**: each frame carries a process-random nonce plus a
+monotonic per-sender `seq` whose high 24 bits carry a per-process epoch
+(`SEQ_COUNTER_BITS = 40` counter bits). Receivers require strict sequence
+increase within an epoch, rebase on an epoch change (sender restart), and
+remember accepted nonces per peer for the clock-skew window
+(`MAX_CLOCK_SKEW_MS = 30 s`, cache up to `MAX_REPLAY_CACHE = 4096`
+nonces). A forward jump beyond `SEQ_MAX_JUMP = 2^20` inside one epoch is
+treated as sequence poisoning: the frame is rejected and a signed resync
+request asks the sender to renumber its counter into a fresh epoch
+(paced by `RESYNC_COOLDOWN = 5 s`). The transcript binds sender,
+RECIPIENT, and message kind, so reflection, wrong-recipient and
+kind-confusion frames are rejected.
 
-**Trust limit**: each node stores the symmetric HMAC keys for all configured
-peers so it can verify them. A compromised node that can read its
-configuration can therefore impersonate other configured peers. This is not
-Byzantine-peer isolation; use only where all configured nodes are mutually
-trusted. Asymmetric per-origin signatures remain a release blocker before
-claiming protection from a compromised cluster member.
+**Restart durability**: with `MeshHandle::bind_persistent` (production
+path), the per-peer last-accepted sequence is written through atomically
+to `<wal dir>/mesh_seq_state.json` on every accept, so a captured frame
+cannot be replayed after this node restarts. ACKs are additionally
+required to carry a strictly increasing per-peer sequence. The recovery
+completion proof rides inside the signed ACK transcript, so a tampered
+proof fails ACK authentication (tested).
+
+**Trust limit**: a compromised node can still emit valid frames for
+ITSELF and flood peers; it cannot forge another node's identity. The
+wire is unencrypted (signing, not sealing) — deploy on a trusted L2 or
+add an encrypted transport as a separate follow-up.
 
 ### HLC (`src/hlc.rs`)
 
@@ -76,8 +89,8 @@ divergence (delivery failure, periodic interval, recovery snapshot).
 
 ## Dependencies
 
-**Reads from:** `ramshield-types` (`IpAddr`, `IpNetwork`), `hmac`, `sha2`,
-`hex`, `serde`, `serde_json`, `tokio`, `tracing`, `dashmap`, `uuid`.
+**Reads from:** `ramshield-types` (`IpAddr`, `IpNetwork`), `ed25519-dalek`,
+`sha2`, `hex`, `serde`, `serde_json`, `tokio`, `tracing`, `dashmap`, `uuid`.
 
 **Written by:** `ramshield-enforcement` (mesh projection of block/unblock
 decisions, WAL replay of mesh mutations).

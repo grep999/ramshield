@@ -23,6 +23,7 @@ libc = { version = "0.2", optional = true }
 criterion = "0.5"
 proptest = "1"
 serial_test = "3"
+ed25519-dalek = { version = "2", default-features = false, features = ["fast", "std"] }
 
 [[bench]]
 name = "enforcement_bench"

@@ -173,10 +173,13 @@ pub struct MeshConfig {
     /// Expected node ID for each peer address; IDs must be unique and non-zero.
     #[serde(default)]
     pub peer_node_ids: Vec<u32>,
-    /// Hex-encoded HMAC key for each peer, parallel to peers/peer_node_ids.
+    /// Hex-encoded Ed25519 PUBLIC verification key (64 hex chars / 32 bytes)
+    /// for each peer, parallel to peers/peer_node_ids. F55/#99: identity is
+    /// bound to the key; a peer can only hold other nodes' public keys.
     #[serde(default)]
     pub peer_auth_keys: Vec<String>,
-    /// Hex-encoded local node HMAC key. Must differ from every peer key.
+    /// Hex-encoded local node Ed25519 PRIVATE signing key (64 hex chars /
+    /// 32 bytes). Never shared; must differ from every peer key.
     #[serde(default)]
     pub auth_key: String,
 }
