@@ -358,7 +358,9 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
         let local_key = hex::decode(cfg_snapshot.mesh.auth_key.trim()).map_err(|e| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("invalid mesh.auth_key: {e}"),
+                format!(
+                    "invalid mesh.auth_key: {e} (must be 64 hex chars: Ed25519 private signing key; legacy shared HMAC keys are no longer accepted)"
+                ),
             )
         })?;
         let mut peers = Vec::with_capacity(cfg_snapshot.mesh.peers.len());

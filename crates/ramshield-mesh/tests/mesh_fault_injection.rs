@@ -32,8 +32,20 @@ use tokio::{
 };
 use uuid::Uuid;
 
-const SENDER_KEY: &[u8] = b"fault-sender-auth-key-at-least-32-bytes";
-const RECEIVER_KEY: &[u8] = b"fault-receiver-auth-key-at-least-32-bytes";
+/// Deterministic Ed25519 test keypairs: (private signing, public verification).
+fn node_keys(tag: u8) -> (Vec<u8>, Vec<u8>) {
+    let signing = ed25519_dalek::SigningKey::from_bytes(&[tag; 32]);
+    (
+        signing.to_bytes().to_vec(),
+        signing.verifying_key().as_bytes().to_vec(),
+    )
+}
+fn sender_keys() -> (Vec<u8>, Vec<u8>) {
+    node_keys(0x5Eu8)
+}
+fn receiver_keys() -> (Vec<u8>, Vec<u8>) {
+    node_keys(0x2Au8)
+}
 const SLOW_LSN: u64 = 20;
 const CHILD_ENV: &str = "RAMSHIELD_MESH_FAULT_CHILD";
 
@@ -249,8 +261,8 @@ async fn run_child(config: ChildConfig) -> ! {
         2,
         state.clone(),
         listener,
-        vec![MeshPeer::new(1, config.sender, SENDER_KEY.to_vec())],
-        RECEIVER_KEY.to_vec(),
+        vec![MeshPeer::new(1, config.sender, sender_keys().1)],
+        receiver_keys().0,
     )
     .await
     .expect("child mesh listener");
@@ -330,8 +342,8 @@ async fn crash_before_ack_restarts_and_converges_without_cursor_regression() {
         1,
         sender_state,
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        vec![MeshPeer::new(2, receiver_address, RECEIVER_KEY.to_vec())],
-        SENDER_KEY.to_vec(),
+        vec![MeshPeer::new(2, receiver_address, receiver_keys().1)],
+        sender_keys().0,
     )
     .await
     .expect("sender mesh listener");
@@ -440,8 +452,8 @@ async fn recovery_gap_requires_receiver_proof_before_cursor_release() {
         1,
         sender_state.clone(),
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        vec![MeshPeer::new(2, receiver_address, RECEIVER_KEY.to_vec())],
-        SENDER_KEY.to_vec(),
+        vec![MeshPeer::new(2, receiver_address, receiver_keys().1)],
+        sender_keys().0,
     )
     .await
     .expect("sender mesh listener");
@@ -515,8 +527,8 @@ async fn duplicate_and_reordered_batches_converge_without_new_ack_lsn() {
         1,
         sender_state,
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        vec![MeshPeer::new(2, receiver_address, RECEIVER_KEY.to_vec())],
-        SENDER_KEY.to_vec(),
+        vec![MeshPeer::new(2, receiver_address, receiver_keys().1)],
+        sender_keys().0,
     )
     .await
     .expect("sender mesh listener");

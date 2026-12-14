@@ -9,7 +9,7 @@ dashmap = "6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt", "macros"] }
-hmac = "0.12"
+ed25519-dalek = { version = "2", default-features = false, features = ["fast", "std"] }
 sha2 = "0.10"
 hex = "0.4"
 tracing = "0.1"

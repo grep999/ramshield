@@ -901,9 +901,22 @@ mod wal_batch_integration_tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use tokio::net::TcpListener;
 
-    /// Distinct per-node keys: each node signs only with its own key.
-    const SENDER_KEY: &[u8] = b"test-mesh-sender-key-0123456789";
-    const RECEIVER_KEY: &[u8] = b"test-mesh-receiver-key-0123456789";
+    /// Distinct per-node Ed25519 keys: each node signs only with its own
+    /// private key; peers configure the matching public key.
+    fn sender_keys() -> (Vec<u8>, Vec<u8>) {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[0x5Eu8; 32]);
+        (
+            signing.to_bytes().to_vec(),
+            signing.verifying_key().as_bytes().to_vec(),
+        )
+    }
+    fn receiver_keys() -> (Vec<u8>, Vec<u8>) {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[0x2Au8; 32]);
+        (
+            signing.to_bytes().to_vec(),
+            signing.verifying_key().as_bytes().to_vec(),
+        )
+    }
 
     async fn free_addr() -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -926,8 +939,8 @@ mod wal_batch_integration_tests {
             2,
             receiver_blocklist.clone(),
             receiver_addr,
-            vec![MeshPeer::new(1, sender_addr, SENDER_KEY.to_vec())],
-            RECEIVER_KEY.to_vec(),
+            vec![MeshPeer::new(1, sender_addr, sender_keys().1)],
+            receiver_keys().0,
         )
         .await
         .unwrap();
@@ -936,8 +949,8 @@ mod wal_batch_integration_tests {
             1,
             Arc::new(ramshield_mesh::aworset::AworsetBlocklist::new(1)),
             sender_addr,
-            vec![MeshPeer::new(2, listen_addr, RECEIVER_KEY.to_vec())],
-            SENDER_KEY.to_vec(),
+            vec![MeshPeer::new(2, listen_addr, receiver_keys().1)],
+            sender_keys().0,
         )
         .await
         .unwrap();
@@ -1087,8 +1100,8 @@ mod wal_batch_integration_tests {
             2,
             Arc::new(ramshield_mesh::aworset::AworsetBlocklist::new(2)),
             receiver_addr,
-            vec![MeshPeer::new(1, sender_addr, SENDER_KEY.to_vec())],
-            RECEIVER_KEY.to_vec(),
+            vec![MeshPeer::new(1, sender_addr, sender_keys().1)],
+            receiver_keys().0,
         )
         .await
         .unwrap();
@@ -1096,8 +1109,8 @@ mod wal_batch_integration_tests {
             1,
             Arc::new(ramshield_mesh::aworset::AworsetBlocklist::new(1)),
             sender_addr,
-            vec![MeshPeer::new(2, receiver_addr, RECEIVER_KEY.to_vec())],
-            SENDER_KEY.to_vec(),
+            vec![MeshPeer::new(2, receiver_addr, receiver_keys().1)],
+            sender_keys().0,
         )
         .await
         .unwrap();
