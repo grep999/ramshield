@@ -29,7 +29,7 @@ use crate::metrics::{
     BatchRecord, BlockRecord, DashboardSnapshot, Metrics, ModuleStats, SubnetRow,
 };
 use crate::storage::Store;
-use ramshield_enforcement::{replay_wal_cidrs_seeded, replay_wal_into_store_seeded};
+use ramshield_enforcement::{replay_wal_cidrs_seeded, replay_wal_into_store_seeded_protected};
 #[cfg(feature = "mesh")]
 use ramshield_mesh::{MeshHandle, aworset::AworsetBlocklist};
 use ramshield_storage::{

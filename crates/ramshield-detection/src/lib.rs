@@ -13,6 +13,8 @@ mod pre_aggs;
 mod subnet_scan;
 mod workers;
 
+pub use ramshield_types::set_protected_floor;
+
 use ahash::AHashMap as HashMap;
 use arc_swap::ArcSwap;
 use batch::{IpAgg, aggregate};

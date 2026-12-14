@@ -1,6 +1,25 @@
 use super::*;
 use serial_test::serial;
 
+/// D-04: a legacy config TOML without `engine.protected_ips` must parse —
+/// the field is `#[serde(default)]`, unknown-key rejection only applies to
+/// keys that are NOT in the schema.
+#[test]
+fn legacy_engine_section_without_protected_ips_parses() {
+    let text = r#"
+[engine]
+worker_threads = 2
+ram_limit_mb = 512
+shard_count = 8
+enforcement_tick_ms = 250
+"#;
+    let cfg: Config = toml::from_str(text).expect("legacy engine section must parse");
+    assert!(cfg.engine.protected_ips.is_empty());
+    let with_key: Config = toml::from_str(&format!("{text}\nprotected_ips = [\"10.200.0.1\"]\n"))
+        .expect("engine section with protected_ips must parse");
+    assert_eq!(with_key.engine.protected_ips.len(), 1);
+}
+
 #[test]
 fn pre_aggregation_map_size_has_hard_ceiling() {
     let mut cfg = Config::default();

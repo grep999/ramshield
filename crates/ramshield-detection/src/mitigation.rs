@@ -70,6 +70,29 @@ impl DetectionEngine {
         ttl_secs: u64,
         now: u64,
     ) -> bool {
+        // F-55 (runtime-observed): under flood the engine blocklisted its
+        // own veth address. Detection must never emit blocks for loopback
+        // or the configured protected set (exact IPs only, no subnets —
+        // see EngineConfig.protected_ips). Addresses are canonicalized so
+        // a v4-mapped v6 form (::ffff:10.200.0.1) cannot bypass the guard
+        // (review D-03).
+        // ponytail: CIDR decisions whose range covers a protected IP are
+        // not filtered here (the key carries the /24 addr); add that check
+        // when a runtime false positive shows up.
+        let src = ramshield_types::canonical_ip(key.0);
+        if src.is_loopback()
+            || ramshield_types::in_protected_floor(key.0)
+            || self
+                .config
+                .load()
+                .engine
+                .protected_ips
+                .iter()
+                .any(|p| ramshield_types::canonical_ip(*p) == src)
+        {
+            self.metrics.inc_detection_suppressed_protected();
+            return false;
+        }
         let cooldown_ns = if ttl_secs == 0 {
             30_000_000_000
         } else {

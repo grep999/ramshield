@@ -70,6 +70,13 @@ impl Metrics {
         self.enforcement_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// F-55 self-block guard: a detection block candidate was suppressed
+    /// because the source is loopback or a configured protected address.
+    pub fn inc_detection_suppressed_protected(&self) {
+        self.detection_suppressed_protected
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// A block/unblock decision failed to reach the kernel (map insert error:
     /// CIDR LPM trie full, or a transient XDP load/attach failure). Userspace
     /// and the WAL still hold it; the wire does not. Mirror of

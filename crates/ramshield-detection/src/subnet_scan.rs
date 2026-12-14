@@ -195,6 +195,24 @@ impl DetectionEngine {
             // decision must leave the accumulated evidence intact.
             let mut accepted = false;
             if subnet_tier == ramshield_cgnat::CGNAT_TIER_BLOCK {
+                // F-55/INTENT-1: a prefix block covering a protected/local
+                // address would drop host traffic in the kernel LPM map.
+                // Skip the CIDR decision (per-IP blocks still cover the
+                // swarm's abusive members); ponytail: per-IP kernel
+                // exemptions would preserve the prefix block, add if the
+                // enforcement loss ever shows up in practice.
+                let covers_protected = ramshield_types::cidr_covers_protected(&cidr)
+                    || self
+                        .config
+                        .load()
+                        .engine
+                        .protected_ips
+                        .iter()
+                        .any(|p| cidr.contains(ramshield_types::canonical_ip(*p)));
+                if covers_protected {
+                    self.metrics.inc_detection_suppressed_protected();
+                    continue;
+                }
                 // Same admission gate as per-IP blocks: one /24 decision
                 // re-emitted every 500ms tick would otherwise re-do the
                 // whole enforcement path for the prefix. Cooldown =

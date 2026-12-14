@@ -706,6 +706,125 @@ async fn ring_positions_survive_detach_storm() {
     s.check_ring_invariant();
 }
 
+/// F-55/R3: startup purge removes pre-guard self-blocks (protected set)
+/// from the authoritative store while leaving attacker entries untouched.
+#[tokio::test]
+async fn startup_purge_removes_protected_self_blocks() {
+    let store = Arc::new(Store::new(16));
+    store
+        .traffic
+        .ram_limit_mb
+        .store(512, std::sync::atomic::Ordering::Relaxed);
+    let self_ip: IpAddr = "10.200.0.1".parse().unwrap();
+    let attacker = ip([10, 200, 0, 2]);
+    let mut s = EnforcementService::new(
+        store.clone(),
+        Arc::new(Metrics::new()),
+        Box::new(RecordingApplier::new()),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .with_protected_ips(vec![self_ip]);
+    s.enforce(block_cmd(self_ip, 300)).await.unwrap();
+    s.enforce(block_cmd(attacker, 300)).await.unwrap();
+    assert!(
+        s.store.get(&self_ip).is_some(),
+        "precondition: self-block persisted"
+    );
+    assert!(
+        s.store.get(&attacker).is_some(),
+        "precondition: attacker block persisted"
+    );
+
+    let expected = s.purge_protected_self_blocks();
+    assert!(
+        expected.contains(&attacker),
+        "attacker entry must survive the purge"
+    );
+    assert!(
+        !expected.contains(&self_ip),
+        "protected self-block must be excluded from the projection list"
+    );
+    assert!(
+        matches!(
+            s.store.get(&self_ip),
+            Some(Value::IpRecord(r)) if r.block_state == BlockState::Clean
+        ),
+        "R-3: blocked index + state purged (unblock semantics keep the record with Clean state)"
+    );
+    assert!(
+        s.store.get(&attacker).is_some(),
+        "attacker store record untouched"
+    );
+}
+
+/// F-55/R3-1 replay test: a WAL block on a protected address must be
+/// purged from the store and never restored (no resurrection at next boot).
+#[test]
+fn replay_wal_skips_protected_ips() {
+    let dir = std::env::temp_dir().join(format!("rs_replay_protected_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let wal = Wal::open(
+        dir.to_str().unwrap(),
+        false,
+        ramshield_types::Durability::None,
+        64 * 1024 * 1024,
+        0,
+    )
+    .unwrap();
+    let protected: IpAddr = "10.200.0.1".parse().unwrap();
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    wal.append(&WalEntry::BlockIp {
+        ip: protected.to_string(),
+        reason: "high_rps".into(),
+        ttl_secs: Some(3600),
+        ts_ns: now_ns,
+    })
+    .unwrap();
+    wal.append(&WalEntry::BlockIp {
+        ip: "10.200.0.2".into(),
+        reason: "high_rps".into(),
+        ttl_secs: Some(3600),
+        ts_ns: now_ns,
+    })
+    .unwrap();
+    drop(wal);
+
+    let store = Arc::new(Store::new(16));
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().unwrap(),
+            false,
+            ramshield_types::Durability::None,
+            64 * 1024 * 1024,
+            0,
+        )
+        .unwrap(),
+    );
+    let restored = replay_wal_into_store_seeded_protected(
+        &store,
+        &wal,
+        0,
+        std::collections::HashMap::new(),
+        &[protected],
+    )
+    .unwrap();
+    let blocked: std::collections::HashSet<IpAddr> =
+        store.get_all_blocked_ips().into_iter().collect();
+    assert!(
+        !blocked.contains(&protected),
+        "protected self-block must not resurrect from replay"
+    );
+    assert!(
+        blocked.contains(&"10.200.0.2".parse().unwrap()),
+        "attacker entry must restore normally"
+    );
+    assert_eq!(restored.len(), 1, "only the attacker TTL is re-armed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn storage_blocked_before_dataplane() {
     // If the dataplane errors, storage must STILL hold the block (fail-open
