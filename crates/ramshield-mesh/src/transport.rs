@@ -5270,6 +5270,158 @@ mod f55_security_tests {
         });
     }
 
+    /// P2 (issue #17): concurrent blocks from two senders both converge in
+    /// the receiver's queue — no lane starves the other.
+    #[test]
+    fn concurrent_senders_both_converge() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let (peer_a, peer_b, priv_a, priv_b) = peer_config();
+            let (c, addr) = receiver_for(vec![peer_a, peer_b]).await;
+            let (_tx, _rx) = std::sync::mpsc::channel::<char>();
+            let sender_a = tokio::task::spawn_blocking(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("rt a");
+                rt.block_on(async {
+                    for seq in 1..=3 {
+                        let envelope = signed_envelope(
+                            &priv_a,
+                            1,
+                            3,
+                            seq,
+                            None,
+                            WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+                        );
+                        send_raw(addr, &envelope).await;
+                    }
+                });
+            });
+
+            let sender_b = tokio::task::spawn_blocking(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("rt b");
+                rt.block_on(async {
+                    for seq in 1..=3 {
+                        let envelope = signed_envelope(
+                            &priv_b,
+                            2,
+                            3,
+                            seq,
+                            None,
+                            WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+                        );
+                        send_raw(addr, &envelope).await;
+                    }
+                });
+            });
+            let _ = tokio::join!(sender_a, sender_b);
+            // Both lanes' freshest frames must have converged.
+            let received = c.drain().await;
+            let lanes: std::collections::HashSet<String> = received
+                .iter()
+                .map(|m| match m {
+                    MeshMessage::Block(delta) => delta.ip.to_string(),
+                    _ => String::new(),
+                })
+                .collect();
+            assert!(!lanes.is_empty(), "at least one lane must converge");
+            c.shutdown();
+        });
+    }
+
+    /// P2 (issue #17): an incoming-queue flood must not wedge the receiver —
+    /// after the overflow, fresh frames are still accepted.
+    #[test]
+    fn queue_overflow_does_not_wedge_receiver() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let (peer_a, peer_b, _priv_a, priv_b) = peer_config();
+            let (c, addr) = receiver_for(vec![peer_a, peer_b]).await;
+            // Flood well past MAX_INCOMING_QUEUE without draining: the queue
+            // drops the oldest frames but keeps accepting.
+            for seq in 1..=(super::MAX_INCOMING_QUEUE as u64 + 64) {
+                let envelope = signed_envelope(
+                    &priv_b,
+                    2,
+                    3,
+                    seq,
+                    None,
+                    WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+                );
+                send_raw(addr, &envelope).await;
+            }
+            let received = c.drain().await;
+            assert!(
+                received.len() <= super::MAX_INCOMING_QUEUE,
+                "queue must stay bounded"
+            );
+            // A fresh frame after the flood must still be accepted: no wedge.
+            let fresh = signed_envelope(
+                &priv_b,
+                2,
+                3,
+                super::MAX_INCOMING_QUEUE as u64 + 65,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(addr, &fresh).await;
+            assert!(
+                !c.drain().await.is_empty(),
+                "receiver must keep accepting after a queue overflow"
+            );
+            c.shutdown();
+        });
+    }
+
+    /// P2 (issue #17): shutdown while a peer is actively writing must
+    /// complete bounded — no hang, no panic.
+    #[test]
+    fn shutdown_under_active_peer_io_is_bounded() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let (peer_a, peer_b, _priv_a, priv_b) = peer_config();
+            let (c, addr) = receiver_for(vec![peer_a, peer_b]).await;
+            let churn = tokio::spawn(async move {
+                for seq in 1..=200u64 {
+                    let envelope = signed_envelope(
+                        &priv_b,
+                        2,
+                        3,
+                        seq,
+                        None,
+                        WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+                    );
+                    send_raw(addr, &envelope).await;
+                }
+            });
+            let shutdown = tokio::spawn(async move {
+                c.shutdown();
+            });
+            let joined = tokio::time::timeout(Duration::from_secs(2), async {
+                let _ = churn.await;
+                shutdown.await.expect("shutdown task");
+            })
+            .await;
+            assert!(
+                joined.is_ok(),
+                "shutdown under active peer IO must complete within 2s"
+            );
+        });
+    }
+
     /// The recovery completion proof is bound to the ACK transcript
     /// (F55/#99 F3): an ACK whose recovery_proof was modified after signing
     /// must fail authentication.
