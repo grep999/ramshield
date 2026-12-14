@@ -11,8 +11,8 @@ name = "ramshield_protocol"
 ramshield-types = { path = "../ramshield-types", version = "0.1.0" }
 serde      = { version = "1", features = ["derive"] }
 serde_json = "1"
-hmac = "0.12"
-sha2 = "0.10"
+hmac = "0.13"
+sha2 = "0.11"
 hex = "0.4"
 ahash = "0.8"
 

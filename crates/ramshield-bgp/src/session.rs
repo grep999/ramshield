@@ -460,7 +460,7 @@ impl BgpSession {
         let hmac_tag = if let Some(key) = self.hmac_key.as_ref() {
             let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key)
                 .map_err(|_| BgpError::Session("invalid HMAC key".into()))?;
-            use hmac::Mac;
+            use hmac::{KeyInit, Mac};
             mac.update(buf);
             Some(mac.finalize().into_bytes().to_vec())
         } else {

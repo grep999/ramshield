@@ -25,7 +25,7 @@ pub use messages::{BgpMessage, BgpMsgType};
 pub use rtbh::{RtbhCommunity, announce_rtbh};
 pub use session::BgpSession;
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 

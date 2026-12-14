@@ -64,7 +64,7 @@ fn hmac_rejects_tampered_message() {
     let key = b"peer-shared-secret";
     let msg = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00\x13\x04";
     let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key).unwrap();
-    use hmac::Mac;
+    use hmac::{KeyInit, Mac};
     mac.update(msg);
     let good_tag = mac.finalize().into_bytes();
 

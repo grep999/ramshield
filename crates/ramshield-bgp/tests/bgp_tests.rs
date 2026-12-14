@@ -393,7 +393,7 @@ fn test_hmac_verify() {
     let msg = b"hello world";
     // Correct tag
     let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key).unwrap();
-    use hmac::Mac;
+    use hmac::{KeyInit, Mac};
     mac.update(msg);
     let tag = mac.finalize().into_bytes();
     assert!(ramshield_bgp::verify_hmac(msg, key, &tag).is_ok());

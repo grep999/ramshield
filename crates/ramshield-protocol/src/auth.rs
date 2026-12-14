@@ -10,7 +10,7 @@
 //! itself is unchanged — the digest is checked *separately* after constant-
 //! time compare, so existing senders and on-the-wire bytes are unaffected.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 mod replay_store;
