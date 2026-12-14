@@ -1,3 +1,16 @@
+//! Mesh transport threat model (F55/#99):
+//! - A compromised peer can only sign as ITSELF: identity is bound to the
+//!   per-node Ed25519 key, never to a shared secret. Legacy shared-HMAC keys
+//!   are rejected at bind.
+//! - No Byzantine agreement: configured peers are mutually trusted at the
+//!   authorization layer; a peer cannot forge another node's frames or ACKs.
+//! - The wire is UNENCRYPTED (signing, not sealing) - deploy on a trusted L2
+//!   or add an encrypted transport as a separate workstream.
+//! - Recovery is bounded; a cursor may stay pinned under budget pressure
+//!   rather than advancing over unverified state.
+//! - Locks: on poison we take the inner guard and emit a structured warn
+//!   (availability over strictness). Never replace with force-unwrap calls -
+//!   a poisoned mutex must not abort the daemon.
 use crate::aworset::PeerEpoch;
 use crate::aworset::{AworsetBlocklist, AworsetSnapshot, ClusterBlockDelta, ClusterUnblockDelta};
 use crate::condition_sync::{ConditionSyncPlanner, SyncCondition, SyncPolicy};
@@ -1764,6 +1777,20 @@ impl MeshHandle {
             );
             return;
         }
+        // Tombstone-ack bounds are checked BEFORE the durable sequence
+        // commit (#101 gap (d) remainder): a Complete frame with out-of-bounds
+        // tombstone acknowledgments must not burn a persisted sequence slot.
+        if let WireMessage::Recovery(RecoveryWireMessage::Complete { tombstone_acks, .. }) =
+            &env.body
+            && !valid_tombstone_acks(tombstone_acks)
+        {
+            warn!(
+                node_id = env.node_id,
+                peers = tombstone_acks.len(),
+                "mesh frame rejected: tombstone acknowledgment map outside accepted bounds"
+            );
+            return;
+        }
         // Strict monotonic per-sender sequence within an epoch (MESH-08):
         // high bits of seq carry the sender's epoch, which is derived from
         // the sender's boot time and only ever moves FORWARD (bumped past the
@@ -1960,14 +1987,8 @@ impl MeshHandle {
                 frame_count,
                 tombstone_acks,
             }) => {
-                if !valid_tombstone_acks(&tombstone_acks) {
-                    warn!(
-                        node_id = env.node_id,
-                        "mesh frame rejected: tombstone acknowledgment map outside accepted bounds"
-                    );
-                    return;
-                }
-                // The reported epochs are authenticated by the sending peer,
+                // Bounds already validated before the sequence commit; the
+                // reported epochs are authenticated by the sending peer,
                 // but they are not merged into the local peer epoch table: a
                 // peer must not be able to force premature tombstone
                 // collection on this node.
@@ -2697,6 +2718,54 @@ impl ReplayCache {
 
 #[cfg(test)]
 mod frame_tests {
+    // Golden digest vector (backlog item 3): pins canonical_snapshot_digest.
+    // Any change to canonical form or digest construction fails here instead
+    // of silently shifting production recovery cursors.
+    #[test]
+    fn canonical_snapshot_digest_is_pinned() {
+        let snapshot = crate::aworset::AworsetSnapshot {
+            blocks: vec![ClusterBlockDelta {
+                ip: std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+                dot: ClusterDot {
+                    node_id: 1,
+                    incarnation: uuid::Uuid::from_u128(0x1234),
+                    counter: 7,
+                },
+                created_at_ms: 1_700_000_000_000,
+                expires_at_ms: u64::MAX,
+                tier: 1,
+            }],
+            unblocks: vec![ClusterUnblockDelta {
+                ip: std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 2)),
+                dot: ClusterDot {
+                    node_id: 2,
+                    incarnation: uuid::Uuid::from_u128(0x5678),
+                    counter: 3,
+                },
+            }],
+            ..Default::default()
+        };
+        let canonical = super::canonical_snapshot(snapshot).expect("canonical");
+        let digest = super::canonical_snapshot_digest(&canonical).expect("digest");
+        // Determinism: identical input, identical digest.
+        let snapshot2 = crate::aworset::AworsetSnapshot {
+            blocks: canonical.blocks.clone(),
+            unblocks: canonical.unblocks.clone(),
+            ..Default::default()
+        };
+        let canonical2 = super::canonical_snapshot(snapshot2).expect("canonical 2");
+        let digest2 = super::canonical_snapshot_digest(&canonical2).expect("digest 2");
+        assert_eq!(digest, digest2, "digest must be deterministic");
+        assert_eq!(digest.len(), 64, "sha256 hex length");
+        // Pinned vector: computed on 972368af-lineage code. If this fails, a
+        // serializer or digest change shifted the wire contract — do NOT
+        // update the constant without a migration note for pinned cursors.
+        assert_eq!(
+            digest, "a0677d5391b43b1a8c2e35dce5ccb0fa16dd0df46a0c3a431ab157d09ade5583",
+            "golden digest vector drifted"
+        );
+    }
+
     use super::{
         AckEnvelope, Envelope, MAX_CONFIGURED_PEERS, MAX_FRAME, MAX_PEER_READERS,
         MAX_READERS_PER_IP, MAX_SYNC_FRAME_ENTRIES, MeshHandle, MeshMessage, MeshMutationKind,
@@ -4371,6 +4440,18 @@ mod f55_security_tests {
         }
     }
 
+    /// Like `send_raw` but without the settle sleep: for flood-style tests
+    /// where only the final frames need to be observed.
+    async fn send_raw_no_wait(receiver_addr: std::net::SocketAddr, envelope: &Envelope) {
+        let mut stream = TcpStream::connect(receiver_addr)
+            .await
+            .expect("connect receiver");
+        let mut frame = serde_json::to_vec(envelope).expect("encode frame");
+        frame.push(b'\n');
+        stream.write_all(&frame).await.expect("write frame");
+        drop(stream);
+    }
+
     async fn send_raw(receiver_addr: std::net::SocketAddr, envelope: &Envelope) {
         let mut stream = TcpStream::connect(receiver_addr)
             .await
@@ -5358,7 +5439,7 @@ mod f55_security_tests {
                     None,
                     WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
                 );
-                send_raw(addr, &envelope).await;
+                send_raw_no_wait(addr, &envelope).await;
             }
             let received = c.drain().await;
             assert!(
@@ -5404,7 +5485,7 @@ mod f55_security_tests {
                         None,
                         WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
                     );
-                    send_raw(addr, &envelope).await;
+                    send_raw_no_wait(addr, &envelope).await;
                 }
             });
             let shutdown = tokio::spawn(async move {
