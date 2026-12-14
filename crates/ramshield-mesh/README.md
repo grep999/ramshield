@@ -53,14 +53,25 @@ Validation rejects duplicate keys, node ID 0, peer node ID equal to the
 local node ID, and more than 256 peers.
 
 **Freshness defence**: each frame carries a process-random nonce plus a
-monotonic per-sender `seq`; receivers require strict sequence increase
-and remember accepted nonces per peer for the clock-skew window
+monotonic per-sender `seq` whose high 24 bits carry a per-process epoch
+(`SEQ_COUNTER_BITS = 40` counter bits). Receivers require strict sequence
+increase within an epoch, rebase on an epoch change (sender restart), and
+remember accepted nonces per peer for the clock-skew window
 (`MAX_CLOCK_SKEW_MS = 30 s`, cache up to `MAX_REPLAY_CACHE = 4096`
-nonces). The transcript binds sender, RECIPIENT, and message kind, so
-reflection, wrong-recipient and kind-confusion frames are rejected.
-ponytail: strict sequence increase drops a concurrently reordered frame;
-the sender's retry cycle re-delivers it. A bounded accept window is the
-upgrade path if loss shows up.
+nonces). A forward jump beyond `SEQ_MAX_JUMP = 2^20` inside one epoch is
+treated as sequence poisoning: the frame is rejected and a signed resync
+request asks the sender to renumber its counter into a fresh epoch
+(paced by `RESYNC_COOLDOWN = 5 s`). The transcript binds sender,
+RECIPIENT, and message kind, so reflection, wrong-recipient and
+kind-confusion frames are rejected.
+
+**Restart durability**: with `MeshHandle::bind_persistent` (production
+path), the per-peer last-accepted sequence is written through atomically
+to `<wal dir>/mesh_seq_state.json` on every accept, so a captured frame
+cannot be replayed after this node restarts. ACKs are additionally
+required to carry a strictly increasing per-peer sequence. The recovery
+completion proof rides inside the signed ACK transcript, so a tampered
+proof fails ACK authentication (tested).
 
 **Trust limit**: a compromised node can still emit valid frames for
 ITSELF and flood peers; it cannot forge another node's identity. The

@@ -397,12 +397,13 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
             .cloned()
             .ok_or_else(|| std::io::Error::other("mesh enabled without a blocklist"))?;
         Some(
-            MeshHandle::bind(
+            MeshHandle::bind_persistent(
                 cfg_snapshot.mesh.node_id,
                 blocklist,
                 listen,
                 peers,
                 local_key,
+                Some(std::path::PathBuf::from(&cfg_snapshot.wal.dir).join("mesh_seq_state.json")),
             )
             .await
             .map_err(|e| std::io::Error::other(format!("mesh bind failed: {e}")))?,
