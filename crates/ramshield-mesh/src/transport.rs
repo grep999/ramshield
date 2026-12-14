@@ -1376,7 +1376,7 @@ impl MeshHandle {
         // Monotonic per-destination sequence, bound into the transcript.
         let seq = {
             let mut seqs = self.send_seq.lock().unwrap();
-            let seq = seqs.entry(peer_node_id).or_insert(0);
+            let seq = seqs.entry(peer_node_id).or_insert_with(seq_epoch_base);
             *seq += 1;
             *seq
         };
@@ -1540,7 +1540,14 @@ impl MeshHandle {
         {
             let mut seqs = self.recv_seq.lock().unwrap();
             let last = seqs.entry(env.node_id).or_insert(0);
-            if env.seq <= *last {
+            // High bits of seq carry the sender's per-process epoch (F55/#99
+            // F2). A new epoch means the sender restarted and its counter
+            // restarted, so rebase instead of rejecting forever. Within one
+            // epoch the sequence must strictly increase; the nonce cache and
+            // timestamp window still block pre-restart replayed frames.
+            let last_epoch = *last >> SEQ_COUNTER_BITS;
+            let epoch = env.seq >> SEQ_COUNTER_BITS;
+            if epoch == last_epoch && env.seq <= *last {
                 warn!(
                     node_id = env.node_id,
                     seq = env.seq,
@@ -1688,7 +1695,7 @@ impl MeshHandle {
         // requester (recipient) and the echoed request nonce (F55/#99).
         let ack_seq = {
             let mut seqs = self.send_seq.lock().unwrap();
-            let seq = seqs.entry(requester_node_id).or_insert(0);
+            let seq = seqs.entry(requester_node_id).or_insert_with(seq_epoch_base);
             *seq += 1;
             *seq
         };
@@ -1750,8 +1757,16 @@ fn validate_bind_args(node_id: u32, peers: &[MeshPeer], signing_key: &[u8]) -> s
     }
     let mut node_ids = HashSet::new();
     let mut addresses = HashSet::new();
+    // Dedup on Ed25519 VERIFYING keys (F55/#99 F5): seeding this set with the
+    // local PRIVATE seed could never equal a peer's public key, so the reuse
+    // guard never fired (and it heap-copied the secret). Seed the local
+    // VERIFYING key instead, so a peer reusing our identity is rejected.
     let mut keys = HashSet::new();
-    keys.insert(signing_key.to_vec());
+    let signing =
+        SigningKey::from_bytes(signing_key.try_into().map_err(|_| {
+            invalid("mesh authentication key must be a 32-byte Ed25519 signing key")
+        })?);
+    keys.insert(signing.verifying_key().as_bytes().to_vec());
     for peer in peers {
         if peer.node_id == 0 || peer.node_id == node_id {
             return Err(invalid(
@@ -2145,6 +2160,19 @@ fn nonce_seed() -> u64 {
             .build_hasher()
             .finish()
     })
+}
+
+/// Low 40 bits of `seq` are a monotonic counter; the high 24 bits carry a
+/// per-process epoch (F55/#99 F2). `seq` is already inside the signed
+/// transcript, so packing the epoch here authenticates a sender restart
+/// without a new wire field. A receiver that sees a new epoch knows the
+/// sender restarted and rebases instead of rejecting forever.
+const SEQ_COUNTER_BITS: u32 = 40;
+
+fn seq_epoch_base() -> u64 {
+    // `| 1` keeps the epoch non-zero so it never collides with the `0`
+    // sentinel an untouched receiver slot starts at.
+    ((nonce_seed() & 0x00FF_FFFF) | 1) << SEQ_COUNTER_BITS
 }
 
 /// Unique-per-process nonce. Combined with the millisecond timestamp and the
@@ -2716,15 +2744,24 @@ mod frame_tests {
 
     #[test]
     fn bind_rejects_duplicate_peer_identity_and_reused_keys() {
-        let local_key = vec![7u8; 32];
-        let peer_key = vec![9u8; 32];
+        let local_seed = [7u8; 32];
+        // What a peer must put in `auth_key` to reuse the local identity is
+        // the local VERIFYING key (not the private seed).
+        let local_key = SigningKey::from_bytes(&local_seed)
+            .verifying_key()
+            .as_bytes()
+            .to_vec();
+        let peer_key = SigningKey::from_bytes(&[9u8; 32])
+            .verifying_key()
+            .as_bytes()
+            .to_vec();
         let address = "127.0.0.1:1234".parse().expect("peer address");
 
-        // A peer may not reuse the local key: it would authenticate as us.
+        // A peer may not reuse the local verifying key: it would authenticate as us.
         let error = validate_bind_args(
             1,
             &[MeshPeer::new(2, address, local_key.clone())],
-            &local_key,
+            &local_seed,
         )
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
@@ -2733,7 +2770,7 @@ mod frame_tests {
         let error = validate_bind_args(
             1,
             &[MeshPeer::new(1, address, peer_key.clone())],
-            &local_key,
+            &local_seed,
         )
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
@@ -2745,7 +2782,7 @@ mod frame_tests {
                 MeshPeer::new(2, address, peer_key.clone()),
                 MeshPeer::new(2, "127.0.0.1:1235".parse().expect("peer address"), peer_key),
             ],
-            &local_key,
+            &local_seed,
         )
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
