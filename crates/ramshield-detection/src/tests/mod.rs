@@ -47,6 +47,111 @@ fn admission_gate_suppresses_reemit_within_cooldown() {
     );
 }
 
+/// F-55 self-block guard: detection must never emit blocks for loopback
+/// or configured protected addresses (runtime-observed: the engine
+/// blocklisted its own veth address under flood). A non-protected peer in
+/// the same subnet must still admit.
+#[test]
+fn admission_gate_suppresses_protected_ips() {
+    let mut cfg = Config::default();
+    cfg.engine.protected_ips = vec!["10.200.0.1".parse().unwrap()];
+    let store = Arc::new(Store::new(16));
+    let (etx, _erx) = mpsc::channel(64);
+    let eng = Arc::new(
+        DetectionEngine::try_new(
+            store,
+            cfg.into_handle(),
+            etx,
+            Arc::new(Metrics::new()),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("detection try_new"),
+    );
+    let t0 = 1_000_000_000_000u64;
+    let protected: IpAddr = "10.200.0.1".parse().unwrap();
+    assert!(
+        !eng.admit_mitigation((protected, BlockReason::HighRps), 3600, t0),
+        "configured protected IP must never admit"
+    );
+    assert!(
+        !eng.admit_mitigation(
+            ("127.0.0.1".parse().unwrap(), BlockReason::HighRps),
+            3600,
+            t0
+        ),
+        "loopback must never admit"
+    );
+    // D-03: the v4-mapped form of a protected address must not bypass the
+    // guard through canonical-form mismatch.
+    assert!(
+        !eng.admit_mitigation(
+            ("::ffff:10.200.0.1".parse().unwrap(), BlockReason::HighRps),
+            3600,
+            t0
+        ),
+        "v4-mapped form of a protected address must never admit"
+    );
+    assert!(
+        !eng.admit_mitigation(("::1".parse().unwrap(), BlockReason::HighRps), 3600, t0),
+        "IPv6 loopback must never admit"
+    );
+    // A3: v4-mapped loopback must canonicalize before is_loopback().
+    assert!(
+        !eng.admit_mitigation(
+            ("::ffff:127.0.0.1".parse().unwrap(), BlockReason::HighRps),
+            3600,
+            t0
+        ),
+        "v4-mapped loopback must never admit"
+    );
+    let peer: IpAddr = "10.200.0.2".parse().unwrap();
+    assert!(
+        eng.admit_mitigation((peer, BlockReason::HighRps), 3600, t0),
+        "non-protected peer in the same subnet must still admit"
+    );
+    assert_eq!(
+        eng.metrics
+            .detection_suppressed_protected
+            .load(std::sync::atomic::Ordering::Relaxed),
+        5,
+        "each suppression must be counted"
+    );
+}
+
+/// A1 (round 5): the immutable floor must be consulted even when
+/// `engine.protected_ips` is empty — a hot-reload or legacy config that
+/// drops the configured list cannot reopen the self-block hole for
+/// floor addresses. Floor IP chosen unique to this test (OnceLock is
+/// process-global).
+#[test]
+fn protected_floor_suppresses_even_without_config() {
+    let floor_ip: IpAddr = "203.0.113.77".parse().unwrap();
+    set_protected_floor(vec![floor_ip]);
+    let cfg = Config::default(); // engine.protected_ips empty
+    let store = Arc::new(Store::new(16));
+    let (etx, _erx) = mpsc::channel(64);
+    let eng = Arc::new(
+        DetectionEngine::try_new(
+            store,
+            cfg.into_handle(),
+            etx,
+            Arc::new(Metrics::new()),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("detection try_new"),
+    );
+    let t0 = 1_000_000_000_000u64;
+    assert!(
+        !eng.admit_mitigation((floor_ip, BlockReason::HighRps), 3600, t0),
+        "floor address must be suppressed with an empty config list"
+    );
+    let other: IpAddr = "203.0.113.78".parse().unwrap();
+    assert!(
+        eng.admit_mitigation((other, BlockReason::HighRps), 3600, t0),
+        "non-floor neighbor must still admit"
+    );
+}
+
 /// Admission is time-bounded: past the cooldown the same (ip, reason)
 /// admits again — that re-admission is the TTL refresh mechanism.
 #[test]
@@ -727,6 +832,69 @@ fn v6_subnet_swarm_blocks_via_index_cardinality() {
     assert_eq!(
         v6_blocks[0].cidr.map(|n| n.addr()),
         Some("2001:db8:abcd::".parse().unwrap()),
+    );
+}
+
+/// F-55/INTENT-1: a subnet CIDR decision whose prefix covers a protected
+/// address must be suppressed (kernel LPM would drop host traffic); the
+/// swarm's other members remain reachable via per-IP blocks.
+#[test]
+fn v6_subnet_cidr_covering_protected_ip_is_suppressed() {
+    use tokio::sync::mpsc;
+    let mut cfg = Config::default();
+    cfg.detection.subnet_window_threshold = 1;
+    cfg.engine.protected_ips = vec!["2001:db8:abcd::1".parse().unwrap()];
+    let cfg = cfg.into_handle();
+    let store = Arc::new(Store::new(16));
+    let metrics = Arc::new(Metrics::new());
+    let (etx, mut erx) = mpsc::channel(64);
+    let eng = Arc::new(
+        DetectionEngine::try_new(
+            store,
+            cfg,
+            etx,
+            metrics.clone(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("detection try_new"),
+    );
+    let hosts: Vec<IpAddr> = (1..=65u16)
+        .map(|o| {
+            IpAddr::V6(std::net::Ipv6Addr::new(
+                0x2001, 0xdb8, 0xabcd, 0, 0, 0, 0, o,
+            ))
+        })
+        .collect();
+    let events: Vec<_> = hosts
+        .iter()
+        .flat_map(|ip| {
+            let base = now_ns();
+            (0..4_000u64).map(move |i| ev_at(*ip, base + i))
+        })
+        .collect();
+    eng.flush_events(&events);
+    while erx.try_recv().is_ok() {}
+    let before = metrics
+        .detection_suppressed_protected
+        .load(std::sync::atomic::Ordering::Relaxed);
+    eng.subnet_batch_scan();
+    let cmds: Vec<_> = {
+        let mut v = Vec::new();
+        while let Ok(c) = erx.try_recv() {
+            v.push(c);
+        }
+        v
+    };
+    assert!(
+        !cmds.iter().any(|c| c.reason == "subnet_burst"),
+        "CIDR covering a protected IP must not be emitted"
+    );
+    assert!(
+        metrics
+            .detection_suppressed_protected
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > before,
+        "the suppressed CIDR decision must be counted"
     );
 }
 

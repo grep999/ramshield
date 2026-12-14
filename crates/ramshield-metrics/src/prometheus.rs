@@ -212,6 +212,12 @@ impl Metrics {
             "counter"
         ));
         out.push_str(&emit!(
+            "ramshield_detection_suppressed_protected_total",
+            self.detection_suppressed_protected.load(Ordering::Relaxed),
+            "Detection block candidates suppressed because the source is loopback or a configured protected address (self-block guard, F-55).",
+            "counter"
+        ));
+        out.push_str(&emit!(
             "ramshield_blocks_forecast",
             self.blocks_forecast.load(Ordering::Relaxed),
             "Forecast blocks accepted by the enforcement channel.",

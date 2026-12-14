@@ -51,11 +51,13 @@ mod replay;
 mod service;
 
 pub use applier::{ReconciliationState, StubXdpApplier, XdpApplier, XdpDropEvent};
-#[cfg(feature = "mesh")]
-pub use replay::replay_wal_into_store_seeded_with_mesh;
 pub use replay::{
     replay_wal_cidrs, replay_wal_cidrs_from, replay_wal_cidrs_seeded, replay_wal_into_store,
-    replay_wal_into_store_seeded,
+    replay_wal_into_store_seeded, replay_wal_into_store_seeded_protected,
+};
+#[cfg(feature = "mesh")]
+pub use replay::{
+    replay_wal_into_store_seeded_with_mesh, replay_wal_into_store_seeded_with_mesh_protected,
 };
 
 /// Sole writer. The command queue is bounded by the engine and this actor is
@@ -101,6 +103,11 @@ pub struct EnforcementService {
     expirations: HashMap<IpAddr, (u64, usize)>,
     cidr_expirations: HashMap<IpNetwork, Instant>,
     buckets: BTreeMap<u64, Vec<IpAddr>>,
+    /// F-55/D-01: addresses detection must never have blocked. Empty by
+    /// default; boot merges config + local interface addresses (see
+    /// `boot_pipeline`). Used at startup to purge pre-guard self-blocks
+    /// from the authoritative store before kernel projection (review R-3).
+    protected_ips: Vec<IpAddr>,
     epoch: Instant,
     shutdown: Arc<AtomicBool>,
     /// Last committed WAL LSN (updated on every enforce() call). None = no WAL.
@@ -152,6 +159,7 @@ impl EnforcementService {
             expirations: HashMap::new(),
             cidr_expirations: HashMap::new(),
             buckets: BTreeMap::new(),
+            protected_ips: Vec::new(),
             epoch: Instant::now(),
             shutdown,
             last_wal_lsn: None,
@@ -172,6 +180,14 @@ impl EnforcementService {
             checkpoint_shared: None,
             tick_ms: 250,
         }
+    }
+
+    /// Builder: set the protected-address set (config + local interface
+    /// addresses, merged at boot). Drives the startup self-block purge in
+    /// `run()`; default empty (tests keep legacy behavior).
+    pub fn with_protected_ips(mut self, ips: Vec<IpAddr>) -> Self {
+        self.protected_ips = ips;
+        self
     }
 
     /// B-7: set the enforcement tick period from config.

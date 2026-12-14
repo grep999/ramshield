@@ -25,7 +25,20 @@ pub fn replay_wal_into_store_seeded(
     min_lsn: u64,
     seed: std::collections::HashMap<IpAddr, (String, u64, u64)>,
 ) -> anyhow::Result<Vec<(IpAddr, u64)>> {
-    replay_wal_into_store_seeded_internal(store, wal, min_lsn, seed, None)
+    replay_wal_into_store_seeded_internal(store, wal, min_lsn, seed, None, &[])
+}
+
+/// F-55/R3-1: like [`replay_wal_into_store_seeded`], but pre-guard
+/// detection-era self-blocks on `protected_ips` (loopback ∪ host/config
+/// addresses) are purged from the store and never restored.
+pub fn replay_wal_into_store_seeded_protected(
+    store: &Arc<Store>,
+    wal: &Wal,
+    min_lsn: u64,
+    seed: std::collections::HashMap<IpAddr, (String, u64, u64)>,
+    protected_ips: &[IpAddr],
+) -> anyhow::Result<Vec<(IpAddr, u64)>> {
+    replay_wal_into_store_seeded_internal(store, wal, min_lsn, seed, None, protected_ips)
 }
 
 #[cfg(feature = "mesh")]
@@ -61,7 +74,45 @@ pub fn replay_wal_into_store_seeded_with_mesh(
             })
             .collect(),
     });
-    replay_wal_into_store_seeded_internal(store, wal, min_lsn, seed, mesh_seed)
+    replay_wal_into_store_seeded_internal(store, wal, min_lsn, seed, mesh_seed, &[])
+}
+
+/// F-55/R3-1: mesh variant of [`replay_wal_into_store_seeded_protected`].
+#[cfg(feature = "mesh")]
+pub fn replay_wal_into_store_seeded_with_mesh_protected(
+    store: &Arc<Store>,
+    wal: &Wal,
+    min_lsn: u64,
+    seed: std::collections::HashMap<IpAddr, (String, u64, u64)>,
+    mesh_seed: Option<&ramshield_mesh::aworset::AworsetSnapshot>,
+    protected_ips: &[IpAddr],
+) -> anyhow::Result<Vec<(IpAddr, u64)>> {
+    let mesh_seed = mesh_seed.map(|snapshot| MeshReplaySeed {
+        blocks: snapshot
+            .blocks
+            .iter()
+            .map(|delta| MeshReplayBlock {
+                ip: delta.ip,
+                node_id: delta.dot.node_id,
+                incarnation: delta.dot.incarnation.to_string(),
+                counter: delta.dot.counter,
+                created_at_ms: delta.created_at_ms,
+                expires_at_ms: (delta.expires_at_ms != u64::MAX).then_some(delta.expires_at_ms),
+                tier: delta.tier,
+            })
+            .collect(),
+        unblocks: snapshot
+            .unblocks
+            .iter()
+            .map(|delta| MeshReplayUnblock {
+                ip: delta.ip,
+                node_id: delta.dot.node_id,
+                incarnation: delta.dot.incarnation.to_string(),
+                counter: delta.dot.counter,
+            })
+            .collect(),
+    });
+    replay_wal_into_store_seeded_internal(store, wal, min_lsn, seed, mesh_seed, protected_ips)
 }
 
 fn replay_wal_into_store_seeded_internal(
@@ -70,6 +121,7 @@ fn replay_wal_into_store_seeded_internal(
     min_lsn: u64,
     seed: std::collections::HashMap<IpAddr, (String, u64, u64)>,
     mesh_seed: Option<MeshReplaySeed>,
+    protected_ips: &[IpAddr],
 ) -> anyhow::Result<Vec<(IpAddr, u64)>> {
     let entries = if min_lsn > 0 {
         wal.replay_from(min_lsn)?
@@ -150,6 +202,18 @@ fn replay_wal_into_store_seeded_internal(
     }
     let mut restored: Vec<(IpAddr, u64)> = Vec::new();
     for (ip, (reason, ts_ns, deadline_ns)) in blocked {
+        // F-55/R3-1: a pre-guard detection-era self-block must never
+        // resurrect from WAL replay — purge any store record and skip.
+        // Protected set = loopback ∪ configured/local protected addresses.
+        let c = ramshield_types::canonical_ip(ip);
+        let protected = c.is_loopback()
+            || protected_ips
+                .iter()
+                .any(|p| ramshield_types::canonical_ip(*p) == c);
+        if protected {
+            store.remove(&ip);
+            continue;
+        }
         // Expired absolute deadline → don't resurrect.
         if let Some(deadline) = deadline_ns
             && deadline <= now_ns

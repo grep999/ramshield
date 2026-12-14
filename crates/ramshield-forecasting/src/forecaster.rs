@@ -343,6 +343,23 @@ impl Forecaster {
             if threat <= 0.7 {
                 continue;
             }
+            // F-55 (infra audit): forecasting must never block the host's own
+            // addresses — same protected-set contract as detection's
+            // admit_mitigation (INTENT-1): loopback ∪ boot floor ∪ config.
+            let ip = ramshield_types::canonical_ip(ip);
+            let protected = ip.is_loopback()
+                || ramshield_types::in_protected_floor(ip)
+                || self
+                    .config
+                    .load()
+                    .engine
+                    .protected_ips
+                    .iter()
+                    .any(|p| ramshield_types::canonical_ip(*p) == ip);
+            if protected {
+                self.metrics.inc_detection_suppressed_protected();
+                continue;
+            }
             // F-017: same (ip, reason) admission contract as detection.
             if !forecast_cooldown_allows(
                 cooldown.get(&ip).copied(),

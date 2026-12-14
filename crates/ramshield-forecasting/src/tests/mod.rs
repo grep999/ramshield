@@ -185,6 +185,48 @@ fn preemptive_block_emits_for_hot_threats() {
     assert!(rx.try_recv().is_err(), "sub-threshold threat must not emit");
 }
 
+/// F-55: forecasting must never block the host's own addresses — a
+/// protected/floor/loopback IP in a hot sample must be suppressed, a
+/// non-protected hot IP must still emit.
+#[test]
+fn preemptive_block_suppresses_protected_ips() {
+    let store = Arc::new(Store::new(4));
+    let mut cfg = ramshield_config::Config::default();
+    cfg.engine.protected_ips = vec!["10.0.0.5".parse().unwrap()];
+    let (tx, mut rx) = mpsc::channel(8);
+    let metrics = Arc::new(Metrics::new());
+    let fc = Arc::new(Forecaster::new(
+        store,
+        cfg.into_handle(),
+        tx,
+        metrics.clone(),
+    ));
+    let configured: std::net::IpAddr = "10.0.0.5".parse().unwrap();
+    let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let hot: std::net::IpAddr = "10.0.0.9".parse().unwrap();
+    let sample = vec![
+        (configured, 0.9f32),
+        (loopback, 0.9f32),
+        ("::ffff:10.0.0.5".parse().unwrap(), 0.9f32),
+        (hot, 0.9f32),
+    ];
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(fc.preemptive_block(&sample));
+    let cmd = rx.try_recv().expect("non-protected hot IP must emit");
+    assert_eq!(cmd.ip, hot);
+    assert!(rx.try_recv().is_err(), "protected IPs must not emit");
+    assert_eq!(
+        metrics
+            .detection_suppressed_protected
+            .load(std::sync::atomic::Ordering::Relaxed),
+        3,
+        "each protected candidate counted (config + loopback + v4-mapped alias)"
+    );
+}
+
 /// F-42 regression: a forecast block that the enforcement channel REJECTED
 /// must not be counted as a block. The old code discarded `try_send`'s
 /// result and incremented `blocks_forecast` unconditionally, so during

@@ -130,6 +130,9 @@ pub struct Metrics {
     /// while the engine believes the IP is blocked; this counter is the only
     /// operator-visible signal that happened.
     pub enforcement_dropped: Arc<AtomicU64>,
+    /// Detection suppressed a block candidate because the source is loopback
+    /// or a configured protected address (F-55 self-block guard).
+    pub detection_suppressed_protected: Arc<AtomicU64>,
     /// Track when detection updates fail due to capacity exceeded
     pub capacity_exceeded_count: Arc<AtomicU64>,
     /// Track how many IPs fail due to capacity exceeded
@@ -314,6 +317,7 @@ impl Metrics {
             blocks_forecast: Arc::new(AtomicU64::new(0)),
             forecast_blocks_rejected_total: Arc::new(AtomicU64::new(0)),
             enforcement_dropped: Arc::new(AtomicU64::new(0)),
+            detection_suppressed_protected: Arc::new(AtomicU64::new(0)),
             capacity_exceeded_count: Arc::new(AtomicU64::new(0)),
             capacity_exceeded_ips: Arc::new(AtomicU64::new(0)),
             forecast_ticks: Arc::new(AtomicU64::new(0)),

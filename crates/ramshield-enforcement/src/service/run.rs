@@ -1,11 +1,60 @@
 use crate::*;
 
 impl EnforcementService {
+    /// F-55/R3 startup self-block purge: remove any block on loopback or a
+    /// protected address (config + local interface addresses, merged at
+    /// boot — see `with_protected_ips`) from the authoritative store and
+    /// return the surviving projection list. The kernel/WAL projection of
+    /// a removed entry must never re-arm (replay filters the same set).
+    pub(crate) fn purge_protected_self_blocks(&self) -> Vec<IpAddr> {
+        self.store
+            .get_all_blocked_ips()
+            .into_iter()
+            .filter(|ip| {
+                let c = ramshield_types::canonical_ip(*ip);
+                let protected = c.is_loopback()
+                    || self
+                        .protected_ips
+                        .iter()
+                        .any(|p| ramshield_types::canonical_ip(*p) == c);
+                if protected {
+                    self.store.unblock_ip(ip);
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect()
+    }
+
     pub async fn run(mut self, mut command_rx: mpsc::Receiver<EnforceCommand>) -> Result<()> {
         info!("Enforcement service started");
-        let expected = self.store.get_all_blocked_ips();
+        // F-55/D-02+R-3: purge pre-guard detection-era self-blocks from the
+        // authoritative store BEFORE projection; the survivor list is what
+        // gets reconciled into the kernel below.
+        let expected = self.purge_protected_self_blocks();
         let expected_cidrs: Vec<IpNetwork> =
             self.store.active_cidrs.iter().map(|e| *e.key()).collect();
+        // F-55 (design check 12d488f7 + 56c1ed17): a replayed CIDR covering
+        // a protected / local address (config ∪ boot floor ∪ loopback)
+        // would drop host traffic in the kernel LPM map. Drop the prefix
+        // projection + store record (per-IP blocks still cover the swarm).
+        // Post-boot operator IPC CIDRs are intent (INTENT-4) and not
+        // re-filtered here.
+        let expected_cidrs: Vec<IpNetwork> = expected_cidrs
+            .into_iter()
+            .filter(|net| {
+                let covers = ramshield_types::cidr_covers_protected(net)
+                    || self
+                        .protected_ips
+                        .iter()
+                        .any(|p| net.contains(ramshield_types::canonical_ip(*p)));
+                if covers {
+                    self.store.remove_active_cidr(net);
+                }
+                !covers
+            })
+            .collect();
         let expected_ttl = self.expected_block_ttls();
         // Remaining CIDR TTLs so reconcile preserves them instead of PERMANENT.
         let cidr_ttl: std::collections::HashMap<IpNetwork, Option<u64>> = self

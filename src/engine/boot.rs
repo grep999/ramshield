@@ -188,6 +188,32 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
     // ArcSwap that never saw updates from api_set_config.
     let cfg_handle = engine.config.clone();
 
+    // F-55/D-01 (infra audit 2026-12-14): detection must never block the
+    // host's own addresses. Enumerate local interface addresses (exact
+    // /32|/128 only — no subnets, so a protected entry can never mask an
+    // attacker range) and merge them into the live handle before any
+    // pipeline component reads it. Operator-configured entries are kept.
+    // ponytail: a later hot-reload (api_set_config) replaces this list with
+    // the operator's; the interface merge re-runs at next boot.
+    // N2: enumerate once; rcu closure reuses the binding (rcu may re-run on
+    // contention, hence the clone inside).
+    let iface_ips = local_interface_ips();
+    cfg_handle.rcu(|c| {
+        let mut cfg = Config::clone(c);
+        for ip in &iface_ips {
+            if !cfg.engine.protected_ips.contains(ip) {
+                cfg.engine.protected_ips.push(*ip);
+            }
+        }
+        Arc::new(cfg)
+    });
+    // D-1 (round 4): pin the interface addresses as an immutable floor so a
+    // later api_set_config hot-reload (which replaces engine.protected_ips
+    // wholesale) cannot reopen the self-block hole. set_protected_floor
+    // ignores an empty enumeration so a getifaddrs failure cannot seal an
+    // empty floor (A1).
+    ramshield_detection::set_protected_floor(iface_ips);
+
     // These are immutable once the pipeline starts; changing them requires restart.
     let cfg_arc = engine.config.load(); // Arc<Config>
     let cfg_snapshot = cfg_arc.as_ref().clone(); // owned Config clone
@@ -395,7 +421,8 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
         metrics.clone(),
         xdp_box,
         enforcement_shutdown.clone(),
-    );
+    )
+    .with_protected_ips(cfg_snapshot.engine.protected_ips.clone());
     #[cfg(feature = "mesh")]
     if let Some(mesh) = mesh_blocklist.clone() {
         enforcement = enforcement.with_mesh_blocklist(mesh);
@@ -579,20 +606,33 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
                     #[cfg(feature = "mesh")]
                     {
                         if cfg_snapshot.mesh.enabled || mesh_snapshot_seed.is_some() {
-                            ramshield_enforcement::replay_wal_into_store_seeded_with_mesh(
+                            ramshield_enforcement::replay_wal_into_store_seeded_with_mesh_protected(
                                 &store,
                                 &wal,
                                 min_lsn,
                                 replay_seed,
                                 mesh_snapshot_seed.as_ref(),
+                                &cfg_snapshot.engine.protected_ips,
                             )
                         } else {
-                            replay_wal_into_store_seeded(&store, &wal, min_lsn, replay_seed)
+                            replay_wal_into_store_seeded_protected(
+                                &store,
+                                &wal,
+                                min_lsn,
+                                replay_seed,
+                                &cfg_snapshot.engine.protected_ips,
+                            )
                         }
                     }
                     #[cfg(not(feature = "mesh"))]
                     {
-                        replay_wal_into_store_seeded(&store, &wal, min_lsn, replay_seed)
+                        replay_wal_into_store_seeded_protected(
+                            &store,
+                            &wal,
+                            min_lsn,
+                            replay_seed,
+                            &cfg_snapshot.engine.protected_ips,
+                        )
                     }
                 };
                 let restored_ttls = match replay_result {
@@ -1134,5 +1174,82 @@ mod recovery_boundary_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// F-55/D-01 (infra audit 2026-12-14): every address currently assigned to
+/// a host interface, as exact IPs (no prefixes — a protected entry must
+/// never be able to mask an attacker range). Used to seed
+/// `EngineConfig.protected_ips` so detection can never block the host's
+/// own addresses. Best effort: getifaddrs failure yields an empty list and
+/// the operator's configured `protected_ips` remain the only protection.
+fn local_interface_ips() -> Vec<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv6Addr};
+    let mut out: Vec<IpAddr> = Vec::new();
+    // ponytail: raw libc getifaddrs instead of a netlink/if-addrs crate;
+    // swap it out only if interface churn between boot and detection start
+    // ever matters.
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 || ifap.is_null() {
+            // INTENT-3: silent failure must be visible — an empty list
+            // leaves only the operator's configured protected_ips active.
+            tracing::warn!(
+                "getifaddrs failed; interface-address protection disabled — \
+                 set [engine] protected_ips manually"
+            );
+            return out;
+        }
+        let mut cur = ifap;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if !ifa.ifa_addr.is_null() {
+                let sa = ifa.ifa_addr;
+                match (*sa).sa_family as i32 {
+                    libc::AF_INET => {
+                        let sin = sa as *const libc::sockaddr_in;
+                        out.push(IpAddr::V4(ipv4_from_be_u32((*sin).sin_addr.s_addr)));
+                    }
+                    libc::AF_INET6 => {
+                        let sin6 = sa as *const libc::sockaddr_in6;
+                        out.push(IpAddr::V6(Ipv6Addr::from((*sin6).sin6_addr.s6_addr)));
+                    }
+                    _ => {}
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+    }
+    out
+}
+
+/// `sin_addr.s_addr` is stored in NETWORK byte order; interpret it as such
+/// regardless of host endianness (review F-55R-1: `.to_be_bytes()` on the
+/// raw u32 byte-swaps the octets on little-endian hosts).
+fn ipv4_from_be_u32(raw: u32) -> std::net::Ipv4Addr {
+    std::net::Ipv4Addr::from(u32::from_be(raw))
+}
+
+#[cfg(test)]
+mod protected_ip_tests {
+    use super::*;
+
+    #[test]
+    fn ipv4_from_be_u32_interprets_network_order() {
+        // Contract: the input is the raw in-memory u32 of `sin_addr.s_addr`,
+        // which is stored in NETWORK byte order on every host. Memory bytes
+        // 0A C8 00 01 must therefore read as 10.200.0.1 on BOTH endiannesses
+        // (review F-55R-1; the LE-only second assert from the first draft
+        // was dropped — review R3-2).
+        let raw = if cfg!(target_endian = "big") {
+            0x0AC8_0001u32
+        } else {
+            0x0AC8_0001u32.swap_bytes()
+        };
+        assert_eq!(
+            ipv4_from_be_u32(raw),
+            "10.200.0.1".parse::<std::net::Ipv4Addr>().unwrap()
+        );
     }
 }
