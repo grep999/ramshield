@@ -14,6 +14,7 @@ sha2 = "0.11"
 hex = "0.4"
 tracing = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
+ramshield-types = { path = "../ramshield-types", version = "0.1.0" }
 
 [lints]
 workspace = true

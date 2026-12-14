@@ -1470,6 +1470,7 @@ dependencies = [
  "dashmap",
  "ed25519-dalek",
  "hex",
+ "ramshield-types",
  "serde",
  "serde_json",
  "sha2",

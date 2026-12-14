@@ -876,7 +876,9 @@ impl MeshHandle {
     /// before they can hold a global reader permit or start a task.
     fn try_reserve_reader(&self, ip: IpAddr) -> bool {
         let mut ips = self.reader_ips.lock().unwrap_or_else(|e| e.into_inner());
-        let count = ips.entry(ip).or_insert(0);
+        // Fold IPv4-mapped IPv6 into its v4 address so a dual-stack peer
+        // cannot split its per-IP reader allowance across two buckets.
+        let count = ips.entry(ramshield_types::canonical_ip(ip)).or_insert(0);
         if *count >= MAX_READERS_PER_IP {
             return false;
         }
@@ -1732,14 +1734,14 @@ impl MeshHandle {
                 .recv_seq
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let last = seqs.entry(env.node_id).or_insert(0);
-            let last_epoch = *last >> SEQ_COUNTER_BITS;
+            let last = *seqs.entry(env.node_id).or_insert(0);
+            let last_epoch = last >> SEQ_COUNTER_BITS;
             let epoch = env.seq >> SEQ_COUNTER_BITS;
             if epoch < last_epoch {
                 warn!(
                     node_id = env.node_id,
                     seq = env.seq,
-                    last = *last,
+                    last = last,
                     "mesh frame rejected: stale epoch (rollback)"
                 );
                 // N1: refuse the frame explicitly AND ask the sender to move
@@ -1747,42 +1749,32 @@ impl MeshHandle {
                 // strand the channel in a silent one-way partition.
                 rollback_epoch = true;
                 seq_rejected = true;
-            } else if epoch > last_epoch || *last == 0 {
-                // First contact (whole-slot sentinel 0) or a strictly newer
-                // epoch: legitimate restart/resync, rebase. The nonce
-                // admission above plus the timestamp window block pre-restart
-                // replayed frames.
-                *last = env.seq;
-            } else if env.seq <= *last {
+            } else if env.seq <= last && epoch == last_epoch && last != 0 {
                 warn!(
                     node_id = env.node_id,
                     seq = env.seq,
-                    last = *last,
+                    last = last,
                     "mesh frame rejected: stale sequence"
                 );
                 // Refuse explicitly; the sender's retry cycle re-delivers.
                 seq_rejected = true;
-            } else if env.seq > last.saturating_add(SEQ_MAX_JUMP) {
+            } else if env.seq > last.saturating_add(SEQ_MAX_JUMP) && epoch == last_epoch {
                 warn!(
                     node_id = env.node_id,
                     seq = env.seq,
-                    last = *last,
+                    last = last,
                     max_jump = SEQ_MAX_JUMP,
                     "mesh frame rejected: sequence jump beyond accept window"
                 );
                 seq_poisoned = true;
             } else {
-                *last = env.seq;
-            }
-            if !seq_poisoned {
-                // MESH-09: persist while holding the receive lock, so two
-                // concurrent receive tasks can never write an older snapshot
-                // over a newer one — the last writer observed the newest map.
-                // ponytail: one fsynced write per accepted frame; batch or
-                // offload to a persistence actor if profiling shows I/O is
-                // the bottleneck.
+                // Gate commit on durability (gate review N-1/N-2): the slot is
+                // advanced ONLY after the persisted state includes it, so a
+                // persist failure cannot leave in-memory state ahead of the
+                // durable state and permanently reject the sender's retry.
                 if let Some(path) = &self.seq_state_path {
-                    let updated = seqs.clone();
+                    let mut updated = seqs.clone();
+                    updated.insert(env.node_id, env.seq);
                     if let Err(error) = Self::persist_seq_state(path, &updated) {
                         warn!(
                             path = %path.display(),
@@ -1790,7 +1782,11 @@ impl MeshHandle {
                             "mesh sequence state persist failed; frame NOT durably accepted"
                         );
                         persist_failed = true;
+                    } else {
+                        seqs.insert(env.node_id, env.seq);
                     }
+                } else {
+                    seqs.insert(env.node_id, env.seq);
                 }
             }
         }
@@ -4258,8 +4254,9 @@ mod recovery_cap_tests {
 mod f55_security_tests {
     use super::frame_tests::{TAG_A, TAG_B, TAG_C, node_keys};
     use super::{
-        AckEnvelope, RecoveryAssembly, RecoveryProof, SEQ_COUNTER_BITS, SEQ_MAX_JUMP,
-        canonical_snapshot, canonical_snapshot_digest, complete_recovery, record_recovery_frame,
+        AckEnvelope, RecoveryAssembly, RecoveryProof, RecoveryWireMessage, SEQ_COUNTER_BITS,
+        SEQ_MAX_JUMP, canonical_snapshot, canonical_snapshot_digest, complete_recovery,
+        record_recovery_frame,
     };
     use crate::aworset::{AworsetBlocklist, ClusterBlockDelta, ClusterDot};
     use crate::transport::{
@@ -5073,6 +5070,87 @@ mod f55_security_tests {
         let replayed = complete_recovery(&sessions, 2, 1, uuid::Uuid::nil(), 10, &digest, 1)
             .expect("completed session replays its proof");
         assert_eq!(proof, replayed, "the proof must replay unchanged");
+    }
+
+    /// Key rotation (issue #99 provisioning/rotation): after the operator
+    /// rotates a peer key, the OLD key is no longer trusted — a frame signed
+    /// with it is rejected as unknown-key.
+    #[test]
+    fn rotated_peer_key_is_rejected() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let (_priv_a, pub_a) = node_keys(TAG_A);
+            // The operator rotates peer 1's key to a fresh keypair; C now
+            // pins the NEW verification key only.
+            let rotated = SigningKey::from_bytes(&[0x7Eu8; 32]);
+            let (c, addr) = {
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind C");
+                let address = listener.local_addr().expect("receiver address");
+                let handle = MeshHandle::bind_from_listener(
+                    3,
+                    Arc::new(AworsetBlocklist::new(3)),
+                    listener,
+                    vec![MeshPeer::new(
+                        1,
+                        "127.0.0.1:2".parse().expect("peer address"),
+                        rotated.verifying_key().as_bytes().to_vec(),
+                    )],
+                    node_keys(TAG_C).0,
+                )
+                .await
+                .expect("bind C");
+                (handle, address)
+            };
+            // A frame signed with the PRE-rotation key must be refused.
+            let stale = signed_envelope(
+                &SigningKey::from_bytes(&pub_a.as_slice().try_into().expect("32B")),
+                1,
+                3,
+                1,
+                None,
+                WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+            );
+            send_raw(addr, &stale).await;
+            assert!(
+                c.drain().await.is_empty(),
+                "a frame signed with the rotated-out key must be rejected"
+            );
+            c.shutdown();
+        });
+    }
+
+    /// A forged RESYNC request (A signing as B) must be refused: resync
+    /// frames pass through the same authentication path as data frames.
+    #[test]
+    fn forged_resync_request_is_rejected() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let (peer_a, peer_b, priv_a, _priv_b) = peer_config();
+            let (c, addr) = receiver_for(vec![peer_a, peer_b]).await;
+            let forged = signed_envelope(
+                &priv_a,
+                2,
+                3,
+                1,
+                None,
+                WireMessage::Recovery(RecoveryWireMessage::Resync {
+                    observed_epoch: 0,
+                    observed_last: 0,
+                }),
+            );
+            send_raw(addr, &forged).await;
+            assert!(
+                c.drain().await.is_empty(),
+                "a resync request signed with the wrong key must be rejected"
+            );
+            c.shutdown();
+        });
     }
 
     /// The recovery completion proof is bound to the ACK transcript
