@@ -76,6 +76,9 @@ pub struct Metrics {
     pub native_tpacket_rejects: Arc<AtomicU64>,
     /// #90: events actually handed to the downstream channel.
     pub native_ingest_emitted: Arc<AtomicU64>,
+    /// Discovery subsystem drops: owner-thread ingest failures, flush
+    /// failures, tee overflows. Zero when `[discovery].enabled = false`.
+    pub discovery_drops: Arc<AtomicU64>,
     /// #90: frames the kernel reports delivered to each capture socket
     /// (PACKET_STATISTICS.tp_packets, accumulated per epoch). Compare with
     /// native_frames_walked to separate kernel-side loss from walk loss.
@@ -299,6 +302,7 @@ impl Metrics {
             native_parse_rejects: Arc::new(AtomicU64::new(0)),
             native_tpacket_rejects: Arc::new(AtomicU64::new(0)),
             native_ingest_emitted: Arc::new(AtomicU64::new(0)),
+            discovery_drops: Arc::new(AtomicU64::new(0)),
             native_socket_packets: Arc::new(AtomicU64::new(0)),
             native_socket_drops: Arc::new(AtomicU64::new(0)),
             native_ingest_drops_disconnected: Arc::new(AtomicU64::new(0)),

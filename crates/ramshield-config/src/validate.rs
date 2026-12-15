@@ -311,6 +311,21 @@ impl Config {
                 );
             }
         }
+        if self.discovery.enabled {
+            if self.discovery.data_path.trim().is_empty() {
+                anyhow::bail!("discovery.data_path must not be empty");
+            }
+            if !(1..=365).contains(&self.discovery.observation_days) {
+                anyhow::bail!("discovery.observation_days must be within 1..=365");
+            }
+            if self.discovery.max_ports_per_hour == 0 || self.discovery.max_ports_per_hour > 256 {
+                anyhow::bail!("discovery.max_ports_per_hour must be within 1..=256");
+            }
+            if self.discovery.max_metric_memory_bytes == 0 {
+                anyhow::bail!("discovery.max_metric_memory_bytes must be > 0");
+            }
+        }
+
         if self.synproxy.enabled {
             if self.synproxy.ports.is_empty() || self.synproxy.ports.len() > 32 {
                 anyhow::bail!("synproxy.ports must contain 1..=32 ports");

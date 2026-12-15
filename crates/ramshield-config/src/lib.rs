@@ -10,7 +10,7 @@ mod validate;
 
 pub use net::{is_loopback_bind, peer_is_trusted_proxy, xff_client};
 pub use sections::{
-    AutonomousConfig, BgpSection, DashboardConfig, DetectionConfig, EngineConfig,
+    AutonomousConfig, BgpSection, DashboardConfig, DetectionConfig, DiscoveryConfig, EngineConfig,
     ForecastingConfig, IpcConfig, KeyRole, KeyRoleConfig, L7Rule, MeshConfig, NativeIngestConfig,
     SynproxyConfig, UpstreamConfig, WalConfig, XdpConfig,
 };
@@ -53,6 +53,8 @@ pub struct Config {
     pub autonomous: AutonomousConfig,
     #[serde(default)]
     pub native_ingest: NativeIngestConfig,
+    #[serde(default)]
+    pub discovery: crate::sections::DiscoveryConfig,
     #[serde(default)]
     pub synproxy: SynproxyConfig,
     #[serde(default)]

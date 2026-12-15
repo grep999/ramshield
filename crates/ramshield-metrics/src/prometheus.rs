@@ -128,6 +128,12 @@ impl Metrics {
             "counter"
         ));
         out.push_str(&emit!(
+            "ramshield_discovery_drops_total",
+            self.discovery_drops.load(Ordering::Relaxed),
+            "Discovery subsystem drops: tee overflows, ingest failures, flush failures. Zero while discovery is disabled.",
+            "counter"
+        ));
+        out.push_str(&emit!(
             "ramshield_native_ingest_drops_disconnected_total",
             self.native_ingest_drops_disconnected.load(Ordering::Relaxed),
             "Subset of native ingest drops caused by the downstream channel being closed rather than full.",

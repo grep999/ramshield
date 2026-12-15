@@ -62,7 +62,8 @@ pub(crate) fn authorize(principal: &Principal, request: &Request) -> Result<(), 
         Request::CheckIp { .. }
         | Request::GetIpStats { .. }
         | Request::GetStats
-        | Request::GetStatus => require_at_least(principal, KeyRole::ReadOnly),
+        | Request::GetStatus
+        | Request::GetDiscoverySummary => require_at_least(principal, KeyRole::ReadOnly),
 
         Request::BlockIp { .. }
         | Request::BlockCidr { .. }

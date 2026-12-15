@@ -826,6 +826,24 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
     }
     *engine.detection.lock().unwrap_or_else(|e| e.into_inner()) = Some(detection.clone());
 
+    // F-05: discovery subsystem. Off unless `[discovery].enabled = true` (the
+    // default and the production baseline). Fail closed like native ingest:
+    // an enabled subsystem that cannot start must abort boot, not vanish.
+    match crate::engine::discovery::spawn(
+        &cfg_snapshot.discovery,
+        metrics.clone(),
+        engine.shutdown_rx(),
+    ) {
+        Ok(Some(tap)) => engine.install_discovery_tap(tap),
+        Ok(None) => {}
+        Err(e) => {
+            engine.shutdown.store(true, Ordering::Release);
+            return Err(std::io::Error::other(format!(
+                "discovery start failed: {e}"
+            )));
+        }
+    }
+
     let upstream_cfg = Arc::new(cfg_snapshot.clone());
     let upstream_metrics = metrics.clone();
     let upstream_shutdown = engine.shutdown_rx();

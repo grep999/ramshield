@@ -1,5 +1,6 @@
 use arc_swap::ArcSwap;
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{mpsc, watch};
 use tracing::info;
@@ -7,6 +8,7 @@ use tracing::info;
 #[cfg(feature = "bgp")]
 pub mod bgp;
 pub mod checkpoint;
+pub mod discovery;
 pub mod native;
 pub mod rss;
 pub mod synproxy;
@@ -66,6 +68,10 @@ pub struct Engine {
     startup_rx: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<std::io::Result<()>>>>,
     /// F1: Cached channel capacity from config at startup (immutable).
     effective_channel_capacity: usize,
+    /// Discovery tee (F-05 functionalization): `None` unless
+    /// `[discovery].enabled = true` at boot. Producers clone-and-try-send
+    /// into it; the dedicated owner thread consumes. Zero-cost when absent.
+    discovery_tap: std::sync::Mutex<Option<crate::engine::discovery::DiscoveryTap>>,
 }
 
 impl Engine {
@@ -90,6 +96,7 @@ impl Engine {
             startup_rx: std::sync::Mutex::new(Some(startup_rx)),
             // F1: Cache channel capacity at startup
             effective_channel_capacity,
+            discovery_tap: std::sync::Mutex::new(None),
         }
     }
 
@@ -437,6 +444,40 @@ impl Engine {
     /// so hot-path IPC reads never touch the engine lock or ArcSwap.
     pub fn channel_capacity(&self) -> usize {
         self.effective_channel_capacity
+    }
+
+    /// F-05: install the discovery tee. Called once from boot when
+    /// `[discovery].enabled = true`; a second call is ignored (the tap is
+    /// boot-time, like the channel capacity).
+    pub fn install_discovery_tap(&self, tap: crate::engine::discovery::DiscoveryTap) {
+        let mut guard = self.discovery_tap.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(tap);
+        }
+    }
+
+    /// Producer-side tee: clone the event into the discovery channel with
+    /// try_send (never blocks; overflow counts as a discovery drop). `None`
+    /// when discovery is disabled — callers skip the branch entirely.
+    pub fn discovery_tx(
+        &self,
+    ) -> Option<crossbeam_channel::Sender<ramshield_types::ConnectionEvent>> {
+        self.discovery_tap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|tap| tap.tx.clone())
+    }
+
+    /// Read-only discovery snapshot for the IPC summary endpoint.
+    pub fn discovery_snapshot(
+        &self,
+    ) -> Option<Arc<RwLock<ramshield_discovery::DiscoverySnapshot>>> {
+        self.discovery_tap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|tap| Arc::clone(&tap.snapshot))
     }
 
     /// F9: Boot-time invariant — DetectionEngine channel capacity must match

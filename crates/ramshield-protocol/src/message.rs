@@ -83,6 +83,10 @@ pub enum Request {
         events: Vec<ConnectionReport>,
     },
     Flush,
+    /// Discovery subsystem aggregate summary (read-only, F-05). Aggregate
+    /// only: a full snapshot exceeds the 1 MB IPC frame cap at 90-day
+    /// horizons; per-hour detail is deferred until a paged variant is needed.
+    GetDiscoverySummary,
 }
 
 impl Request {
@@ -113,6 +117,19 @@ impl Request {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
+    /// Discovery aggregate summary (read-only, F-05). Bounded: top services
+    /// by observed bytes, capped at 64 entries to fit any frame budget.
+    DiscoverySummary {
+        enabled: bool,
+        observation_days: u16,
+        observations_accepted: u64,
+        observations_too_old: u64,
+        oldest_hour: Option<u64>,
+        newest_hour: Option<u64>,
+        hours_summarized: usize,
+        /// Top services by total observed bytes: (service_id_hex, bytes).
+        top_services: Vec<(String, u64)>,
+    },
     IpStatus {
         ip: String,
         blocked: bool,

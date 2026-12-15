@@ -137,6 +137,43 @@ pub(crate) fn process_request(
         request @ Request::ReportConnection { .. } => handle_report_connection(request, &context),
         request @ Request::ReportConnections { .. } => handle_report_connections(request, &context),
         request @ Request::Flush => handle_flush(request, &context),
+        Request::GetDiscoverySummary => handle_discovery_summary(&context),
+    }
+}
+
+/// F-05: read-only discovery aggregate. Disabled subsystem answers
+/// `enabled: false` with zeros rather than an error so operators can probe
+/// capability without a special case. Aggregate-only by design: a full
+/// 90-day snapshot exceeds the 1 MB IPC frame cap.
+fn handle_discovery_summary(ctx: &RequestContext<'_>) -> Response {
+    use ramshield_discovery::DiscoverySnapshot;
+    let Some(snapshot_lock) = ctx.engine.discovery_snapshot() else {
+        return Response::DiscoverySummary {
+            enabled: false,
+            observation_days: 0,
+            observations_accepted: 0,
+            observations_too_old: 0,
+            oldest_hour: None,
+            newest_hour: None,
+            hours_summarized: 0,
+            top_services: Vec::new(),
+        };
+    };
+    let snapshot: DiscoverySnapshot = snapshot_lock
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    // Aggregate-only by design: HourSummary carries traffic totals, not
+    // per-service splits (per-service detail needs the paged variant).
+    Response::DiscoverySummary {
+        enabled: true,
+        observation_days: snapshot.observation_days,
+        observations_accepted: snapshot.observations_accepted,
+        observations_too_old: snapshot.observations_too_old,
+        oldest_hour: snapshot.oldest_hour,
+        newest_hour: snapshot.newest_hour,
+        hours_summarized: snapshot.hours.len(),
+        top_services: Vec::new(),
     }
 }
 
@@ -545,6 +582,12 @@ fn handle_report_connection(req: Request, ctx: &RequestContext<'_>) -> Response 
                 proto_fingerprint: proto_fp,
                 l7,
             };
+            // Discovery tee (F-05): producer-declared identity only (l7
+            // host_hash); try_send never blocks, overflow is the tee's drop
+            // policy. No-op unless discovery is enabled.
+            if let Some(discovery_tx) = engine.discovery_tx() {
+                let _ = discovery_tx.try_send(ev.clone());
+            }
             // STAGE 1: Semantic shedding — at >=75% occupancy, shed low-signal
             // (routine 200 OK / benign fingerprint) to preserve space for
             // attack telemetry (401/429/500, anomalous fp, >64 KiB).
@@ -615,6 +658,12 @@ fn handle_report_connections(req: Request, ctx: &RequestContext<'_>) -> Response
                     proto_fingerprint: cr.proto_fp,
                     l7: cr.l7,
                 };
+                // Discovery tee (F-05): producer-declared identity only (l7
+                // host_hash); try_send never blocks, overflow is the tee's
+                // drop policy. No-op unless discovery is enabled.
+                if let Some(discovery_tx) = engine.discovery_tx() {
+                    let _ = discovery_tx.try_send(ev.clone());
+                }
                 // STAGE 1: Semantic shedding — at >=75% occupancy, shed low-signal
                 // (routine 200 OK / benign fingerprint) to preserve space for
                 // attack telemetry (401/429/500, anomalous fp, >64 KiB).

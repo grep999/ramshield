@@ -1,6 +1,19 @@
 # config-xdp.toml — generated for dashboard integration testing.
 # Derived from config.baseline.toml with surgical overrides only.
 
+# ─────────────────────────────────────────────────────────────────────────────
+# [discovery] — service-level window observation (F-05 functionalization)
+# Producer-declared identity only: services are identified by the telemetry
+# producer's l7.host_hash, never derived from IPs or ports. Disabled by
+# default; the 2 GiB default memory budget covers the 90-day horizon.
+# ─────────────────────────────────────────────────────────────────────────────
+[discovery]
+enabled = false
+data_path = "state/discovery.json"
+observation_days = 90
+max_ports_per_hour = 64
+max_metric_memory_bytes = 2147483648
+
 [engine]
 worker_threads = 0
 ram_limit_mb = 1024

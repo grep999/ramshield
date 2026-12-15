@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
+ramshield-discovery = { path = "../ramshield-discovery", version = "0.1.0" }
 ramshield-types = { path = "../ramshield-types", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
 toml = "1"

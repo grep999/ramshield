@@ -109,6 +109,13 @@ impl Metrics {
         self.native_ingest_drops.fetch_add(n, Ordering::Relaxed);
     }
 
+    /// The discovery subsystem dropped an observation or failed a flush.
+    /// Zero while `[discovery].enabled = false`; any growth means the
+    /// assessment baseline is silently losing data (F-runbook visibility rule).
+    pub fn inc_discovery_drop(&self, n: u64) {
+        self.discovery_drops.fetch_add(n, Ordering::Relaxed);
+    }
+
     /// The native capture producer dropped an observation event because the
     /// downstream channel was **closed**. This is the strictly more serious
     /// half of `inc_native_ingest_drop`: the pipeline is gone, not busy.

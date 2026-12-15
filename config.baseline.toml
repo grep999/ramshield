@@ -265,6 +265,19 @@ announce_blocks = true
 # Admission cap, not delivery guarantee. Per-worker cap: effective ceiling
 # is max_events_per_sec x worker count (available_parallelism, capped at 8).
 # ─────────────────────────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────────────────────────
+# [discovery] — service-level window observation (F-05 functionalization)
+# Producer-declared identity only: services are identified by the telemetry
+# producer's l7.host_hash, never derived from IPs or ports. Disabled by
+# default; the 2 GiB default memory budget covers the 90-day horizon.
+# ─────────────────────────────────────────────────────────────────────────────
+[discovery]
+enabled = false
+data_path = "state/discovery.json"
+observation_days = 90
+max_ports_per_hour = 64
+max_metric_memory_bytes = 2147483648
+
 [native_ingest]
 enabled = false
 interface = "eth0"
