@@ -121,6 +121,12 @@ pub fn replay_wal_into_store_seeded_with_mesh_protected(
 pub fn is_protected_block_target(ip: IpAddr, protected_ips: &[IpAddr]) -> bool {
     let c = ramshield_types::canonical_ip(ip);
     c.is_loopback()
+        // Round-2 review (deepseek + glm53flash): the boot floor is the
+        // whole point of the pinned interface set — a hot-reloaded config
+        // that drops an interface IP must not reopen the self-block hole
+        // on the IP paths. CIDR paths get the floor via
+        // `cidr_covers_protected`; the IP predicate needs it too.
+        || ramshield_types::in_protected_floor(c)
         || protected_ips
             .iter()
             .any(|p| ramshield_types::canonical_ip(*p) == c)

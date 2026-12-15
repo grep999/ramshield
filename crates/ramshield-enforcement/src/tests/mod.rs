@@ -806,6 +806,71 @@ async fn enforce_rejects_block_for_protected_address() {
     let _ = s.enforce(unblock_cmd(self_ip)).await;
 }
 
+/// Round-2 review (deepseek + glm53flash): the predicate must also honor the
+/// boot-time protected floor — a config hot-reload that drops an interface IP
+/// must not let that IP be blocked. Seeds the floor with an address absent
+/// from the configured list (positive control: a non-protected Block still
+/// passes the guard and reaches the applier).
+#[tokio::test]
+async fn enforce_rejects_block_for_floor_protected_address() {
+    // ponytail: floor is process-global (OnceLock) — pick an IP outside every
+    // other test's CIDR range (192.0.2.0/24, 198.51.100.0/24, 203.0.113.x are
+    // in use) or the seeded floor flips unrelated parallel tests.
+    let floor_ip: IpAddr = "198.18.123.4".parse().unwrap();
+    ramshield_types::set_protected_floor(vec![floor_ip]);
+    let store = Arc::new(Store::new(16));
+    store
+        .traffic
+        .ram_limit_mb
+        .store(512, std::sync::atomic::Ordering::Relaxed);
+    let mut s = EnforcementService::new(
+        store,
+        Arc::new(Metrics::new()),
+        Box::new(RecordingApplier::new()),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .with_protected_ips(vec!["10.200.0.1".parse().unwrap()]);
+    // floor-seeded IP, absent from the configured list -> still rejected
+    let res = s.enforce(block_cmd(floor_ip, 300)).await;
+    assert!(
+        matches!(&res, Err(EnforcementError::InvalidCommand(m)) if m.contains("protected")),
+        "live Block for floor-protected IP must be rejected, got {res:?}"
+    );
+    // positive control: an ordinary address passes the guard
+    let victim: IpAddr = "203.0.113.9".parse().unwrap();
+    let res = s.enforce(block_cmd(victim, 300)).await;
+    assert!(
+        res.is_ok(),
+        "non-protected Block must pass the guard, got {res:?}"
+    );
+}
+
+/// Round-2 review (glm53flash): the live BlockCidr guard needs its own test —
+/// a prefix covering a protected host must be rejected on the live path too.
+#[tokio::test]
+async fn enforce_rejects_block_cidr_covering_protected() {
+    let store = Arc::new(Store::new(16));
+    store
+        .traffic
+        .ram_limit_mb
+        .store(512, std::sync::atomic::Ordering::Relaxed);
+    let protected: IpAddr = "10.200.0.1".parse().unwrap();
+    let mut s = EnforcementService::new(
+        store,
+        Arc::new(Metrics::new()),
+        Box::new(RecordingApplier::new()),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .with_protected_ips(vec![protected]);
+    let mut cmd = block_cmd("203.0.113.50".parse().unwrap(), 300);
+    cmd.cidr = Some("10.200.0.0/24".parse().unwrap());
+    let res = s.enforce(cmd).await;
+    assert!(
+        matches!(&res, Err(EnforcementError::InvalidCommand(m)) if m.contains("protected")),
+        "live BlockCidr covering a protected host must be rejected, got {res:?}"
+    );
+}
+
 /// F-04: WAL CIDR replay must not restore prefixes covering loopback or the
 /// configured protected set — a 0.0.0.0/8 self-block in the WAL would
 /// otherwise re-cut the control plane on every boot.
