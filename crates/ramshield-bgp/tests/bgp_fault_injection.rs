@@ -7,9 +7,7 @@
 use ramshield_bgp::messages::BgpHeader;
 use ramshield_bgp::{BgpConfig, BgpError, verify_hmac};
 
-/// Verify that a sequence of BGP FSM events produces the expected state transitions.
-/// Simulates a session that establishes, receives a notification (peer error),
-/// and restarts.
+/// Verify that HMAC verification rejects tampered BGP messages.
 #[test]
 fn hmac_rejects_tampered_message() {
     let key = b"peer-shared-secret";

@@ -159,6 +159,10 @@ if [[ -n ${PREV_BIN:-} ]] && [[ -x "$PREV_BIN" ]]; then
         cp "$PREV_BIN" "${PREFIX}/bin/ramshield" || warn "restore copy failed"
         nohup "${PREFIX}/bin/ramshield" --config /etc/ramshield/config.toml >/dev/null 2>&1 &
     else
+        # F-58 (review R1 round 3): cp over a live executable hits ETXTBSY.
+        # Stop the unit first, copy, then start.
+        systemctl stop ramshield.service 2>/dev/null || true
+        sleep 1
         cp "$PREV_BIN" "${PREFIX}/bin/ramshield" || warn "restore copy failed"
         systemctl restart ramshield.service 2>/dev/null || true
     fi
