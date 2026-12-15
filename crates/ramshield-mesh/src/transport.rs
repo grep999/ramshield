@@ -303,6 +303,18 @@ struct RecoveryProof {
     boundary_lsn: u64,
     snapshot_digest: String,
     frame_count: u32,
+    /// Receiver's local durable WAL cursor at recovery completion, when its
+    /// WAL path exposes one (R1/#101). Snapshot-recovery receivers fsync the
+    /// full snapshot instead and legitimately report None. Optional on the
+    /// wire so older peers stay deserializable; the sender requires
+    /// `>= boundary_lsn` whenever it is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receiver_ack_lsn: Option<u64>,
+    /// Tombstone-coverage digest of the receiver's post-merge blocklist
+    /// (R2/#101). Evidence only: sender tombstone state legitimately
+    /// diverges (F-037), so the cursor gate stays on `snapshot_digest`.
+    #[serde(default, skip_serializing_if = "str::is_empty")]
+    tombstone_digest: String,
 }
 
 #[derive(Debug, Clone)]
@@ -426,6 +438,13 @@ impl ReceivedMeshMessage {
                 snapshot_digest,
                 frame_count,
             }) if accepted => {
+                // R1/#101: the receiver's durable WAL cursor (when its WAL
+                // path exposes one) is bound into the proof so the sender can
+                // verify the acknowledgment covers the recovery boundary.
+                // R2/#101: the tombstone-coverage digest is taken from the
+                // receiver's actual post-merge blocklist, not the frame
+                // assembly (which carries no tombstone fields).
+                let receiver_tombstones = self.blocklist.export_snapshot();
                 recovery_proof = complete_recovery(
                     &self.receiver_recovery,
                     self.sender_node_id,
@@ -434,6 +453,8 @@ impl ReceivedMeshMessage {
                     *boundary_lsn,
                     snapshot_digest,
                     *frame_count,
+                    ack_lsn,
+                    &receiver_tombstones,
                 );
                 accepted = recovery_proof.is_some();
             }
@@ -578,6 +599,7 @@ fn record_recovery_frame(
     true
 }
 
+#[allow(clippy::too_many_arguments)] // mirrors the Complete variant's field list
 fn complete_recovery(
     sessions: &Arc<StdMutex<HashMap<u32, RecoveryAssembly>>>,
     sender_node_id: u32,
@@ -586,6 +608,8 @@ fn complete_recovery(
     boundary_lsn: u64,
     snapshot_digest: &str,
     frame_count: u32,
+    receiver_ack_lsn: Option<u64>,
+    receiver_tombstones: &AworsetSnapshot,
 ) -> Option<RecoveryProof> {
     let mut sessions = sessions.lock().unwrap_or_else(|error| error.into_inner());
     let session = sessions.get_mut(&sender_node_id)?;
@@ -619,6 +643,10 @@ fn complete_recovery(
         boundary_lsn,
         snapshot_digest: digest,
         frame_count,
+        receiver_ack_lsn,
+        // ponytail: serde failure here is unreachable for this projection;
+        // empty string = "not attested", which the gate treats as absent.
+        tombstone_digest: canonical_tombstone_digest(receiver_tombstones).unwrap_or_default(),
     };
     session.completed_proof = Some(proof.clone());
     // F57-N3: a completed session's frames no longer count against the global
@@ -1260,9 +1288,17 @@ impl MeshHandle {
                         let proof_matches = match (recovery.as_ref(), proof.as_ref()) {
                             (None, None) => true,
                             (Some(ctx), Some(proof)) => {
+                                // Broadcast path: the expected digest lives in
+                                // the sender's recovery assembly, not in the
+                                // RecoveryContext, so identity + ack_lsn gates
+                                // only here (digest gate is in the completion
+                                // path where the expected digest is known).
                                 proof.generation == ctx.generation
                                     && proof.recovery_id == ctx.recovery_id
                                     && proof.boundary_lsn == ctx.boundary_lsn
+                                    && proof
+                                        .receiver_ack_lsn
+                                        .is_none_or(|lsn| lsn >= ctx.boundary_lsn)
                                     && state.recovery_boundary_lsn == Some(ctx.boundary_lsn)
                                     && state.recovery_id == Some(ctx.recovery_id)
                             }
@@ -1428,28 +1464,41 @@ impl MeshHandle {
                 },
                 changed = shutdown.changed() => { let _ = changed; drop(permit); return (false, None); }
             };
-            let expected = RecoveryProof {
-                generation: ctx.generation,
-                recovery_id: ctx.recovery_id,
-                boundary_lsn: ctx.boundary_lsn,
-                snapshot_digest: digest,
-                frame_count,
-            };
-            if response.recovery_proof.as_ref() != Some(&expected) {
+            // Field-wise proof gate (R1/R2/#101): the identity fields must
+            // match the recovery context, and a WAL-backed receiver must
+            // report a durable cursor at or past the boundary. The tombstone
+            // digest is carried as evidence and is not gated here (F-037).
+            let proof_ok = response.recovery_proof.as_ref().is_some_and(|proof| {
+                recovery_proof_matches(
+                    proof,
+                    ctx.generation,
+                    ctx.recovery_id,
+                    ctx.boundary_lsn,
+                    &digest,
+                    frame_count,
+                )
+            });
+            let confirmed = response.recovery_proof.clone().filter(|_| proof_ok);
+            if !proof_ok {
                 warn!(peer = %peer, generation = ctx.generation, boundary_lsn = ctx.boundary_lsn, "missing/mismatched receiver proof; cursor pinned");
                 drop(permit);
                 return (false, None);
             }
             // The peer confirmed that it durably applied this node's state up
-            // to the recovery boundary, so the local tombstone bookkeeping may
-            // record that acknowledgment.
+            // to the recovery boundary. A WAL-backed receiver reports its
+            // real durable cursor; a snapshot receiver fsynced through the
+            // boundary, so the boundary itself is the attested cursor.
+            let acked_lsn = confirmed
+                .as_ref()
+                .and_then(|proof| proof.receiver_ack_lsn)
+                .unwrap_or(ctx.boundary_lsn);
             if let Some(peer_config) = self.peer_by_address(peer) {
                 self.blocklist
-                    .peer_acknowledged(peer_config.node_id, ctx.boundary_lsn);
+                    .peer_acknowledged(peer_config.node_id, acked_lsn);
             }
             drop(permit);
             debug!(peer = %peer, blocks_count, tombstones_count, frame_count, generation = ctx.generation, boundary_lsn = ctx.boundary_lsn, elapsed_ms = started.elapsed().as_millis() as u64, "receiver-confirmed recovery complete");
-            return (true, Some(expected));
+            return (true, confirmed);
         }
         drop(permit);
         debug!(peer = %peer, blocks_count, tombstones_count, frame_total, is_recovery, elapsed_ms = started.elapsed().as_millis() as u64, "condition-driven snapshot acknowledged");
@@ -2426,6 +2475,29 @@ fn valid_digest(digest: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// R1/#101: field-wise recovery-proof gate shared by the completion and
+/// broadcast paths. A WAL-backed receiver must report a durable cursor at or
+/// past the recovery boundary; snapshot receivers legitimately report None
+/// (their fsync covers the whole boundary). The tombstone digest is evidence
+/// and is deliberately not gated here (F-037 divergence).
+fn recovery_proof_matches(
+    proof: &RecoveryProof,
+    ctx_generation: u64,
+    ctx_recovery_id: uuid::Uuid,
+    ctx_boundary_lsn: u64,
+    expected_digest: &str,
+    expected_frame_count: u32,
+) -> bool {
+    proof.generation == ctx_generation
+        && proof.recovery_id == ctx_recovery_id
+        && proof.boundary_lsn == ctx_boundary_lsn
+        && proof.snapshot_digest == expected_digest
+        && proof.frame_count == expected_frame_count
+        && proof
+            .receiver_ack_lsn
+            .is_none_or(|lsn| lsn >= ctx_boundary_lsn)
+}
+
 fn canonical_snapshot(mut snapshot: AworsetSnapshot) -> Result<AworsetSnapshot, &'static str> {
     snapshot
         .blocks
@@ -2453,6 +2525,30 @@ fn canonical_snapshot_digest(snapshot: &AworsetSnapshot) -> std::io::Result<Stri
     let encoded = serde_json::to_vec(&canonical).map_err(std::io::Error::other)?;
     let mut digest = Sha256::new();
     digest.update(b"ramshield/mesh-recovery-snapshot/v1\0");
+    digest.update((encoded.len() as u64).to_be_bytes());
+    digest.update(encoded);
+    Ok(hex::encode(digest.finalize()))
+}
+
+/// R2/#101: tombstone-coverage digest. The F-037 snapshot digest excludes
+/// tombstone epochs and peer acknowledgments (they are receiver-local), so it
+/// cannot attest that tombstone bookkeeping survived the receiver's merge.
+/// This digest covers the tombstone projection of the receiver's post-merge
+/// snapshot. Evidence only: the cursor gate stays on `snapshot_digest`.
+fn canonical_tombstone_digest(snapshot: &AworsetSnapshot) -> std::io::Result<String> {
+    let projection = AworsetSnapshot {
+        tombstone_epochs: snapshot.tombstone_epochs.clone(),
+        tombstone_peer_epochs: snapshot.tombstone_peer_epochs.clone(),
+        peer_acks: snapshot.peer_acks.clone(),
+        ..AworsetSnapshot::default()
+    };
+    let mut canonical = projection;
+    canonical.tombstone_epochs.sort();
+    canonical.tombstone_peer_epochs.sort();
+    canonical.peer_acks.sort();
+    let encoded = serde_json::to_vec(&canonical).map_err(std::io::Error::other)?;
+    let mut digest = Sha256::new();
+    digest.update(b"ramshield/mesh-recovery-tombstones/v1\0");
     digest.update((encoded.len() as u64).to_be_bytes());
     digest.update(encoded);
     Ok(hex::encode(digest.finalize()))
@@ -4123,6 +4219,8 @@ mod frame_tests {
             boundary_lsn,
             snapshot_digest: snapshot_digest.clone(),
             frame_count: 1,
+            receiver_ack_lsn: None,
+            tombstone_digest: String::new(),
         };
         let sessions = std::sync::Arc::new(std::sync::Mutex::new(HashMap::from([(
             2u32,
@@ -4208,6 +4306,8 @@ mod frame_tests {
             boundary_lsn,
             &digest,
             1,
+            None,
+            &crate::aworset::AworsetSnapshot::default(),
         )
         .expect("well-formed recovery completes");
         let guard = sessions.lock().unwrap_or_else(|error| error.into_inner());
@@ -5174,8 +5274,18 @@ mod f55_security_tests {
             &[]
         ));
         // Complete it: proof produced, frames cleared, budget refunded.
-        let proof = complete_recovery(&sessions, 2, 1, uuid::Uuid::nil(), 10, &digest, 1)
-            .expect("recovery completes");
+        let proof = complete_recovery(
+            &sessions,
+            2,
+            1,
+            uuid::Uuid::nil(),
+            10,
+            &digest,
+            1,
+            None,
+            &crate::aworset::AworsetSnapshot::default(),
+        )
+        .expect("recovery completes");
         {
             let sessions = sessions.lock().unwrap_or_else(|error| error.into_inner());
             let session = sessions.get(&2).expect("session retained");
@@ -5200,9 +5310,99 @@ mod f55_security_tests {
             ),
             "a replayed frame after completion must be acknowledged idempotently"
         );
-        let replayed = complete_recovery(&sessions, 2, 1, uuid::Uuid::nil(), 10, &digest, 1)
-            .expect("completed session replays its proof");
+        let replayed = complete_recovery(
+            &sessions,
+            2,
+            1,
+            uuid::Uuid::nil(),
+            10,
+            &digest,
+            1,
+            None,
+            &crate::aworset::AworsetSnapshot::default(),
+        )
+        .expect("completed session replays its proof");
         assert_eq!(proof, replayed, "the proof must replay unchanged");
+    }
+
+    /// R1/#101: the shared proof gate rejects a WAL receiver whose reported
+    /// durable cursor is below the recovery boundary, and accepts boundary or
+    /// later. Snapshot receivers (None) stay valid.
+    #[test]
+    fn recovery_proof_gate_requires_ack_lsn_at_or_past_boundary() {
+        let proof = |ack_lsn| RecoveryProof {
+            generation: 3,
+            recovery_id: uuid::Uuid::from_u128(11),
+            boundary_lsn: 100,
+            snapshot_digest: "a".repeat(64),
+            frame_count: 2,
+            receiver_ack_lsn: ack_lsn,
+            tombstone_digest: String::new(),
+        };
+        let gate = |p: &RecoveryProof| {
+            super::recovery_proof_matches(p, 3, uuid::Uuid::from_u128(11), 100, &"a".repeat(64), 2)
+        };
+        assert!(
+            gate(&proof(None)),
+            "snapshot receiver (no WAL cursor) is valid"
+        );
+        assert!(gate(&proof(Some(100))), "cursor at the boundary is valid");
+        assert!(gate(&proof(Some(101))), "cursor past the boundary is valid");
+        assert!(
+            !gate(&proof(Some(99))),
+            "stale WAL cursor must not release the recovery cursor"
+        );
+        let mut wrong_gen = proof(Some(100));
+        wrong_gen.generation = 4;
+        assert!(!gate(&wrong_gen), "wrong generation must be rejected");
+        let mut wrong_digest = proof(Some(100));
+        wrong_digest.snapshot_digest = "b".repeat(64);
+        assert!(
+            !gate(&wrong_digest),
+            "wrong snapshot digest must be rejected"
+        );
+    }
+
+    /// R2/#101: the tombstone-coverage digest is deterministic and order-
+    /// independent over the receiver's tombstone projection, and it changes
+    /// when the tombstone bookkeeping changes.
+    #[test]
+    fn canonical_tombstone_digest_is_deterministic_and_sensitive() {
+        let snapshot_with = |epoch: u64| crate::aworset::AworsetSnapshot {
+            tombstone_epochs: vec![(
+                (
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    9,
+                    uuid::Uuid::nil(),
+                ),
+                epoch,
+            )],
+            peer_acks: vec![(2, 1, 5)],
+            ..crate::aworset::AworsetSnapshot::default()
+        };
+        let a = super::canonical_tombstone_digest(&snapshot_with(3)).expect("digest");
+        let b = super::canonical_tombstone_digest(&snapshot_with(3)).expect("digest");
+        assert_eq!(a, b, "same tombstone state must produce the same digest");
+        let c = super::canonical_tombstone_digest(&snapshot_with(4)).expect("digest");
+        assert_ne!(a, c, "a changed tombstone epoch must change the digest");
+        let empty = super::canonical_tombstone_digest(&crate::aworset::AworsetSnapshot::default())
+            .expect("digest");
+        assert_ne!(
+            a, empty,
+            "tombstone state must not digest like the empty projection"
+        );
+        // Order independence: the same entries in reversed order hash equal.
+        let mut reversed = crate::aworset::AworsetSnapshot {
+            tombstone_epochs: snapshot_with(3).tombstone_epochs.clone(),
+            peer_acks: snapshot_with(3).peer_acks.clone(),
+            ..crate::aworset::AworsetSnapshot::default()
+        };
+        reversed.tombstone_epochs.reverse();
+        reversed.peer_acks.reverse();
+        assert_eq!(
+            a,
+            super::canonical_tombstone_digest(&reversed).expect("digest")
+        );
     }
 
     /// Key rotation (issue #99 provisioning/rotation): after the operator
@@ -5538,6 +5738,8 @@ mod f55_security_tests {
                     boundary_lsn: 7,
                     snapshot_digest: "a".repeat(64),
                     frame_count: 1,
+                    receiver_ack_lsn: None,
+                    tombstone_digest: String::new(),
                 };
                 let ts_ms = now_ms();
                 let ack_body = serde_json::to_vec(&(&true, &Some(7u64), &Some(&proof)))
