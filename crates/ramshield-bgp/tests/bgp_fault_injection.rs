@@ -1,7 +1,8 @@
 //! BGP fault injection tests — mirrors mesh_fault_injection.rs pattern.
 //!
-//! Exercises: session crash/restart, HMAC failure handling, FSM flap detection,
-//! and convergence after notification.
+//! Exercises: session crash/restart, HMAC failure handling, and
+//! BgpSession OPEN negotiation/teardown (F-39/40 review: the deleted FSM
+//! tests only covered the unused state machine; these cover the live one).
 
 use ramshield_bgp::messages::BgpHeader;
 use ramshield_bgp::{BgpConfig, BgpError, verify_hmac};
@@ -130,4 +131,37 @@ fn config_from_toml_parses_hmac_key() {
         cfg.experimental_peer_shared_key,
         Some(vec![0xAA, 0xBB, 0xCC, 0xDD])
     );
+}
+
+// F-39/40 (independent review): BgpSession is the live state machine. Cover
+// its OPEN validation and close path so removal of the unused RFC4271 FSM
+// does not leave session establishment untested.
+fn open(asn: u16, version: u8, id: u32, hold: u16) -> ramshield_bgp::messages::BgpOpen {
+    ramshield_bgp::messages::BgpOpen {
+        version, my_asn: asn, hold_time: hold, bgp_id: id,
+        opt_params: vec![],
+    }
+}
+
+#[tokio::test]
+async fn session_open_validates_peer_and_negotiates_hold() {
+    use ramshield_bgp::BgpSession;
+    let mut s = BgpSession::new_with_router_id(65001, 65002, "127.0.0.1".parse().unwrap(), 179, "0.0.0.1".parse().unwrap());
+    assert!(!s.is_connected());
+    assert!(s.validate_open(&open(999, 4, 2, 90)).await.is_err(), "ASN mismatch");
+    assert!(s.validate_open(&open(65002, 5, 2, 90)).await.is_err(), "bad version");
+    assert!(s.validate_open(&open(65002, 4, 0, 90)).await.is_err(), "zero BGP id");
+    assert!(s.validate_open(&open(65002, 4, 2, 1)).await.is_err(), "hold < 3");
+    assert!(s.validate_open(&open(65002, 4, 1, 90)).await.is_err(), "id collision");
+    assert!(s.validate_open(&open(65002, 4, 2, 90)).await.is_ok());
+    s.close().await;
+    assert!(!s.is_connected());
+}
+
+#[tokio::test]
+async fn session_open_zero_hold_disables_keepalive() {
+    use ramshield_bgp::BgpSession;
+    let mut s = BgpSession::new_with_router_id(65001, 65002, "127.0.0.1".parse().unwrap(), 179, "0.0.0.1".parse().unwrap());
+    assert!(s.validate_open(&open(65002, 4, 2, 0)).await.is_ok());
+    assert_eq!(s.negotiated_keepalive(), 0);
 }
