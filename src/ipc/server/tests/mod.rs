@@ -19,10 +19,26 @@ fn sanitize_ttl_clamps_overflow_class() {
 }
 
 #[test]
-fn replay_cap_override_invalid_falls_back_to_256() {
+fn replay_cap_override_absent_defaults_to_256() {
     assert_eq!(parse_replay_cap_override(None), 256);
-    assert_eq!(parse_replay_cap_override(Some("nope".into())), 256);
     assert_eq!(parse_replay_cap_override(Some("512".into())), 512);
+    assert_eq!(parse_replay_cap_override(Some("1048576".into())), 1_048_576);
+}
+
+// F-64: an invalid override previously fell back to the demo cap silently;
+// it must now fail loudly (replay-protection change without an operator
+// decision is not a fallback case). panic = abort, so catch_unwind.
+#[test]
+fn replay_cap_override_invalid_is_fatal() {
+    let result = std::panic::catch_unwind(|| parse_replay_cap_override(Some("nope".into())));
+    assert!(
+        result.is_err(),
+        "invalid override must be fatal, not silent"
+    );
+    let zero = std::panic::catch_unwind(|| parse_replay_cap_override(Some("0".into())));
+    assert!(zero.is_err(), "zero cap must be fatal");
+    let huge = std::panic::catch_unwind(|| parse_replay_cap_override(Some("99999999999".into())));
+    assert!(huge.is_err(), "over-cap value must be fatal");
 }
 
 /// F-16: the GLOBAL replay-marker cap must come from configuration, not a

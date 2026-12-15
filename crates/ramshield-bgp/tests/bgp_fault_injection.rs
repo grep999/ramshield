@@ -3,62 +3,12 @@
 //! Exercises: session crash/restart, HMAC failure handling, FSM flap detection,
 //! and convergence after notification.
 
-use ramshield_bgp::fsm::{BgpEvent, BgpFsm, BgpState};
 use ramshield_bgp::messages::BgpHeader;
 use ramshield_bgp::{BgpConfig, BgpError, verify_hmac};
-use std::net::IpAddr;
 
 /// Verify that a sequence of BGP FSM events produces the expected state transitions.
 /// Simulates a session that establishes, receives a notification (peer error),
 /// and restarts.
-#[test]
-fn fsm_establish_notify_restart_converges() {
-    let peer_ip = IpAddr::from([192, 0, 2, 1]);
-    let mut fsm = BgpFsm::new(65001, 174, peer_ip, 0x0A00_0001);
-
-    // Idle -> Connect -> OpenSent -> OpenConfirm -> Established
-    fsm.process_event(BgpEvent::ManualStart).unwrap();
-    assert_eq!(fsm.state(), BgpState::Connect);
-    fsm.process_event(BgpEvent::TcpConnectionConfirmed).unwrap();
-    assert_eq!(fsm.state(), BgpState::OpenSent);
-    fsm.process_event(BgpEvent::OpenReceived).unwrap();
-    assert_eq!(fsm.state(), BgpState::OpenConfirm);
-    fsm.process_event(BgpEvent::KeepaliveReceived).unwrap();
-    assert_eq!(fsm.state(), BgpState::Established);
-    assert!(fsm.is_established());
-
-    // Peer sends NOTIFICATION → Idle
-    fsm.process_event(BgpEvent::NotificationReceived).unwrap();
-    assert_eq!(fsm.state(), BgpState::Idle);
-    assert!(!fsm.is_established());
-
-    // Restart: Idle -> Connect -> OpenSent -> OpenConfirm -> Established
-    fsm.process_event(BgpEvent::ManualStart).unwrap();
-    fsm.process_event(BgpEvent::TcpConnectionConfirmed).unwrap();
-    fsm.process_event(BgpEvent::OpenReceived).unwrap();
-    fsm.process_event(BgpEvent::KeepaliveReceived).unwrap();
-    assert_eq!(fsm.state(), BgpState::Established);
-    assert!(fsm.is_established(), "session must reconverge after notify");
-}
-
-/// Verify that a hold timer expiry in Established returns to Idle.
-#[test]
-fn hold_timer_expiry_returns_to_idle() {
-    let peer_ip = IpAddr::from([192, 0, 2, 2]);
-    let mut fsm = BgpFsm::new(65001, 174, peer_ip, 0x0A00_0002);
-
-    fsm.process_event(BgpEvent::ManualStart).unwrap();
-    fsm.process_event(BgpEvent::TcpConnectionConfirmed).unwrap();
-    fsm.process_event(BgpEvent::OpenReceived).unwrap();
-    fsm.process_event(BgpEvent::KeepaliveReceived).unwrap();
-    assert!(fsm.is_established());
-
-    fsm.process_event(BgpEvent::HoldTimerExpired).unwrap();
-    assert_eq!(fsm.state(), BgpState::Idle);
-    assert!(!fsm.is_established());
-}
-
-/// Verify HMAC verification rejects tampered messages.
 #[test]
 fn hmac_rejects_tampered_message() {
     let key = b"peer-shared-secret";

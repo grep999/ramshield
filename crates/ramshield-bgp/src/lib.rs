@@ -11,7 +11,6 @@
 pub mod attributes;
 pub mod config;
 pub mod flowspec;
-pub mod fsm;
 pub mod intel;
 pub mod messages;
 pub mod rtbh;
@@ -20,7 +19,6 @@ pub mod session;
 pub use attributes::PathAttr;
 pub use config::BgpConfig;
 pub use flowspec::{FlowComponent, FlowSpecNLRI};
-pub use fsm::{BgpFsm, BgpState, TransitionAction};
 pub use messages::{BgpMessage, BgpMsgType};
 pub use rtbh::{RtbhCommunity, announce_rtbh};
 pub use session::BgpSession;
@@ -125,3 +123,9 @@ mod tests {
         ));
     }
 }
+
+// F-39: the RFC 4271 FSM (src/fsm.rs) was removed: BgpSession drives its own
+// connection state handling and nothing outside tests referenced the FSM, so
+// it was dead code whose tests proved nothing about production. If session
+// state ever needs the formal machine, re-introduce it WIRED into
+// BgpSession, not alongside it.

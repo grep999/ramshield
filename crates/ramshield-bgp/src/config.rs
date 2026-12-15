@@ -104,21 +104,6 @@ impl BgpConfig {
                 "keepalive_time must be 0 when hold_time is 0 (RFC 4271)".into(),
             ));
         }
-        if self.connect_retry_time == 0 {
-            return Err(BgpError::Session(
-                "connect_retry_time must be non-zero".into(),
-            ));
-        }
-        if self.schmitt_engage_secs == 0 {
-            return Err(BgpError::Session(
-                "schmitt_engage_secs must be non-zero".into(),
-            ));
-        }
-        if self.schmitt_disengage_secs <= self.schmitt_engage_secs {
-            return Err(BgpError::Session(
-                "schmitt_disengage_secs must exceed schmitt_engage_secs".into(),
-            ));
-        }
         // RFC 4271 §4.2: the BGP Identifier is the identity of this local
         // speaker, not a value that can be synthesized from its peer or ASN.
         // It must be explicitly configured for both eBGP and iBGP.

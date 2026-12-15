@@ -336,14 +336,21 @@ async fn api_set_config(
         // On loopback (dev), allow missing Origin/Referer for curl/operator convenience
         if header.is_none() {
             // Check if this is a non-loopback bind by looking for non-localhost host
+            // F-62: Host always carries a port for these binds
+            // ("127.0.0.1:9999"); compare host:port against the loopback
+            // set with the port stripped, else the dev fail-open branch is
+            // unreachable and every Origin-less POST is 403.
             let is_non_loopback = host
                 .as_ref()
                 .map(|h| {
-                    !h.eq_ignore_ascii_case("localhost")
-                        && !h.eq_ignore_ascii_case("127.0.0.1")
-                        && !h.starts_with("[::1]")
-                        && !h.starts_with("fe80:")
+                    let bare = h.split(':').next().unwrap_or(h);
+                    let bare = bare.trim_start_matches('[').trim_end_matches(']');
+                    bare.eq_ignore_ascii_case("localhost")
+                        || bare.eq_ignore_ascii_case("127.0.0.1")
+                        || bare.eq_ignore_ascii_case("::1")
+                        || bare.starts_with("fe80")
                 })
+                .map(|is_loopback| !is_loopback)
                 .unwrap_or(false);
             if is_non_loopback {
                 return true; // fail-closed: treat as cross-origin
@@ -441,8 +448,10 @@ async fn api_set_config(
         // within an admin's authority, but it must not be silent: the
         // unauthenticated local mutator surface reopens for the lifetime of
         // the process.
-        if v.require_auth_for_mutations
-            && !state.engine.config.load().ipc.require_auth_for_mutations
+        // F-60: polarity fix — warn when the patch DISABLES the gate
+        // (new=false while current=true), not when it enables it.
+        if !v.require_auth_for_mutations
+            && state.engine.config.load().ipc.require_auth_for_mutations
         {
             warn!(
                 "config patch disables ipc.require_auth_for_mutations — the unauthenticated \
@@ -485,8 +494,9 @@ async fn api_set_config(
         }
     }
     if let Some(v) = patch.dashboard {
-        if v.require_auth_for_config
-            && !state.engine.config.load().dashboard.require_auth_for_config
+        // F-60: same polarity fix as the ipc gate above.
+        if !v.require_auth_for_config
+            && state.engine.config.load().dashboard.require_auth_for_config
         {
             warn!(
                 "config patch disables dashboard.require_auth_for_config — the unauthenticated \
@@ -555,7 +565,12 @@ async fn api_stream(
                 "rejected_total": snapshot.events_rejected,
                 "frames_rejected_total": snapshot.frames_rejected_total,
                 "shed_total": snapshot.events_shed,
-                "active_connections": 0,
+                // F-61: live gauge from Metrics (previously hardcoded 0).
+                "active_connections": state
+                    .engine
+                    .metrics
+                    .ipc_active_connections
+                    .load(std::sync::atomic::Ordering::Relaxed),
                 "ring_depth": snapshot.channel_depth,
                 "ring_capacity": state.engine.channel_capacity()
             },

@@ -45,15 +45,23 @@ pub fn get_system_usage() -> (f32, usize, usize) {
         let cpu_usage = sys.global_cpu_usage();
         // sysinfo 0.30+: total_memory() returns bytes (was KB before).
         let total_memory_mb = (sys.total_memory() / (1024 * 1024)) as usize;
-        let rss_mb = sys
-            .process(
-                sysinfo::get_current_pid()
-                    .ok()
-                    .unwrap_or(sysinfo::Pid::from(0)),
-            )
-            .map(|p| p.memory() / (1024 * 1024))
-            .unwrap_or(0) as usize;
-        (cpu_usage, total_memory_mb, rss_mb)
+        // F-77: pid-lookup failure must not masquerade as "0 MB RSS" —
+        // surface the failure so operators don't read a dead-looking
+        // memory graph while the daemon is healthy.
+        let rss_mb = match sysinfo::get_current_pid() {
+            Ok(pid) => sys
+                .process(pid)
+                .map(|p| p.memory() / (1024 * 1024))
+                .unwrap_or_else(|| {
+                    eprintln!("ramshield-metrics: process entry for current pid vanished; reporting rss_mb=0");
+                    0u64
+                }),
+            Err(error) => {
+                eprintln!("ramshield-metrics: cannot resolve current pid ({error}); reporting rss_mb=0");
+                0u64
+            }
+        };
+        (cpu_usage, total_memory_mb, rss_mb as usize)
     });
     *cache = Some((std::time::Instant::now(), fresh.0, fresh.1, fresh.2));
     fresh

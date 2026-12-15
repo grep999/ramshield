@@ -52,7 +52,11 @@ fn xdp_apply_failures_counter_is_exported() {
 fn block_log_evicts_at_configured_cap() {
     let m = Metrics::with_block_log(5);
     for i in 0..12 {
-        m.record_block(&format!("10.0.0.{i}"), "high_rps", "detection");
+        m.record_block_ip(
+            &std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, i)),
+            "high_rps",
+            "detection",
+        );
     }
     let log = m.block_log.lock().unwrap();
     assert_eq!(log.len(), 5, "ring must evict oldest beyond cap");
@@ -65,7 +69,11 @@ fn block_log_evicts_at_configured_cap() {
 fn block_log_cap_floor_is_one() {
     // zero/nonsense config must not produce a zero-capacity deadlock ring
     let m = Metrics::with_block_log(0);
-    m.record_block("10.0.0.1", "high_rps", "detection");
+    m.record_block_ip(
+        &std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        "high_rps",
+        "detection",
+    );
     assert_eq!(m.block_log.lock().unwrap().len(), 1);
 }
 

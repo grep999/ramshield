@@ -824,7 +824,13 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
             "detection workers failed to start; refusing ready state",
         ));
     }
-    *engine.detection.lock().unwrap_or_else(|e| e.into_inner()) = Some(detection.clone());
+    // F-36: use set_detection so the documented capacity-invariant guard
+    // actually runs — the direct field assignment bypassed it, making the
+    // fail-closed boot check dead code.
+    engine.set_detection(detection.clone()).map_err(|e| {
+        engine.shutdown.store(true, Ordering::Release);
+        std::io::Error::other(format!("detection capacity invariant failed: {e}"))
+    })?;
 
     // F-05: discovery subsystem. Off unless `[discovery].enabled = true` (the
     // default and the production baseline). Fail closed like native ingest:

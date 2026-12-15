@@ -23,15 +23,30 @@ impl Metrics {
     /// bumps. A 2s poll with no new blocks costs one Arc clone instead of
     /// ~3k String clones + a serde pass. Worst case a poll is one record stale.
     pub fn get_block_log_json(&self) -> Arc<str> {
-        self.seq_cached_json(&self.block_seq, &self.blocks_json_cache, || {
-            serde_json::to_string(&self.get_block_log()).unwrap_or_default()
-        })
+        // F-74: a render error must not be cached as a valid snapshot for
+        // this seq — serve the empty document uncached so the next poll
+        // retries instead of serving "" until the next write.
+        match serde_json::to_string(&self.get_block_log()) {
+            Ok(text) => {
+                self.seq_cached_json(&self.block_seq, &self.blocks_json_cache, || text.clone())
+            }
+            // ponytail: metrics crate has no logging dep; the uncached
+            // empty response is self-evident in the dashboard and retried
+            // on the next poll. Add a counter if render failures ever
+            // occur in practice.
+            Err(_) => Arc::from("[]"),
+        }
     }
 
     pub fn get_batch_history_json(&self) -> Arc<str> {
-        self.seq_cached_json(&self.batch_seq, &self.batches_json_cache, || {
-            serde_json::to_string(&self.get_batch_history()).unwrap_or_default()
-        })
+        match serde_json::to_string(&self.get_batch_history()) {
+            Ok(text) => {
+                self.seq_cached_json(&self.batch_seq, &self.batches_json_cache, || text.clone())
+            }
+            // See the block-log branch: failure is served uncached, not
+            // cached as a valid snapshot.
+            Err(_) => Arc::from("[]"),
+        }
     }
 
     pub(crate) fn seq_cached_json(

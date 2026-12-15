@@ -505,6 +505,21 @@ fn handle_get_ip_stats(req: Request, ctx: &RequestContext<'_>) -> Response {
                     first_seen_s: rec.first_seen_ns / 1_000_000_000,
                     last_seen_s: rec.last_seen_ns / 1_000_000_000,
                 })
+            } else if store.is_blocked_by_cidr(&ip_addr).is_some() {
+                // F-38: a CIDR-covered address is actively blocked at the
+                // dataplane even without a per-IP record; reporting
+                // "not_tracked" here contradicted handle_check_ip on the
+                // same port.
+                Response::IpDetail(crate::ipc::IpDetail {
+                    ip,
+                    count: 0,
+                    ewma_rps: 0.0,
+                    threat: 0.0,
+                    state: "blocked_by_cidr".into(),
+                    bytes_in: 0,
+                    first_seen_s: 0,
+                    last_seen_s: 0,
+                })
             } else {
                 Response::IpDetail(crate::ipc::IpDetail {
                     ip,

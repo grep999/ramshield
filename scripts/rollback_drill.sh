@@ -91,6 +91,13 @@ curl -fsSL "${url}.sha256" -o "${tmpdir}/ramshield.tar.gz.sha256" || die "Checks
 (cd "${tmpdir}" && sha256sum -c ramshield.tar.gz.sha256) || die "Checksum mismatch"
 
 info "Installing..."
+# F-58 (review R1): capture the PREVIOUS binary BEFORE the new one replaces
+# it — resolving it after install reads the NEW binary and "restore" would
+# copy a file onto itself.
+PREV_BIN=""
+if command -v ramshield >/dev/null 2>&1; then
+    PREV_BIN="$(readlink -f "$(command -v ramshield)")" || PREV_BIN=""
+fi
 tar -xzf "${tmpdir}/ramshield.tar.gz" -C "${tmpdir}"
 sudo install -m 755 "${tmpdir}/ramshield" "${PREFIX}/bin/ramshield" || \
     install -m 755 "${tmpdir}/ramshield" "${PREFIX}/bin/ramshield"
@@ -138,9 +145,14 @@ while (( SECONDS < deadline )); do
 done
 # F-58: a failed health poll must not leave the host down — the previous
 # binary is still on disk, so restore it and report the drill as failed.
-if [[ -n ${MANUAL_PID:-} ]] && [[ -n ${PREV_BIN:-} ]] && [[ -x "$PREV_BIN" ]]; then
+# F-58 (review R1): restore only makes sense when the drill actually
+# replaced a binary, and it must stop the (restarted) process first —
+# copying over a live executable hits ETXTBSY.
+if [[ -n ${PREV_BIN:-} ]] && [[ -x "$PREV_BIN" ]]; then
     warn "restoring previous binary $PREV_BIN"
-    cp "$PREV_BIN" "$(command -v ramshield)" 2>/dev/null || true
-    nohup ramshield --config /etc/ramshield/config.toml >/dev/null 2>&1 &
+    pkill -x ramshield 2>/dev/null || true
+    sleep 1
+    cp "$PREV_BIN" "${PREFIX}/bin/ramshield" || warn "restore copy failed"
+    nohup "${PREFIX}/bin/ramshield" --config /etc/ramshield/config.toml >/dev/null 2>&1 &
 fi
 die "Healthz never returned ok within ${POLL_TIMEOUT}s"

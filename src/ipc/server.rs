@@ -33,7 +33,19 @@ use handlers::process_request;
 
 /// Demo-only replay cap override. Invalid input preserves the fixed 256 cap.
 fn parse_replay_cap_override(value: Option<String>) -> usize {
-    value.and_then(|v| v.parse::<usize>().ok()).unwrap_or(256)
+    match value {
+        None => 256,
+        Some(v) => match v.parse::<usize>() {
+            // F-64: a typo'd or zero override previously fell back to the
+            // demo cap silently, contradicting the config crate's rule that
+            // invalid typed overrides are fatal. A wrong replay ceiling is a
+            // replay-protection change, so refuse to start.
+            Ok(cap) if (1..=(1 << 20)).contains(&cap) => cap,
+            other => panic!(
+                "RAMSHIELD_REPLAY_PER_KEY_CAP invalid (got {other:?}); must be an integer in 1..=1048576"
+            ),
+        },
+    }
 }
 
 /// F-16: global replay-marker ceiling. Config-driven (`[ipc] replay_global_cap`),
@@ -204,6 +216,8 @@ impl IpcServer {
         info!("IPC replay per-key cap: {}", per_key_cap);
         let global_cap = replay_global_cap(&config.load());
         info!("IPC replay global cap: {}", global_cap);
+        // F-61: capture the shared gauge BEFORE `engine` moves into Self.
+        let active_connections = Arc::clone(&engine.metrics.ipc_active_connections);
 
         Ok(Self {
             listener,
@@ -220,7 +234,9 @@ impl IpcServer {
             connection_idle_timeout_ms,
             max_line_length,
             total_connections: Arc::new(AtomicU64::new(0)),
-            active_connections: Arc::new(AtomicU64::new(0)),
+            // F-61: shared Metrics gauge — the dashboard SSE stream reports
+            // live IPC connection counts instead of a hardcoded 0.
+            active_connections,
             rejected_connections: Arc::new(AtomicU64::new(0)),
             dropped_events: Arc::new(AtomicU64::new(0)),
             // Bounded memory, and long enough to cover the clock-skew window

@@ -4,7 +4,6 @@ use ramshield_bgp::attributes::{PathAttr, PathAttrType, communities, encode_comm
 use ramshield_bgp::flowspec::{
     FlowComponent, FlowComponentType, FlowOperator, FlowPair, FlowSpecNLRI,
 };
-use ramshield_bgp::fsm::{BgpEvent, BgpFsm, BgpState, TransitionAction};
 use ramshield_bgp::messages::{BgpHeader, BgpMsgType};
 use ramshield_bgp::rtbh::{announce_rtbh, verify_rtbh_communities};
 
@@ -312,68 +311,6 @@ fn test_flowspec_udp_reflection() {
     assert_eq!(nflri.components[2].pairs[1].value, vec![0u8, 123]);
     // encode() must succeed (no duplicate component type)
     let _ = nflri.encode().unwrap();
-}
-
-#[test]
-fn test_bgp_fsm_transitions() {
-    let peer_ip = std::net::IpAddr::from([198, 51, 100, 1]);
-    let mut fsm = BgpFsm::new(65001, 174, peer_ip, 0x0A0B0C0D);
-    assert_eq!(fsm.state(), BgpState::Idle);
-    assert!(!fsm.is_established());
-
-    // Manual start -> Connect
-    fsm.process_event(BgpEvent::ManualStart).unwrap();
-    assert_eq!(fsm.state(), BgpState::Connect);
-
-    // TCP connected -> OpenSent
-    fsm.process_event(BgpEvent::TcpConnectionConfirmed).unwrap();
-    assert_eq!(fsm.state(), BgpState::OpenSent);
-
-    // Open received -> OpenConfirm
-    fsm.process_event(BgpEvent::OpenReceived).unwrap();
-    assert_eq!(fsm.state(), BgpState::OpenConfirm);
-
-    // Keepalive received -> Established
-    fsm.process_event(BgpEvent::KeepaliveReceived).unwrap();
-    assert_eq!(fsm.state(), BgpState::Established);
-    assert!(fsm.is_established());
-
-    // Manual stop -> Idle
-    fsm.process_event(BgpEvent::ManualStop).unwrap();
-    assert_eq!(fsm.state(), BgpState::Idle);
-    assert!(!fsm.is_established());
-
-    // Hold timer expired in Established -> Idle
-    fsm.process_event(BgpEvent::ManualStart).unwrap();
-    fsm.process_event(BgpEvent::TcpConnectionConfirmed).unwrap();
-    fsm.process_event(BgpEvent::OpenReceived).unwrap();
-    fsm.process_event(BgpEvent::KeepaliveReceived).unwrap();
-    assert!(fsm.is_established());
-    fsm.process_event(BgpEvent::HoldTimerExpired).unwrap();
-    assert_eq!(fsm.state(), BgpState::Idle);
-}
-
-#[test]
-fn test_bgp_fsm_active_and_hold_notification() {
-    let peer_ip = std::net::IpAddr::from([198, 51, 100, 1]);
-    let mut fsm = BgpFsm::new(65001, 174, peer_ip, 0x0A0B0C0D);
-
-    // Idle -> Connect; a retry timeout initiates another TCP attempt
-    // while remaining in Connect (RFC 4271 §8.2.2).
-    fsm.process_event(BgpEvent::ManualStart).unwrap();
-    fsm.process_event(BgpEvent::ConnectRetryTimerExpired)
-        .unwrap();
-    assert_eq!(fsm.state(), BgpState::Connect);
-
-    // Exercise the Active-side confirmation path independently.
-    fsm.attrs.state = BgpState::Active;
-    fsm.process_event(BgpEvent::TcpConnectionConfirmed).unwrap();
-    assert_eq!(fsm.state(), BgpState::OpenSent);
-
-    // Hold expiry before OPEN is confirmed must send NOTIFICATION(4,0).
-    let actions = fsm.process_event(BgpEvent::HoldTimerExpired).unwrap();
-    assert_eq!(fsm.state(), BgpState::Idle);
-    assert!(actions.contains(&TransitionAction::SendNotification(4, 0)));
 }
 
 #[test]

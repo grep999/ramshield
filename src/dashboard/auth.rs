@@ -132,6 +132,10 @@ fn sanitize_html(input: &str) -> String {
 /// reclaimed lazily on access; the sweep is only to bound the map size.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
+/// F-70: monotonic anchor for the session sweep throttle. Instant has no
+/// epoch; a process-start anchor keeps all callers on one comparable scale.
+static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 impl AuthState {
     // ponytail: too_many_arguments suppressed intentionally — builder pattern
     // adds ceremony without clarity for a constructor called once at startup.
@@ -278,7 +282,15 @@ impl AuthState {
             return;
         }
 
-        let victim = self.failures.iter().next().map(|entry| *entry.key());
+        // F-73: evict the OLDEST window, not an arbitrary DashMap shard
+        // entry. iter().next() handed a flood of fresh sources a live
+        // lockout victim at random, weakening the CWE-307 protection under
+        // distributed brute force. Bounded memory stays (B-8).
+        let victim = self
+            .failures
+            .iter()
+            .min_by_key(|entry| entry.value().first_fail)
+            .map(|entry| *entry.key());
         if self.failures.len() >= max_tracked
             && let Some(victim) = victim
         {
@@ -373,15 +385,17 @@ impl AuthState {
         // (memory bound only). Expiry itself is enforced exactly below via a
         // per-token TTL check — a throttled sweep alone would let an expired
         // session authenticate for up to SWEEP_INTERVAL past its TTL.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        // F-70: throttle on the MONOTONIC clock (Instant anchored at first
+        // use). The wall-clock version went negative on an NTP step
+        // backwards, stalling the O(n) sweep until wall time caught up and
+        // letting the map grow past its cap.
+        let anchor = *PROCESS_START.get_or_init(std::time::Instant::now);
+        let now_mono_ms = anchor.elapsed().as_millis() as i64;
         let last = self.last_sweep.load(std::sync::atomic::Ordering::Relaxed);
-        if now - last >= SWEEP_INTERVAL.as_secs() as i64 {
+        if now_mono_ms - last >= SWEEP_INTERVAL.as_millis() as i64 {
             self.sessions.retain(|_, t| t.elapsed() < self.ttl);
             self.last_sweep
-                .store(now, std::sync::atomic::Ordering::Relaxed);
+                .store(now_mono_ms, std::sync::atomic::Ordering::Relaxed);
         }
         self.sessions
             .get(token)

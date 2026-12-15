@@ -118,6 +118,10 @@ impl Intent {
 
     /// Full decision fingerprint: action fields, score, confidence and
     /// entropy must all match the intent that was authorized.
+    // F-19: the float equality here is deliberate fingerprint comparison —
+    // the intent must be bit-identical to the authorized decision, so an
+    // epsilon would WEAKEN the binding rather than fix a comparison bug.
+    #[allow(clippy::float_cmp)]
     pub fn matches(&self, decision: &Decision) -> bool {
         match (&self.action, &decision.action) {
             (a, Some(b)) => {
