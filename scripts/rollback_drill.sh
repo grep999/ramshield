@@ -19,6 +19,7 @@ POLL_TIMEOUT=30
 
 info()  { echo "[*] $*"; }
 error() { echo "[!] $*" >&2; }
+warn()  { error "$*"; }
 die()   { error "$*"; exit 1; }
 
 usage() {
@@ -48,7 +49,11 @@ done
 # Resolve previous version if not given
 if [[ -z "$VERSION" ]]; then
     info "Discovering previous release tag..."
-    if ! VERSION=$(git -C "$(dirname "$0")/.." describe --tags --abbrev=0 2>/dev/null); then
+    # F-58: `git describe --tags --abbrev=0` returns the MOST RECENT tag —
+    # the currently deployed version — so the primary path reinstalled the
+    # same release and "verified" nothing. Pin N-1 explicitly: the tag
+    # before HEAD's latest.
+    if ! VERSION=$(git -C "$(dirname "$0")/.." describe --tags --abbrev=0 "HEAD^" 2>/dev/null); then
         # Fallback: fetch from GitHub API
         VERSION=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases" \
             | grep -o '"tag_name": "v[^"]*"' | head -2 | tail -1 | cut -d'"' -f4)
@@ -104,11 +109,18 @@ if systemctl is-active --quiet ramshield.service 2>/dev/null; then
     systemctl restart ramshield.service
 elif pgrep -x ramshield >/dev/null; then
     info "Restarting manual process..."
+    # F-58: use the SYSTEM config path (the systemd unit runs /etc/...); the
+    # script default CONFIG_DIR (~/.config) silently booted a different
+    # configuration. And if health never returns, restore the previous
+    # binary instead of leaving the host down.
     pkill -x ramshield || true
-    nohup ramshield --config "${CONFIG_DIR}/config.toml" >/dev/null 2>&1 &
+    PREV_BIN="$(readlink -f "$(command -v ramshield)")"
+    nohup ramshield --config /etc/ramshield/config.toml >/dev/null 2>&1 &
+    MANUAL_PID=$!
 else
     info "No running daemon detected; starting fresh..."
-    nohup ramshield --config "${CONFIG_DIR}/config.toml" >/dev/null 2>&1 &
+    nohup ramshield --config /etc/ramshield/config.toml >/dev/null 2>&1 &
+    MANUAL_PID=$!
 fi
 
 # Poll healthz
@@ -124,4 +136,11 @@ while (( SECONDS < deadline )); do
     fi
     sleep 1
 done
+# F-58: a failed health poll must not leave the host down — the previous
+# binary is still on disk, so restore it and report the drill as failed.
+if [[ -n ${MANUAL_PID:-} ]] && [[ -n ${PREV_BIN:-} ]] && [[ -x "$PREV_BIN" ]]; then
+    warn "restoring previous binary $PREV_BIN"
+    cp "$PREV_BIN" "$(command -v ramshield)" 2>/dev/null || true
+    nohup ramshield --config /etc/ramshield/config.toml >/dev/null 2>&1 &
+fi
 die "Healthz never returned ok within ${POLL_TIMEOUT}s"

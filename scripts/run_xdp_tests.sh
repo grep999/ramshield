@@ -16,7 +16,7 @@ echo " RamShield XDP Comprehensive Test Suite"
 echo "═══════════════════════════════════════════"
 echo ""
 echo "[Phase 1] Wire-contract unit tests (lib.rs)"
-cargo test -p ramshield-xdp --features elf -- --list --nocapture | grep -c "test " || true
+cargo test -p ramshield-xdp -- --list --nocapture | grep -c "test " || true
 
 echo ""
 
@@ -32,5 +32,5 @@ else
     # Use sudoers NOPASSWD path
     echo "[Executing root-gated tests...]"
     exec sudo -E env PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH" RUSTUP_HOME="$HOME/.rustup" \
-        "$HOME/.cargo/bin/cargo" test -p ramshield-xdp --features elf -- --ignored ddos_ --test-threads=1
+        "$HOME/.cargo/bin/cargo" test -p ramshield-xdp -- --ignored ddos_ --test-threads=1
 fi

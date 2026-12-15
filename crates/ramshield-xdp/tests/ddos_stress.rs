@@ -1,7 +1,10 @@
-//! DDoS stress tests — proves RamShield XDP survives peak attack load.
+//! Map-capacity stress tests. These exercise userspace BPF-map CRUD at
+//! load (insert/evict/reconcile bounds) — they do NOT attach the XDP
+//! program or observe packet drops; dataplane behavior is covered by the
+//! netns smoke gate (ci xdp_netns_gate).
 //! All tests require root. Run with:
 //!   sudo env PATH="$HOME/.cargo/bin:$PATH" RUSTUP_HOME="$HOME/.rustup" \
-//!     "$HOME/.cargo/bin/cargo" test -p ramshield-xdp --features elf \
+//!     "$HOME/.cargo/bin/cargo" test -p ramshield-xdp \
 //!     -- --ignored ddos_ --test-threads=1
 
 #![allow(unsafe_code, unsafe_op_in_unsafe_fn)] // test-only raw BPF syscall wrappers, root-gated

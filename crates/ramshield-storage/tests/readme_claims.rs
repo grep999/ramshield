@@ -86,7 +86,7 @@ fn the_readme_dependency_list_is_the_crate_dependency_list() {
     let claimed = listed_names(&readme, "**Dependencies:**");
     assert_eq!(
         claimed, actual,
-        "the README's dependency list does not match crates/ramshield-types/Cargo.toml"
+        "the README's dependency list does not match crates/ramshield-storage/Cargo.toml"
     );
 }
 
@@ -131,7 +131,7 @@ fn the_readme_read_by_list_is_the_actual_dependent_list() {
     let claimed = listed_names(&readme, "**Read by:**");
     assert_eq!(
         claimed, actual,
-        "the README's \"read by\" list does not match the crates that depend on ramshield-types"
+        "the README's \"read by\" list does not match the crates that depend on ramshield-storage"
     );
 }
 

@@ -30,11 +30,19 @@ userspace and stateful handshake validation in the kernel. The nftables ruleset
 also bounds per-source and global concurrent/new-connection rates to resist
 Slowloris and TLS-handshake CPU exhaustion.
 
-## 3. L7/WAF boundary
+## 3. L7 boundary (WAF parser removed)
 
-The bounded WAF parser accepts HTTP/1.0 and HTTP/1.1 request bytes supplied by
-a trusted L7 telemetry producer. It parses the request line, headers,
-Content-Length, and body before deterministic inspections for:
+UPDATE (2026-12-15): the bounded WAF parser (`src/engine/waf.rs`) was removed
+from master (b581cbda, dead code — 0 callers). RamShield currently performs
+NO L7 request inspection; L7 telemetry is hashed metadata only
+(`L7Metadata.host_hash`/`route_hash`). Any future L7 inspection must be
+re-introduced with its own bounded-parser review. The historical F52-F54
+parser fixes in `docs/development/OPEN_FINDINGS.md` refer to the removed
+file.
+
+Historical description of the removed component: it accepted HTTP/1.0 and
+HTTP/1.1 request bytes supplied by a trusted L7 telemetry producer and
+inspected the request line, headers, Content-Length, and body for:
 
 - SQL injection
 - XSS
@@ -71,6 +79,7 @@ ExaBGP remains the BGP state machine and credential boundary.
 - XDP remains a projection plus first-line dataplane, never the durable state.
 - Native observation has a bounded event budget.
 - Kernel maps have fixed maximum cardinality.
-- WAF parsing is bounded and deterministic.
+- L7 telemetry is bounded hashed metadata; the WAF parser was removed
+  (b581cbda) and no request-body inspection exists today.
 - BGP integration cannot execute arbitrary shell commands.
 - Public IPC requires HMAC credentials and a TLS/mTLS boundary.

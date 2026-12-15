@@ -40,7 +40,7 @@ esac
 # Fetch latest release info from GitHub API (no VERSION pin required)
 REPO="grep999/ramshield"
 API="https://api.github.com/repos/$REPO/releases/latest"
-LATEST=$(curl -fsSL --retry 5 -H "Accept: application/vnd.github.v3+json" "$API" | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'].lstrip('v'))" 2>/dev/null || echo "0.7.0")
+LATEST=$(curl -fsSL --retry 5 -H "Accept: application/vnd.github.v3+json" "$API" | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'].lstrip('v'))") || die "failed to query latest release; set VERSION=x.y.z to pin explicitly (F-27: no silent fallback to a stale hardcoded version)"
 VERSION="${VERSION:-$LATEST}"
 
 if [ -z "$VERSION" ] || [ "$VERSION" = "null" ]; then
@@ -61,18 +61,22 @@ if [ "$DRY_RUN" = "1" ]; then
   exit 0
 fi
 
-curl -fsSL --retry 5 --proto '=https' "$BASE/$BINARY" -o "/tmp/$BINARY" || die "failed to download binary"
+# F-55: mktemp + trap BEFORE any download so a failure cannot leave
+# root-owned debris in world-writable /tmp, and artifacts never land on
+# predictable, symlink-preplantable paths.
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+curl -fsSL --retry 5 --proto '=https' "$BASE/$BINARY" -o "$TMP/$BINARY" || die "failed to download binary"
 # F-INV-015 / OPS-004: verify the archive against its published checksum before
 # extracting or installing. The release workflow emits a per-artifact .sha256;
 # without this an attacker-controlled or corrupted archive installs unchecked.
-curl -fsSL --retry 5 --proto '=https' "$BASE/$BINARY.sha256" -o "/tmp/$BINARY.sha256" \
+curl -fsSL --retry 5 --proto '=https' "$BASE/$BINARY.sha256" -o "$TMP/$BINARY.sha256" \
   || die "failed to download checksum for $BINARY"
-# .sha256 names the archive as $BINARY; verify in /tmp where both live.
-(cd /tmp && sha256sum -c "$BINARY.sha256") || die "artifact checksum verification failed"
+# .sha256 names the archive as $BINARY; verify where both live.
+(cd "$TMP" && sha256sum -c "$BINARY.sha256") || die "artifact checksum verification failed"
 
 # Extract and install
-TMP=$(mktemp -d); trap 'rm -rf "$TMP" /tmp/"$BINARY" /tmp/"$BINARY.sha256"' EXIT
-tar -xzf "/tmp/$BINARY" -C "$TMP"
+tar -xzf "$TMP/$BINARY" -C "$TMP"
 BIN="$TMP/ramshield"
 [ -x "$BIN" ] || die "downloaded binary not executable"
 
@@ -83,6 +87,12 @@ mkdir -p "$PREFIX/bin"
 install -m 0755 "$BIN" "$PREFIX/bin/ramshield.new"
 "$PREFIX/bin/ramshield.new" --version >/dev/null || die "staged binary failed --version"
 mv -f "$PREFIX/bin/ramshield.new" "$PREFIX/bin/ramshield"
+
+# F-26: CONFIG_DIR/STATE_DIR must exist before the config install step;
+# under set -u an unbound variable aborted mid-install with the binary
+# already in place (binary installed, no config, no unit).
+CONFIG_DIR="${CONFIG_DIR:-/etc/ramshield}"
+STATE_DIR="${STATE_DIR:-/var/lib/ramshield}"
 
 # Safe-mode config (no XDP, userspace only). Under curl|bash there is no
 # checkout: fetch config-min.toml from the release tag instead (A2).
@@ -148,7 +158,8 @@ install -d -o ramshield -g ramshield -m 0750 "$STATE_DIR"
 install -d -o ramshield -g ramshield -m 0750 "$STATE_DIR/wal" "$STATE_DIR/snapshots"
 
 # Set up firewall-friendly iptables rules (optional, best-effort)
-iptables -A INPUT -p tcp --dport 7890 -j ACCEPT 2>/dev/null || true
+# F-56: owner comment so uninstall.sh can match and remove exactly this rule.
+iptables -A INPUT -p tcp --dport 7890 -m comment --comment "ramshield-installer" -j ACCEPT 2>/dev/null || true
 
 log "installed v$VERSION (safe mode: userspace, no XDP)"
 log "config: $CONFIG_DIR/config.toml"

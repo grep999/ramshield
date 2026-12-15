@@ -54,10 +54,18 @@ if [[ ! -f "$CONFIG_DIR/config.toml" ]]; then
   # Config integrity: HTTPS transport only. The baseline config is a separate
   # release asset — it is NOT covered by the archive's checksum/Sigstore check,
   # so transport encryption is the only guarantee for this file.
-  curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "$BASE/config.baseline.toml" -o "$CONFIG_DIR/config.toml"
+  curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "$BASE/config.baseline.toml" -o "$CONFIG_DIR/config.toml.partial"
   IPC_KEY="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
   [[ "$IPC_KEY" =~ ^[0-9a-f]{64}$ ]] || die 'failed to generate IPC authentication key'
-  sed -i "s/k1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/k1:$IPC_KEY/" "$CONFIG_DIR/config.toml"
+  sed -i "s/k1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/k1:$IPC_KEY/" "$CONFIG_DIR/config.toml.partial" \
+    || die 'failed to substitute IPC key'
+  # F-52: verify the dev credential was actually replaced (sed matching
+  # nothing exits 0 and would ship the tracked key to a real deployment).
+  grep -q "k1:$IPC_KEY" "$CONFIG_DIR/config.toml.partial" \
+    || die 'IPC key substitution did not match the baseline credential'
+  grep -q "k1:0123456789abcdef" "$CONFIG_DIR/config.toml.partial" \
+    && die 'tracked development IPC credential still present after substitution'
+  mv -f "$CONFIG_DIR/config.toml.partial" "$CONFIG_DIR/config.toml"
   # Persistent WAL directory for user installs: never /tmp.
   sed -i "s|dir = \"/tmp/ramshield-wal\"|dir = \"${STATE_DIR}/wal\"|" "$CONFIG_DIR/config.toml"
 elif grep -q 'dir = "/tmp/ramshield-wal"' "$CONFIG_DIR/config.toml" 2>/dev/null; then
@@ -86,5 +94,7 @@ log "  - No systemd service auto-start"
 log "  - Cannot bind XDP interfaces without CAP_NET_ADMIN"
 log "  - Rate limited by userspace, not kernel LruHashMap"
 log "  - Manual process management required"
-log "To use XDP/eBPF, re-run as root: sudo $0 --version ${VERSION}"
+# F-57: $0 is install-user.sh; a sudo re-run would install into /root's
+# user paths, not the system install XDP requires. Point at the real one.
+log "To use XDP/eBPF, install the system package as root: sudo scripts/install.sh --version ${VERSION}"
 log "log file: $LOG"
