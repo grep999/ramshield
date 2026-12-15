@@ -1717,7 +1717,7 @@ fn recovery_snapshot_tail_unblock_cidr_equivalence() {
 
     let mut seed = HashMap::new();
     seed.insert(net, None);
-    let (seeded, final_set) = replay_wal_cidrs_seeded(&wal, boundary.lsn, seed).unwrap();
+    let (seeded, final_set) = replay_wal_cidrs_seeded(&wal, boundary.lsn, seed, &[]).unwrap();
     let full = ramshield_enforcement::replay_wal_cidrs_from(&wal, 0).unwrap();
 
     assert!(

@@ -674,19 +674,23 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
                             .collect::<std::collections::HashMap<_, _>>()
                     })
                     .unwrap_or_default();
-                let (restored_cidrs, final_cidrs) =
-                    match replay_wal_cidrs_seeded(&wal, min_lsn, cidr_seed) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            tracing::error!("WAL CIDR replay: {}", e);
-                            if hard_wal {
-                                return Err(std::io::Error::other(format!(
-                                    "WAL CIDR replay failed (allow_volatile_fallback=false): {e}"
-                                )));
-                            }
-                            (vec![], std::collections::HashSet::new())
+                let (restored_cidrs, final_cidrs) = match replay_wal_cidrs_seeded(
+                    &wal,
+                    min_lsn,
+                    cidr_seed,
+                    &cfg_snapshot.engine.protected_ips,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::error!("WAL CIDR replay: {}", e);
+                        if hard_wal {
+                            return Err(std::io::Error::other(format!(
+                                "WAL CIDR replay failed (allow_volatile_fallback=false): {e}"
+                            )));
                         }
-                    };
+                        (vec![], std::collections::HashSet::new())
+                    }
+                };
                 if snapshot_used {
                     let snapshot_cidrs = snapshot_seed
                         .as_ref()
