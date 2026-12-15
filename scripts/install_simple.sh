@@ -86,6 +86,11 @@ mkdir -p "$PREFIX/bin"
 # atomically into place.
 install -m 0755 "$BIN" "$PREFIX/bin/ramshield.new"
 "$PREFIX/bin/ramshield.new" --version >/dev/null || die "staged binary failed --version"
+# F-27 (3-reviewer gate): the installed binary version must match the
+# resolved release — a stale artifact with a valid checksum must not
+# install silently.
+INSTALLED="$("$PREFIX/bin/ramshield.new" --version 2>/dev/null | grep -o '[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*' | head -1)"
+[ "$INSTALLED" = "$VERSION" ] || die "installed version '$INSTALLED' does not match requested '$VERSION'"
 mv -f "$PREFIX/bin/ramshield.new" "$PREFIX/bin/ramshield"
 
 # F-26: CONFIG_DIR/STATE_DIR must exist before the config install step;
