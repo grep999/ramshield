@@ -95,7 +95,12 @@ info "Installing..."
 # this exact path, so a restore from it copies the NEW binary onto itself.
 # Copy the old binary's CONTENT into tmpdir before installing.
 PREV_BIN=""
-if command -v ramshield >/dev/null 2>&1; then
+# F-58 (R1 round 5): back up the install TARGET's current content, not
+# whatever `ramshield` PATH resolves to (diverges under PREFIX override).
+src="${PREFIX}/bin/ramshield"
+if [[ -x $src ]]; then
+    cp "$src" "${tmpdir}/ramshield.prev" 2>/dev/null && PREV_BIN="${tmpdir}/ramshield.prev"
+elif command -v ramshield >/dev/null 2>&1; then
     cp "$(command -v ramshield)" "${tmpdir}/ramshield.prev" 2>/dev/null \
         && PREV_BIN="${tmpdir}/ramshield.prev"
 fi
@@ -156,14 +161,18 @@ if [[ -n ${PREV_BIN:-} ]] && [[ -x "$PREV_BIN" ]]; then
     if [[ -n ${MANUAL_PID:-} ]]; then
         pkill -x ramshield 2>/dev/null || true
         sleep 1
-        cp "$PREV_BIN" "${PREFIX}/bin/ramshield" || warn "restore copy failed"
+        cp "$PREV_BIN" "${PREFIX}/bin/ramshield" 2>/dev/null \
+            || sudo -n cp "$PREV_BIN" "${PREFIX}/bin/ramshield" 2>/dev/null \
+            || warn "restore copy failed"
         nohup "${PREFIX}/bin/ramshield" --config /etc/ramshield/config.toml >/dev/null 2>&1 &
     else
         # F-58 (review R1 round 3): cp over a live executable hits ETXTBSY.
         # Stop the unit first, copy, then start.
         systemctl stop ramshield.service 2>/dev/null || true
         sleep 1
-        cp "$PREV_BIN" "${PREFIX}/bin/ramshield" || warn "restore copy failed"
+        cp "$PREV_BIN" "${PREFIX}/bin/ramshield" 2>/dev/null \
+            || sudo -n cp "$PREV_BIN" "${PREFIX}/bin/ramshield" 2>/dev/null \
+            || warn "restore copy failed"
         systemctl restart ramshield.service 2>/dev/null || true
     fi
 fi
