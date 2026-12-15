@@ -273,14 +273,9 @@ impl DetectionEngine {
                 "ip promoted to store: gate passed"
             );
 
-            // Allow clippy::collapsible_if: collapsing would need edition 2024 let-chain
-            // syntax which this codebase uses (edition = "2024"), but clippy's
-            // lint detection varies by toolchain version.
-            #[allow(clippy::collapsible_if)]
-            if threat > 0.5 {
-                if let Some(samples) = threat_sample.as_mut() {
-                    samples.push((ip, threat));
-                }
+            // Collapsed let-chain (edition 2024): threat > 0.5 && let Some(samples) = ...
+            if threat > 0.5 && let Some(samples) = threat_sample.as_mut() {
+                samples.push((ip, threat));
             }
 
             if should_block {
