@@ -91,12 +91,13 @@ curl -fsSL "${url}.sha256" -o "${tmpdir}/ramshield.tar.gz.sha256" || die "Checks
 (cd "${tmpdir}" && sha256sum -c ramshield.tar.gz.sha256) || die "Checksum mismatch"
 
 info "Installing..."
-# F-58 (review R1): capture the PREVIOUS binary BEFORE the new one replaces
-# it — resolving it after install reads the NEW binary and "restore" would
-# copy a file onto itself.
+# F-58 (R1 round 4): a resolved PATH is not a backup — install(1) overwrites
+# this exact path, so a restore from it copies the NEW binary onto itself.
+# Copy the old binary's CONTENT into tmpdir before installing.
 PREV_BIN=""
 if command -v ramshield >/dev/null 2>&1; then
-    PREV_BIN="$(readlink -f "$(command -v ramshield)")" || PREV_BIN=""
+    cp "$(command -v ramshield)" "${tmpdir}/ramshield.prev" 2>/dev/null \
+        && PREV_BIN="${tmpdir}/ramshield.prev"
 fi
 tar -xzf "${tmpdir}/ramshield.tar.gz" -C "${tmpdir}"
 sudo install -m 755 "${tmpdir}/ramshield" "${PREFIX}/bin/ramshield" || \
@@ -121,7 +122,6 @@ elif pgrep -x ramshield >/dev/null; then
     # configuration. And if health never returns, restore the previous
     # binary instead of leaving the host down.
     pkill -x ramshield || true
-    PREV_BIN="$(readlink -f "$(command -v ramshield)")"
     nohup ramshield --config /etc/ramshield/config.toml >/dev/null 2>&1 &
     MANUAL_PID=$!
 else
