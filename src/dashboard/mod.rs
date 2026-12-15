@@ -440,8 +440,18 @@ async fn api_set_config(
     if let Some(v) = patch.engine {
         cfg.engine = v;
     }
-    if let Some(v) = patch.detection {
-        cfg.detection = v;
+    // F-37: bloom_bits / batch_channel_capacity are read once at construction;
+    // a live patch would be accepted, shown in ConfigView, and have no effect.
+    // Reject it like the dashboard section instead of lying to the operator.
+    if patch.detection.is_some() {
+        warn!("config patch rejected: detection fields require a restart");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ConfigResponse {
+                ok: false,
+                config: ConfigView::from_config(&state.engine.config.load()),
+            }),
+        );
     }
     if let Some(v) = patch.ipc {
         // A session-gated admin can relax the IPC mutation gate. That is

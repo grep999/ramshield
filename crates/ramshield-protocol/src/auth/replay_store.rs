@@ -109,14 +109,23 @@ impl ReplayStore {
             return Err("replay");
         }
 
-        // O(1) per-key count lookup instead of scanning the full queue.
-        let own_key_count = g.key_counts.get(&key.key_id_hash).copied().unwrap_or(0);
-        if g.map.len() >= self.cap || own_key_count >= self.per_key_cap {
-            return Err("capacity");
+        // F-30: an expired marker still has a stale entry in `order`. Without
+        // removing it first, the drain pops both copies and deletes the LIVE
+        // map entry when the older one reaches the front; the later stale copy
+        // then never drains, permanently wedging capacity for this key.
+        let expired_reattempt = g.map.contains_key(&key);
+        if expired_reattempt {
+            g.order.retain(|k| k != &key);
+        } else {
+            // O(1) per-key count lookup instead of scanning the full queue.
+            let own_key_count = g.key_counts.get(&key.key_id_hash).copied().unwrap_or(0);
+            if g.map.len() >= self.cap || own_key_count >= self.per_key_cap {
+                return Err("capacity");
+            }
+            *g.key_counts.entry(key.key_id_hash).or_default() += 1;
         }
 
         g.map.insert(key.clone(), now);
-        *g.key_counts.entry(key.key_id_hash).or_default() += 1;
         g.order.push_back(key);
         Ok(())
     }
@@ -133,7 +142,9 @@ impl ReplayStore {
 
 impl Default for ReplayStore {
     fn default() -> Self {
-        Self::new(10, Duration::from_secs(1))
+        // F-29: 1s ttl with MAX_CLOCK_SKEW_MS = 10s left a 9s replay window.
+        // Keep the marker live across the full accepted skew window.
+        Self::new(10, Duration::from_secs(30))
     }
 }
 
@@ -141,6 +152,41 @@ impl Default for ReplayStore {
 mod tests {
     use super::*;
     use std::thread;
+
+    // F-29: Default must outlive the 10s accept clock-skew window.
+    #[test]
+    fn default_ttl_covers_clock_skew() {
+        assert!(
+            ReplayStore::default().ttl >= Duration::from_secs(20),
+            "Default replay TTL must exceed 2x MAX_CLOCK_SKEW_MS"
+        );
+    }
+
+    // F-30: expired re-record must not leave duplicate order entries —
+    // draining the stale front copy would delete the fresh map marker and
+    // permanently wedge the FIFO.
+    #[test]
+    fn expired_nonce_rerecord_does_not_wedge_drain() {
+        let s = ReplayStore::with_per_key_cap(8, 4, Duration::from_secs(30));
+        s.check_and_record("k", &[1; 32]).unwrap();
+        {
+            let mut g = s.inner.lock().unwrap();
+            for ts in g.map.values_mut() {
+                *ts = Instant::now() - Duration::from_secs(60);
+            }
+        }
+        assert!(s.check_and_record("k", &[1; 32]).is_ok());
+        assert_eq!(s.len(), 1, "re-record must replace, not duplicate");
+        {
+            let mut g = s.inner.lock().unwrap();
+            for ts in g.map.values_mut() {
+                *ts = Instant::now() - Duration::from_secs(60);
+            }
+        }
+        assert!(s.check_and_record("k", &[1; 32]).is_ok());
+        assert!(s.check_and_record("k", &[2; 32]).is_ok());
+        assert!(s.check_and_record("k", &[3; 32]).is_ok());
+    }
 
     #[test]
     fn per_key_limit_rejects_new_nonce_without_evicting_live_markers() {

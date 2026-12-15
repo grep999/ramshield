@@ -477,8 +477,14 @@ fn netns_attached_dataplane_assertion() {
         Ok(b) if !b.is_empty() => b,
         _ => panic!("set RAMSHIELD_NETNS_BINARY to run the netns dataplane gate"),
     };
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/xdp_netns_smoke.sh");
-    assert!(std::path::Path::new(script).exists(), "netns gate script missing");
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/xdp_netns_smoke.sh"
+    );
+    assert!(
+        std::path::Path::new(script).exists(),
+        "netns gate script missing"
+    );
     let out = std::process::Command::new("sudo")
         .args(["bash", script, &bin])
         .output()

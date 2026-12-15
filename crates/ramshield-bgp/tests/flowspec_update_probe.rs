@@ -37,6 +37,8 @@ async fn flowspec_update_uses_zero_nh_len_and_length_tuple() {
         .unwrap();
     let msg = &buf[..n];
 
+    // F-48: BGP header is 19 bytes — a partial write should not index off-end.
+    assert!(n >= 19, "BGP UPDATE read too short ({n} < 19 bytes)",);
     let hdr_len = u16::from_be_bytes([msg[16], msg[17]]) as usize;
     assert_eq!(hdr_len, n, "UPDATE header length matches bytes on wire");
 

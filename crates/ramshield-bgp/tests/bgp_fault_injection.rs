@@ -138,7 +138,10 @@ fn config_from_toml_parses_hmac_key() {
 // does not leave session establishment untested.
 fn open(asn: u16, version: u8, id: u32, hold: u16) -> ramshield_bgp::messages::BgpOpen {
     ramshield_bgp::messages::BgpOpen {
-        version, my_asn: asn, hold_time: hold, bgp_id: id,
+        version,
+        my_asn: asn,
+        hold_time: hold,
+        bgp_id: id,
         opt_params: vec![],
     }
 }
@@ -146,13 +149,34 @@ fn open(asn: u16, version: u8, id: u32, hold: u16) -> ramshield_bgp::messages::B
 #[tokio::test]
 async fn session_open_validates_peer_and_negotiates_hold() {
     use ramshield_bgp::BgpSession;
-    let mut s = BgpSession::new_with_router_id(65001, 65002, "127.0.0.1".parse().unwrap(), 179, "0.0.0.1".parse().unwrap());
+    let mut s = BgpSession::new_with_router_id(
+        65001,
+        65002,
+        "127.0.0.1".parse().unwrap(),
+        179,
+        "0.0.0.1".parse().unwrap(),
+    );
     assert!(!s.is_connected());
-    assert!(s.validate_open(&open(999, 4, 2, 90)).await.is_err(), "ASN mismatch");
-    assert!(s.validate_open(&open(65002, 5, 2, 90)).await.is_err(), "bad version");
-    assert!(s.validate_open(&open(65002, 4, 0, 90)).await.is_err(), "zero BGP id");
-    assert!(s.validate_open(&open(65002, 4, 2, 1)).await.is_err(), "hold < 3");
-    assert!(s.validate_open(&open(65002, 4, 1, 90)).await.is_err(), "id collision");
+    assert!(
+        s.validate_open(&open(999, 4, 2, 90)).await.is_err(),
+        "ASN mismatch"
+    );
+    assert!(
+        s.validate_open(&open(65002, 5, 2, 90)).await.is_err(),
+        "bad version"
+    );
+    assert!(
+        s.validate_open(&open(65002, 4, 0, 90)).await.is_err(),
+        "zero BGP id"
+    );
+    assert!(
+        s.validate_open(&open(65002, 4, 2, 1)).await.is_err(),
+        "hold < 3"
+    );
+    assert!(
+        s.validate_open(&open(65002, 4, 1, 90)).await.is_err(),
+        "id collision"
+    );
     assert!(s.validate_open(&open(65002, 4, 2, 90)).await.is_ok());
     s.close().await;
     assert!(!s.is_connected());
@@ -161,7 +185,13 @@ async fn session_open_validates_peer_and_negotiates_hold() {
 #[tokio::test]
 async fn session_open_zero_hold_disables_keepalive() {
     use ramshield_bgp::BgpSession;
-    let mut s = BgpSession::new_with_router_id(65001, 65002, "127.0.0.1".parse().unwrap(), 179, "0.0.0.1".parse().unwrap());
+    let mut s = BgpSession::new_with_router_id(
+        65001,
+        65002,
+        "127.0.0.1".parse().unwrap(),
+        179,
+        "0.0.0.1".parse().unwrap(),
+    );
     assert!(s.validate_open(&open(65002, 4, 2, 0)).await.is_ok());
     assert_eq!(s.negotiated_keepalive(), 0);
 }
