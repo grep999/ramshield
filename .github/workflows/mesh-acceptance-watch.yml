@@ -4,6 +4,12 @@ name: Mesh Acceptance Watch
 # or enables mesh. Each lane runs independently so one failure does not cancel
 # the remaining diagnostics.
 on:
+  workflow_dispatch:
+    inputs:
+      pinned_sha:
+        description: Exact commit SHA to freeze (empty = github.sha)
+        required: false
+        type: string
   push:
     branches: [audit-branch, 'mesh/**', 'automation/mesh-acceptance-watch-**']
     paths:
@@ -66,7 +72,7 @@ jobs:
           # Schedule runs measure the shipped branch (master). Pointing this at
           # audit-branch made the nightly red perpetually, since master is what
           # actually ships.
-          ref: ${{ github.event_name == 'schedule' && 'master' || github.sha }}
+          ref: ${{ github.event_name == 'schedule' && 'master' || inputs.pinned_sha || github.sha }}
           persist-credentials: false
       - name: Verify and publish candidate identity
         id: candidate
@@ -74,7 +80,7 @@ jobs:
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
-          if [[ "$GITHUB_EVENT_NAME" != "schedule" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" != "schedule" && "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]]; then
             test "$sha" = "$GITHUB_SHA"
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
