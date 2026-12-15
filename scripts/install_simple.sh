@@ -12,10 +12,13 @@ die()  { printf '\033[0;31m[ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
 # --dry-run: verify argument/platform/version resolution and print the plan
 # without touching the system. Used by the clean-room CI gate and by
 # operators checking pipe-mode works before installing.
-DRY_RUN=0
+DRY_RUN="${DRY_RUN:-0}"
 for a in "$@"; do
   case "$a" in
     --dry-run) DRY_RUN=1 ;;
+    --help|-h)
+      printf 'usage: install_simple.sh [--dry-run] [VERSION=x.y.z] [PREFIX=...]\n'
+      exit 0 ;;
   esac
 done
 
@@ -74,6 +77,23 @@ curl -fsSL --retry 5 --proto '=https' "$BASE/$BINARY.sha256" -o "$TMP/$BINARY.sh
   || die "failed to download checksum for $BINARY"
 # .sha256 names the archive as $BINARY; verify where both live.
 (cd "$TMP" && sha256sum -c "$BINARY.sha256") || die "artifact checksum verification failed"
+
+# F-27: sha256 alone does not authenticate the artifact — the checksum file
+# comes from the same origin. Verify the Sigstore signature like install.sh
+# (cosign verify-blob with the release workflow's certificate identity).
+curl -fsSL --retry 5 --proto '=https' "$BASE/$BINARY.sig" -o "$TMP/$BINARY.sig" \
+  || die "failed to download signature for $BINARY"
+curl -fsSL --retry 5 --proto '=https' "$BASE/$BINARY.pem" -o "$TMP/$BINARY.pem" \
+  || die "failed to download signing certificate for $BINARY"
+COSIGN_BIN="${COSIGN_BIN:-cosign}"
+command -v "$COSIGN_BIN" >/dev/null 2>&1 \
+  || die "cosign not found; install cosign or set COSIGN_BIN (F-27: unsigned installs are refused)"
+"$COSIGN_BIN" verify-blob \
+  --signature "$TMP/$BINARY.sig" \
+  --certificate "$TMP/$BINARY.pem" \
+  --certificate-identity-regexp '^https://github.com/grep999/ramshield/.github/workflows/release.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  "$TMP/$BINARY" >/dev/null || die "Sigstore artifact verification failed"
 
 # Extract and install
 tar -xzf "$TMP/$BINARY" -C "$TMP"

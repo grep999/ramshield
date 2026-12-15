@@ -153,11 +153,11 @@ mod tests {
     use super::*;
     use std::thread;
 
-    // F-29: Default must outlive the 10s accept clock-skew window.
+    // F-29: Default must outlive the accept clock-skew window (2x margin).
     #[test]
     fn default_ttl_covers_clock_skew() {
         assert!(
-            ReplayStore::default().ttl >= Duration::from_secs(20),
+            ReplayStore::default().ttl >= Duration::from_millis(2 * crate::auth::MAX_CLOCK_SKEW_MS),
             "Default replay TTL must exceed 2x MAX_CLOCK_SKEW_MS"
         );
     }

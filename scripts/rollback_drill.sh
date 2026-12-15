@@ -150,9 +150,17 @@ done
 # copying over a live executable hits ETXTBSY.
 if [[ -n ${PREV_BIN:-} ]] && [[ -x "$PREV_BIN" ]]; then
     warn "restoring previous binary $PREV_BIN"
-    pkill -x ramshield 2>/dev/null || true
-    sleep 1
-    cp "$PREV_BIN" "${PREFIX}/bin/ramshield" || warn "restore copy failed"
-    nohup "${PREFIX}/bin/ramshield" --config /etc/ramshield/config.toml >/dev/null 2>&1 &
+    # F-58 (review R1): only kill what this drill started (manual path). Under
+    # systemd the unit owns the process — restore the file and let the unit
+    # restart it, never pkill from underneath systemd.
+    if [[ -n ${MANUAL_PID:-} ]]; then
+        pkill -x ramshield 2>/dev/null || true
+        sleep 1
+        cp "$PREV_BIN" "${PREFIX}/bin/ramshield" || warn "restore copy failed"
+        nohup "${PREFIX}/bin/ramshield" --config /etc/ramshield/config.toml >/dev/null 2>&1 &
+    else
+        cp "$PREV_BIN" "${PREFIX}/bin/ramshield" || warn "restore copy failed"
+        systemctl restart ramshield.service 2>/dev/null || true
+    fi
 fi
 die "Healthz never returned ok within ${POLL_TIMEOUT}s"
