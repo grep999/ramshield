@@ -159,7 +159,9 @@ if [[ -n ${PREV_BIN:-} ]] && [[ -x "$PREV_BIN" ]]; then
     # systemd the unit owns the process — restore the file and let the unit
     # restart it, never pkill from underneath systemd.
     if [[ -n ${MANUAL_PID:-} ]]; then
-        pkill -x ramshield 2>/dev/null || true
+        # F-58 (R2 round 6): kill only the process this drill restarted, not
+        # every ramshield on the host (pkill -x is overbroad).
+        kill "$MANUAL_PID" 2>/dev/null || true
         sleep 1
         cp "$PREV_BIN" "${PREFIX}/bin/ramshield" 2>/dev/null \
             || sudo -n cp "$PREV_BIN" "${PREFIX}/bin/ramshield" 2>/dev/null \
