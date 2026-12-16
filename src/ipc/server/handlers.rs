@@ -177,13 +177,15 @@ fn handle_discovery_summary(ctx: &RequestContext<'_>) -> Response {
     }
 }
 
-struct RequestContext<'a> {
-    engine: &'a Arc<Engine>,
-    event_tx: &'a Sender<ConnectionEvent>,
-    store: &'a Store,
-    enforcement_tx: &'a mpsc::Sender<EnforceCommand>,
-    dropped_events: &'a Arc<AtomicU64>,
-    actor: String,
+// `pub(crate)` fields: the server tests drive the real handler with a
+// saturated queue, so they must construct the context honestly.
+pub(crate) struct RequestContext<'a> {
+    pub(crate) engine: &'a Arc<Engine>,
+    pub(crate) event_tx: &'a Sender<ConnectionEvent>,
+    pub(crate) store: &'a Store,
+    pub(crate) enforcement_tx: &'a mpsc::Sender<EnforceCommand>,
+    pub(crate) dropped_events: &'a Arc<AtomicU64>,
+    pub(crate) actor: String,
 }
 
 /// A handler received a request variant meant for another handler.
@@ -251,7 +253,7 @@ fn handle_check_ip(req: Request, ctx: &RequestContext<'_>) -> Response {
     }
 }
 
-fn handle_block_ip(req: Request, ctx: &RequestContext<'_>) -> Response {
+pub(crate) fn handle_block_ip(req: Request, ctx: &RequestContext<'_>) -> Response {
     let RequestContext {
         engine,
         enforcement_tx,

@@ -561,7 +561,7 @@ async fn api_stream(
         // F-10 Part A: the replay-cliff metric rides inside the mesh module
         // object so the shipped page reads one shape. Computed before the
         // json! literal (statements are not allowed inside it).
-        let mut mesh_payload = modules
+        let mesh_payload = modules
             .iter()
             .find(|m| m.label == "Mesh")
             .map(|m| m.detail.clone())
@@ -981,9 +981,59 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), 100_000)
             .await
             .unwrap();
+
+        // Chat-audit batch 0: this test used to assert one field. Now it pins
+        // (a) the wire schema — every operator-facing key must be present, a
+        // renamed/missing field is a dashboard break, and (b) fresh-engine
+        // invariants, not smoke.
+        let raw: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        for key in [
+            "ts_ms",
+            "uptime_secs",
+            "ips_tracked",
+            "blocked_total",
+            "ram_bytes",
+            "ram_limit_mb",
+            "ram_pct",
+            "ipc_requests",
+            "events_ingested",
+            "events_rejected",
+            "channel_depth",
+            "is_healthy",
+            "health_reason",
+            "protection_state",
+            "xdp_active",
+            "wal_lsn",
+        ] {
+            assert!(raw.get(key).is_some(), "snapshot must expose {key}");
+        }
+
         let json: DashboardSnapshot = serde_json::from_slice(&body).unwrap();
-        // Uptime can be 0 for a freshly created engine with cached snapshot
-        assert!(json.events_ingested == 0);
+        // Uptime can be 0 for a freshly created engine with cached snapshot —
+        // that fact stays, but it is no longer the only thing checked.
+        assert_eq!(json.events_ingested, 0, "fresh engine has ingested nothing");
+        assert_eq!(json.blocked_total, 0, "fresh engine has blocked nothing");
+        assert_eq!(json.ips_tracked, 0, "fresh engine tracks no ips");
+        assert_eq!(json.wal_lsn, 0, "no WAL is configured for this engine");
+        assert!(
+            !json.xdp_active,
+            "a test engine attaches no XDP program; claiming active would be a lie"
+        );
+        assert!(
+            (0.0..=100.0).contains(&json.ram_pct),
+            "ram_pct is a percentage, got {}",
+            json.ram_pct
+        );
+        assert!(
+            json.ram_limit_mb > 0 || json.ram_pct == 0.0,
+            "an unset memory limit must not invent a percentage: limit={} pct={}",
+            json.ram_limit_mb,
+            json.ram_pct
+        );
+        assert!(
+            !json.health_reason.is_empty(),
+            "health_reason must always be human-readable, never empty"
+        );
     }
 
     #[tokio::test]
