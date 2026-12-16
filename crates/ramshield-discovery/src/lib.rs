@@ -1902,7 +1902,19 @@ mod tests {
             ..DiscoveryConfig::default()
         };
         let res = Discovery::open(&path, config);
-        assert!(res.is_err(), "wrong schema should be rejected");
+        // Pin the kind: InvalidData with the mismatch message — the same
+        // InvalidData also fires for corrupt JSON, so the message separates
+        // schema-mismatch from parse failure.
+        match res {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                assert!(
+                    e.to_string().contains("schema/configuration mismatch"),
+                    "wrong schema must report the mismatch, got {e}"
+                );
+            }
+            Err(e) => panic!("wrong schema should be InvalidData mismatch, got {e}"),
+            Ok(_) => panic!("wrong schema should be rejected, but open() succeeded"),
+        }
     }
 
     #[test]
