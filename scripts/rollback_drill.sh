@@ -163,19 +163,31 @@ if [[ -n ${PREV_BIN:-} ]] && [[ -x "$PREV_BIN" ]]; then
         # every ramshield on the host (pkill -x is overbroad).
         kill "$MANUAL_PID" 2>/dev/null || true
         sleep 1
+        RESTORE_OK=1
         cp "$PREV_BIN" "${PREFIX}/bin/ramshield" 2>/dev/null \
             || sudo -n cp "$PREV_BIN" "${PREFIX}/bin/ramshield" 2>/dev/null \
-            || warn "restore copy failed"
-        nohup "${PREFIX}/bin/ramshield" --config /etc/ramshield/config.toml >/dev/null 2>&1 &
+            || RESTORE_OK=0
+        if [[ $RESTORE_OK -eq 1 ]]; then
+            nohup "${PREFIX}/bin/ramshield" --config /etc/ramshield/config.toml >/dev/null 2>&1 &
+        else
+            # chat batch 2/3: do not boot the binary restore failed to replace —
+            # that is the failing new build; surface the failure instead.
+            warn "restore copy failed; previous binary NOT restarted"
+        fi
     else
         # F-58 (review R1 round 3): cp over a live executable hits ETXTBSY.
         # Stop the unit first, copy, then start.
         systemctl stop ramshield.service 2>/dev/null || true
         sleep 1
+        RESTORE_OK=1
         cp "$PREV_BIN" "${PREFIX}/bin/ramshield" 2>/dev/null \
             || sudo -n cp "$PREV_BIN" "${PREFIX}/bin/ramshield" 2>/dev/null \
-            || warn "restore copy failed"
-        systemctl restart ramshield.service 2>/dev/null || true
+            || RESTORE_OK=0
+        if [[ $RESTORE_OK -eq 1 ]]; then
+            systemctl restart ramshield.service 2>/dev/null || true
+        else
+            warn "restore copy failed; unit left stopped for operator"
+        fi
     fi
 fi
 die "Healthz never returned ok within ${POLL_TIMEOUT}s"
