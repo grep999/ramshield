@@ -6,9 +6,9 @@
 use ramshield_discovery::{
     CardinalityEstimate, CardinalityEstimator, CollectorHealth, CountMetric, CountMoments,
     DistributionAssessment, IngestConfig, IngestionEngine, MetricAssessment, MetricProfileStore,
-    ObservationQuality, RecordOutcome, ServiceId, TrafficDirection, WindowKey, WindowLedger,
-    WindowObservation, WindowState, assess_cardinality_anomaly, assess_metric_distribution,
-    calibrate_threshold,
+    ObservationQuality, RecordOutcome, ServiceId, TrafficDirection, WindowError, WindowKey,
+    WindowLedger, WindowObservation, WindowState, assess_cardinality_anomaly,
+    assess_metric_distribution, calibrate_threshold,
 };
 use ramshield_types::ConnectionEvent;
 use std::net::{IpAddr, Ipv4Addr};
@@ -284,7 +284,20 @@ fn corrupted_snapshot_is_rejected() {
     let path = dir.path().join("corrupt.json");
     std::fs::write(&path, b"not valid json at all").unwrap();
     let result = WindowLedger::reopen(&path, 100);
-    assert!(result.is_err(), "corrupted snapshot must fail closed");
+    // Pin the kind: corrupt JSON must be a parse failure (Io), not a
+    // variant that a future refactor could repurpose for something else.
+    match result {
+        Err(WindowError::Io(msg)) => {
+            // serde's message mentions the actual parse error, not a generic
+            // string — pins that the bytes were really attempted.
+            assert!(
+                msg.contains("expected") || msg.contains("json") || msg.contains("invalid"),
+                "corrupt JSON must surface the parse error, got {msg:?}"
+            );
+        }
+        Err(e) => panic!("corrupted snapshot must be Err(Io(_)), got {e:?}"),
+        Ok(_) => panic!("corrupted snapshot must fail closed, but reopen() succeeded"),
+    }
 }
 
 // ── Baseline poisoning ─────────────────────────────────────────────────
