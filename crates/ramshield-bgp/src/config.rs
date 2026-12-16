@@ -104,6 +104,26 @@ impl BgpConfig {
                 "keepalive_time must be 0 when hold_time is 0 (RFC 4271)".into(),
             ));
         }
+        // Chat-audit batch 6 (real finding): these three were never checked —
+        // the old test masked the gap because its base config was itself
+        // invalid (router_id 0), so every row failed on router-id alone.
+        if self.connect_retry_time == 0 {
+            return Err(BgpError::Session(
+                "connect_retry_time must be non-zero (a zero timer hammers the peer)".into(),
+            ));
+        }
+        if self.schmitt_engage_secs == 0 {
+            return Err(BgpError::Session(
+                "schmitt_engage_secs must be non-zero".into(),
+            ));
+        }
+        // Hysteresis: disengage happens after a LONGER quiet period than
+        // engage (default 5/15). Disengage < engage would flap the trigger.
+        if self.schmitt_disengage_secs < self.schmitt_engage_secs {
+            return Err(BgpError::Session(
+                "schmitt_disengage_secs must be >= schmitt_engage_secs (hysteresis)".into(),
+            ));
+        }
         // RFC 4271 §4.2: the BGP Identifier is the identity of this local
         // speaker, not a value that can be synthesized from its peer or ASN.
         // It must be explicitly configured for both eBGP and iBGP.
@@ -193,14 +213,25 @@ mod tests {
 
     #[test]
     fn validate_rejects_invalid_configs() {
-        let base = BgpConfig::default();
-        let cases: Vec<(&str, BgpConfig)> = vec![
+        // Chat-audit batch 6: the base must be VALID, so each row fails for
+        // its own reason — the old base (router_id 0) let every row pass on
+        // the router-id check and masked three missing validations.
+        let base = BgpConfig {
+            router_id: 0xC000_0201,
+            ..BgpConfig::default()
+        };
+        assert!(
+            base.validate().is_ok(),
+            "the table's base config must itself be valid"
+        );
+        let cases: Vec<(&str, BgpConfig, &str)> = vec![
             (
                 "zero local ASN",
                 BgpConfig {
                     local_asn: 0,
                     ..base.clone()
                 },
+                "ASN 0 is reserved",
             ),
             (
                 "zero peer ASN",
@@ -208,6 +239,7 @@ mod tests {
                     peer_asn: 0,
                     ..base.clone()
                 },
+                "ASN 0 is reserved",
             ),
             (
                 "port 0",
@@ -215,6 +247,7 @@ mod tests {
                     peer_port: 0,
                     ..base.clone()
                 },
+                "peer_port must be non-zero",
             ),
             (
                 "hold_time 1",
@@ -222,6 +255,7 @@ mod tests {
                     hold_time: 1,
                     ..base.clone()
                 },
+                "unacceptable",
             ),
             (
                 "keepalive over hold",
@@ -230,6 +264,7 @@ mod tests {
                     keepalive_time: 31,
                     ..base.clone()
                 },
+                "keepalive_time exceeds hold_time",
             ),
             (
                 "zero hold with keepalive",
@@ -238,6 +273,7 @@ mod tests {
                     keepalive_time: 10,
                     ..base.clone()
                 },
+                "must be 0 when hold_time is 0",
             ),
             (
                 "zero connect_retry_time",
@@ -245,6 +281,7 @@ mod tests {
                     connect_retry_time: 0,
                     ..base.clone()
                 },
+                "connect_retry_time must be non-zero",
             ),
             (
                 "zero engage",
@@ -252,6 +289,7 @@ mod tests {
                     schmitt_engage_secs: 0,
                     ..base.clone()
                 },
+                "schmitt_engage_secs must be non-zero",
             ),
             (
                 "inverted Schmitt thresholds",
@@ -260,6 +298,7 @@ mod tests {
                     schmitt_disengage_secs: 10,
                     ..base.clone()
                 },
+                "must be >= schmitt_engage_secs",
             ),
             (
                 "iBGP zero router-id",
@@ -269,6 +308,7 @@ mod tests {
                     router_id: 0,
                     ..base.clone()
                 },
+                "router_id",
             ),
             (
                 "eBGP zero router-id",
@@ -278,6 +318,7 @@ mod tests {
                     router_id: 0,
                     ..base.clone()
                 },
+                "router_id",
             ),
             (
                 "multicast router-id",
@@ -285,6 +326,7 @@ mod tests {
                     router_id: 0xE000_0001,
                     ..base.clone()
                 },
+                "router_id",
             ),
             (
                 "limited broadcast router-id",
@@ -292,17 +334,25 @@ mod tests {
                     router_id: u32::MAX,
                     ..base.clone()
                 },
+                "router_id",
             ),
             (
                 "empty key",
                 BgpConfig {
                     experimental_peer_shared_key: Some(Vec::new()),
-                    ..base
+                    ..base.clone()
                 },
+                "must not be empty",
             ),
         ];
-        for (name, cfg) in cases {
-            assert!(cfg.validate().is_err(), "{name} must be rejected");
+        for (name, cfg, expected_msg) in cases {
+            let err = cfg
+                .validate()
+                .expect_err(&format!("{name} must be rejected"));
+            assert!(
+                err.to_string().contains(expected_msg),
+                "{name}: rejection must name its rule, got: {err}"
+            );
         }
     }
 

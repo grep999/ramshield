@@ -46,6 +46,66 @@ fn rtbh_adapter_emits_update_for_v4_32() {
         .unwrap();
     assert_eq!(&bytes[..16], &[0xff; 16]);
     assert_eq!(bytes[18], 2);
+    // Chat-audit batch 6: marker+type alone passes for ANY well-formed
+    // UPDATE. Decode the frame for real: walk the path attributes, require
+    // the COMMUNITY attribute to carry exactly BLACKHOLE + NO_EXPORT, and
+    // require the legacy NLRI to be the exact /32 (B2-14: no MP_REACH).
+    assert_eq!(
+        u16::from_be_bytes([bytes[16], bytes[17]]),
+        bytes.len() as u16,
+        "length field must cover the frame"
+    );
+    assert_eq!(
+        u16::from_be_bytes([bytes[19], bytes[20]]),
+        0,
+        "announce has an empty Withdrawn Routes field"
+    );
+    let attr_len = u16::from_be_bytes([bytes[21], bytes[22]]) as usize;
+    let attrs = &bytes[23..23 + attr_len];
+    let nlri = &bytes[23 + attr_len..];
+    let mut communities: Vec<(u16, u16)> = Vec::new();
+    let mut saw_next_hop_zero = false;
+    let mut i = 0;
+    while i < attrs.len() {
+        let flags = attrs[i];
+        let atype = attrs[i + 1];
+        assert!(
+            flags & 0x10 == 0,
+            "these attrs are all short-form; extended length would need another parse"
+        );
+        let alen = attrs[i + 2] as usize;
+        let value = &attrs[i + 3..i + 3 + alen];
+        match atype {
+            // COMMUNITY is path-attribute type 8 (RFC 1997).
+            8 => {
+                assert_eq!(alen % 4, 0, "COMMUNITY values are 4-byte pairs");
+                for pair in value.chunks_exact(4) {
+                    communities.push((
+                        u16::from_be_bytes([pair[0], pair[1]]),
+                        u16::from_be_bytes([pair[2], pair[3]]),
+                    ));
+                }
+            }
+            // NEXT_HOP is type 3; RFC 7999 blackholes it to 0.0.0.0.
+            3 => saw_next_hop_zero = value == [0, 0, 0, 0],
+            _ => {}
+        }
+        i += 3 + alen;
+    }
+    assert!(
+        saw_next_hop_zero,
+        "RS-AUD-018: RTBH announce must carry NEXT_HOP 0.0.0.0"
+    );
+    assert_eq!(
+        communities,
+        vec![(0xFFFF, 0x029A), (0xFFFF, 0xFF01)],
+        "RTBH must carry BLACKHOLE (65535:666) + NO_EXPORT (65535:65281), got {communities:?}"
+    );
+    assert_eq!(
+        nlri,
+        &[32, 203, 0, 113, 1],
+        "legacy NLRI must be the exact /32 (B2-14), got {nlri:?}"
+    );
 }
 
 #[test]

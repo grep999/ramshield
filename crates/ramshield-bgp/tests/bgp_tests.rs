@@ -288,6 +288,24 @@ fn test_bgp_header_verify() {
 fn test_bgp_keepalive_encode_decode() {
     let data = ramshield_bgp::messages::BgpKeepalive::encode();
     assert_eq!(data.len(), 19);
+    // Chat-audit batch 6: unwrap-and-drop pins nothing. A KEEPALIVE decodes
+    // to unit success with an all-zero body after the 19-byte header — pin
+    // the frame so a header corruption that still "decodes" fails.
+    assert_eq!(
+        &data[..16],
+        &[0xFF; 16],
+        "KEEPALIVE must carry the full marker"
+    );
+    assert_eq!(
+        u16::from_be_bytes([data[16], data[17]]),
+        19,
+        "length field must be the exact frame length"
+    );
+    assert_eq!(data[18], 4, "KEEPALIVE type is 4");
+    assert!(
+        data[19..].iter().all(|&b| b == 0),
+        "KEEPALIVE body must be empty"
+    );
     ramshield_bgp::messages::decode_keepalive(&data).unwrap();
 
     // Wrong type should fail

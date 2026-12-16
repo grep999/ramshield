@@ -147,13 +147,17 @@ fn open(asn: u16, version: u8, id: u32, hold: u16) -> ramshield_bgp::messages::B
 #[tokio::test]
 async fn session_open_validates_peer_and_negotiates_hold() {
     use ramshield_bgp::BgpSession;
-    let mut s = BgpSession::new_with_router_id(
-        65001,
-        65002,
-        "127.0.0.1".parse().unwrap(),
-        179,
-        "0.0.0.1".parse().unwrap(),
-    );
+    // Chat-audit batch 6: built via from_config so the session carries a
+    // local hold time — BgpSession::new() defaults hold_time to 0, and
+    // RFC 4271 §6.2 then (correctly) disables keepalive for ANY OPEN. The
+    // negotiation below pins the real 90/30 outcome from_config produces.
+    let mut s = BgpSession::from_config(&ramshield_bgp::config::BgpConfig {
+        local_asn: 65001,
+        peer_asn: 65002,
+        peer_ip: "127.0.0.1".parse().unwrap(),
+        router_id: 0x0A00_0001, // 10.0.0.1 — distinct from the peer id below
+        ..ramshield_bgp::config::BgpConfig::default()
+    });
     assert!(!s.is_connected());
     assert!(
         s.validate_open(&open(999, 4, 2, 90)).await.is_err(),
@@ -172,10 +176,23 @@ async fn session_open_validates_peer_and_negotiates_hold() {
         "hold < 3"
     );
     assert!(
-        s.validate_open(&open(65002, 4, 1, 90)).await.is_err(),
+        s.validate_open(&open(65002, 4, 0x0A00_0001, 90))
+            .await
+            .is_err(),
         "id collision"
     );
+    // Chat-audit batch 6: the accepting case must pin the negotiation, not
+    // just is_ok() — the name promises hold/keepalive negotiation.
     assert!(s.validate_open(&open(65002, 4, 2, 90)).await.is_ok());
+    // hold_time itself is private; the derived keepalive pins it exactly:
+    // 90/3 = 30 only if the OPEN's 90 was accepted.
+    assert_eq!(
+        s.negotiated_keepalive(),
+        30,
+        "keepalive must be hold/3 of the negotiated 90"
+    );
+    // Note: validate_open is the state-machine step only — connectivity is
+    // set by the TCP establish path, so is_connected is NOT asserted here.
     s.close().await;
     assert!(!s.is_connected());
 }
