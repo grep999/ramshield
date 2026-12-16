@@ -76,7 +76,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned toolchain (rust-toolchain.toml), not stable: doc/bench build the
+      # tree, and building it with a different compiler than every other CI
+      # job is lint-drift (CI gap, owner-approved 2026-12-16).
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: nightly-2026-08-29
+          components: rust-src
       - run: cargo doc --no-deps --document-private-items
       - uses: actions/upload-artifact@v4
         with:
@@ -88,7 +94,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned toolchain: see the doc job above. Local verification
+      # (`cargo bench --no-run`) runs on the pinned nightly, so CI must too.
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: nightly-2026-08-29
+          components: rust-src
       # No `|| true`: a benchmark build failure must fail the job. The
       # build passes on this tree - verified locally with
       # `cargo bench --no-run` - so the mask only hid the failures it
