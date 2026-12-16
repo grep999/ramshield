@@ -406,14 +406,32 @@ fn saturated_baseline_returns_insufficient_data() {
 
 #[test]
 fn high_cardinality_estimator_stays_bounded() {
+    // Chat-audit batch 4: "estimate > 0 || estimate == u64::MAX" is true for
+    // every value except zero — it pins nothing. The contract under
+    // adversarial load is exact: below saturation the estimate stays in a
+    // sane band for the observed cardinality; at saturation the sentinel
+    // u64::MAX is reported so the stats gate can reject the evidence.
     let mut ce = CardinalityEstimator::new(4096);
     for i in 0..50_000u64 {
         ce.observe(i);
     }
     let est = ce.estimate();
-    // At full saturation all bits set → returns u64::MAX (saturated sentinel)
-    // This is correct behavior; stats module treats u64::MAX as InsufficientData
-    assert!(est.estimate > 0 || est.estimate == u64::MAX);
+    assert!(
+        est.estimate == u64::MAX || (est.estimate >= 1_000 && est.estimate <= 50_000),
+        "50k distinct into 4096 bits must be saturated or sane, got {}",
+        est.estimate
+    );
+
+    // And the sentinel is reachable exactly: a tiny bitmap saturates fast.
+    let mut tiny = CardinalityEstimator::new(64);
+    for i in 0..5_000u64 {
+        tiny.observe(i);
+    }
+    assert_eq!(
+        tiny.estimate().estimate,
+        u64::MAX,
+        "saturated bitmap must report the sentinel, not a guess"
+    );
 }
 
 // ── Clock skew / out-of-order timestamps ───────────────────────────────
@@ -431,7 +449,17 @@ fn out_of_order_timestamps_does_not_panic() {
     eng.record_batch(service, TrafficDirection::Ingress, &events)
         .unwrap();
     let outcomes = eng.seal_completed(3_600).unwrap();
-    assert_eq!(outcomes.len(), 1);
+    // Chat-audit batch 4: len==1 alone passes even if the out-of-order
+    // events were silently dropped or mis-marked. Pin the real property:
+    // the three events share one rotated-down window, accepted exactly
+    // once as a clean Inserted — never RejectedTooOld or a spurious
+    // Duplicate.
+    assert_eq!(
+        outcomes,
+        vec![RecordOutcome::Inserted],
+        "out-of-order arrival must land as one clean insertion: got {:?}",
+        outcomes
+    );
 }
 
 // ── Quality gate: degraded never promotes to Normal ────────────────────

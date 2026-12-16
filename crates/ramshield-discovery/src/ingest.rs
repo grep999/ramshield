@@ -435,9 +435,12 @@ mod tests {
             u64::MAX, // far beyond any plausible wall time
             150,
         );
-        assert!(
-            eng.record_batch(service, TrafficDirection::Ingress, &[far_future_event])
-                .is_err()
+        // Chat-audit batch 4: bare is_err() lets a wrong error kind pass.
+        // The contract is the typed InvalidObservation variant.
+        assert_eq!(
+            eng.record_batch(service, TrafficDirection::Ingress, &[far_future_event]),
+            Err(WindowError::InvalidObservation),
+            "a far-future timestamp must be typed InvalidObservation"
         );
     }
 
