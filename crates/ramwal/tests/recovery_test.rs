@@ -356,7 +356,6 @@ fn build_fixture(dir: &str, data: &[Vec<u8>]) -> (PathBuf, Vec<FixtureRec>) {
 
 struct OracleExpectation {
     count: usize,
-    is_err: bool,
     repaired: bool,
 }
 
@@ -364,7 +363,6 @@ struct OracleExpectation {
 fn oracle_clean(recs: &[FixtureRec]) -> OracleExpectation {
     OracleExpectation {
         count: recs.len(),
-        is_err: false,
         repaired: false,
     }
 }
@@ -379,20 +377,7 @@ fn oracle_truncate(recs: &[FixtureRec], at: u64) -> OracleExpectation {
     }
     OracleExpectation {
         count,
-        is_err: false,
         repaired: true,
-    }
-}
-
-/// Predict outcome for CRC corruption on record `idx` (0-based).
-/// Only the first record of the newest (here, only) segment is repairable.
-fn oracle_corrupt_crc(_recs: &[FixtureRec], _idx: usize) -> OracleExpectation {
-    // A complete record whose checksum fails is corruption, regardless of
-    // position. There is no first-record exception.
-    OracleExpectation {
-        count: 0,
-        is_err: true,
-        repaired: false,
     }
 }
 
