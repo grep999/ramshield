@@ -144,9 +144,16 @@ mod tests {
 
     #[test]
     fn barrier_is_exclusive() {
-        let shared = CheckpointShared::new();
+        let shared = std::sync::Arc::new(CheckpointShared::new());
         let g = shared.barrier.try_lock().unwrap();
-        assert!(shared.barrier.try_lock().is_err());
+        // A second thread must be the one that contends — a same-thread
+        // try_lock only proves the lock is not re-entrant. Held across
+        // threads is the actual exclusion invariant.
+        let s2 = std::sync::Arc::clone(&shared);
+        let contended = std::thread::spawn(move || s2.barrier.try_lock().is_err())
+            .join()
+            .unwrap();
+        assert!(contended, "barrier must exclude another thread while held");
         drop(g);
         assert!(shared.barrier.try_lock().is_ok());
     }
