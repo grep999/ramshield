@@ -561,6 +561,9 @@ async fn api_stream(
         // F-10 Part A: the replay-cliff metric rides inside the mesh module
         // object so the shipped page reads one shape. Computed before the
         // json! literal (statements are not allowed inside it).
+        // mut only under the mesh feature (as_object_mut below); without it
+        // the mut is unused and -D warnings fails — hence the allow.
+        #[allow(unused_mut)]
         let mut mesh_payload = modules
             .iter()
             .find(|m| m.label == "Mesh")
