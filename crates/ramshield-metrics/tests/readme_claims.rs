@@ -252,8 +252,12 @@ fn the_readme_test_count_is_the_real_test_count() {
     let mut count = 0usize;
     for file in [
         "crates/ramshield-metrics/src/lib.rs",
+        "crates/ramshield-metrics/src/prometheus.rs",
         "crates/ramshield-metrics/src/tests/mod.rs",
         "crates/ramshield-metrics/src/tests/cache.rs",
+        "crates/ramshield-metrics/tests/prometheus_series.rs",
+        // This file too: the README count is the crate's whole suite.
+        "crates/ramshield-metrics/tests/readme_claims.rs",
     ] {
         count += read(file).matches("#[test]").count();
         count += read(file).matches("#[tokio::test]").count();
