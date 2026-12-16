@@ -61,7 +61,9 @@ fn replay_outside_window_rejected() {
 /// the second frame carrying a different nonce.
 #[test]
 fn replay_store_distinguishes_nonces() {
-    let store = ReplayStore::new(1024, Duration::from_millis(200));
+    // ponytail: 60s TTL — this test pins replay rejection, not eviction; a
+    // short TTL would flake if the CI box stalls between insert and check.
+    let store = ReplayStore::new(1024, Duration::from_secs(60));
     let n1: &[u8] = b"nonce-1";
     let n2: &[u8] = b"nonce-2";
 
@@ -91,7 +93,8 @@ fn replay_store_ttl_eviction() {
 /// independently — a key compromise cannot suppress another's protection.
 #[test]
 fn replay_store_per_key_isolation() {
-    let store = ReplayStore::new(1024, Duration::from_millis(200));
+    // ponytail: 60s TTL — isolation is the subject, not eviction.
+    let store = ReplayStore::new(1024, Duration::from_secs(60));
     let nonce: &[u8] = b"shared";
     assert!(store.check_and_record("k1", nonce).is_ok());
     assert!(

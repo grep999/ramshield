@@ -333,7 +333,7 @@ mod tests {
     /// store a required parameter — passing a fresh store per call is a
     /// caller bug, not an API escape hatch).
     #[test]
-    fn replay_without_store_accepted() {
+    fn replay_with_store_rejected() {
         let keys = vec![("k1".to_string(), b"secret-key".to_vec())];
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
