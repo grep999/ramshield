@@ -26,7 +26,7 @@
 //! # Ok::<(), ramwal::Error>(())
 //! ```
 
-mod record;
+pub mod record;
 mod segment;
 
 #[doc(hidden)]
