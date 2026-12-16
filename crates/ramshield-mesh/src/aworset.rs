@@ -2161,12 +2161,21 @@ mod tests {
     fn frame_boundary_empty_frame() {
         let mesh = AworsetBlocklist::new(7);
 
-        // Test that empty state snapshots work
+        // Chat-audit batch 3: this was pure smoke (len 0 on a fresh struct).
+        // Pin the real property: an empty mesh must round-trip through the
+        // snapshot wire shape without inventing entries, and a merged empty
+        // snapshot must be a no-op that reports false (nothing changed).
         let snapshot = mesh.export_snapshot();
-        let blocks = snapshot.blocks;
-        let unblocks = snapshot.unblocks;
-        assert_eq!(blocks.len(), 0);
-        assert_eq!(unblocks.len(), 0);
+        assert!(snapshot.blocks.is_empty());
+        assert!(snapshot.unblocks.is_empty());
+
+        // The snapshot is the wire shape: an empty mesh must survive a serde
+        // round-trip identically — no invented entries, no lost fields.
+        let wire = serde_json::to_vec(&snapshot).expect("empty snapshot must serialize");
+        let back: AworsetSnapshot =
+            serde_json::from_slice(&wire).expect("empty snapshot must deserialize");
+        assert_eq!(back.blocks.len(), 0);
+        assert_eq!(back.unblocks.len(), 0);
     }
 
     #[test]

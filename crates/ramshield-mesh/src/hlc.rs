@@ -81,6 +81,54 @@ mod tests {
         assert_eq!(hlc.tick_count(), 2);
     }
 
+    // Chat-audit batch 3 (hlc.rs WEAK): `t2 >= t1` allows equality, so a
+    // broken seq bump under burst would pass. The stamp must be strictly
+    // increasing and unique across a same-millisecond burst — that is the
+    // property the 32-bit counter exists to provide.
+    #[test]
+    fn burst_ticks_are_strictly_increasing_and_unique() {
+        let hlc = Hlc::new();
+        let mut prev = 0u128;
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..1_000 {
+            let t = hlc.now();
+            assert!(
+                t > prev || i == 0,
+                "stamp {i} must strictly increase within a burst: {t} <= {prev}"
+            );
+            assert!(seen.insert(t), "duplicate stamp within a burst: {t}");
+            prev = t;
+        }
+        assert_eq!(seen.len(), 1_000);
+        assert_eq!(hlc.tick_count(), 1_000);
+    }
+
+    // Concurrent callers must never mint the same stamp: the mutex makes the
+    // (phys, seq) pair one transition, so every racing tick gets its own seq.
+    #[test]
+    fn concurrent_ticks_never_collide() {
+        let hlc = std::sync::Arc::new(Hlc::new());
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let h = std::sync::Arc::clone(&hlc);
+                std::thread::spawn(move || (0..250).map(|_| h.now()).collect::<Vec<_>>())
+            })
+            .collect();
+        let mut all = Vec::with_capacity(8 * 250);
+        for h in handles {
+            all.extend(h.join().expect("tick thread must not panic"));
+        }
+        let unique: std::collections::HashSet<_> = all.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            all.len(),
+            "racing ticks minted duplicate stamps: {} unique of {}",
+            unique.len(),
+            all.len()
+        );
+        assert_eq!(hlc.tick_count(), 2_000);
+    }
+
     #[test]
     fn remote_timestamp_wins() {
         let hlc = Hlc::new();

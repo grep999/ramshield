@@ -4614,6 +4614,13 @@ mod f55_security_tests {
 
     /// F55/#99 security tests: a compromised peer holding only its own key
     /// must not be able to speak for another node.
+    fn lane_delta(octet4: [u8; 4]) -> ClusterBlockDelta {
+        ClusterBlockDelta {
+            ip: IpAddr::V4(std::net::Ipv4Addr::from(octet4)),
+            ..valid_block_delta()
+        }
+    }
+
     fn valid_block_delta() -> ClusterBlockDelta {
         let created_at_ms = now_ms();
         ClusterBlockDelta {
@@ -5693,7 +5700,9 @@ mod f55_security_tests {
                             3,
                             seq,
                             None,
-                            WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+                            // Distinct IP per lane so "both lanes converge" is
+                            // observable — a shared IP would collapse the set.
+                            WireMessage::Standard(MeshMessage::Block(lane_delta([192, 0, 2, 10]))),
                         );
                         send_raw(addr, &envelope).await;
                     }
@@ -5713,7 +5722,7 @@ mod f55_security_tests {
                             3,
                             seq,
                             None,
-                            WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+                            WireMessage::Standard(MeshMessage::Block(lane_delta([192, 0, 2, 11]))),
                         );
                         send_raw(addr, &envelope).await;
                     }
@@ -5729,7 +5738,13 @@ mod f55_security_tests {
                     _ => String::new(),
                 })
                 .collect();
-            assert!(!lanes.is_empty(), "at least one lane must converge");
+            // Chat-audit batch 3: this used to assert only !lanes.is_empty(),
+            // so a stalled lane passed. Both lanes must converge, every frame.
+            assert_eq!(
+                lanes.len(),
+                2,
+                "both peer lanes must converge, got {lanes:?}"
+            );
             c.shutdown();
         });
     }
