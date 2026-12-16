@@ -171,25 +171,39 @@ mod tests {
 
     #[test]
     fn intent_requires_action_evidence_and_ttl() {
-        assert!(
+        // Pin the error KIND, not just err-ness: a validator that rejects
+        // for the wrong reason satisfies a bare is_err().
+        fn expect_invalid_field(r: Result<Intent, crate::Error>, want: &str) {
+            match r {
+                Err(crate::Error::InvalidField(m)) => assert_eq!(m, want),
+                other => panic!("expected InvalidField({want:?}), got {other:?}"),
+            }
+        }
+        expect_invalid_field(
             Intent::new(
                 &Decision::none(
                     &Field::new(
                         vec!["p".into()],
                         vec![1.0],
                         vec![],
-                        crate::FieldConfig::default()
+                        crate::FieldConfig::default(),
                     )
-                    .unwrap()
+                    .unwrap(),
                 ),
                 "e",
                 0,
-                60
-            )
-            .is_err()
+                60,
+            ),
+            "intent requires an action",
         );
-        assert!(Intent::new(&decision(), "", 0, 60).is_err());
-        assert!(Intent::new(&decision(), "e", 0, 0).is_err());
+        expect_invalid_field(
+            Intent::new(&decision(), "", 0, 60),
+            "intent requires evidence",
+        );
+        expect_invalid_field(
+            Intent::new(&decision(), "e", 0, 0),
+            "intent ttl must be > 0",
+        );
     }
 
     /// RS-CUR-04: the fingerprint must cover every security-relevant field.
