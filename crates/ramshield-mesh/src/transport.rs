@@ -1800,13 +1800,24 @@ impl MeshHandle {
         // replay state untouched.
         {
             let mut cache = self.replay_cache.lock().await;
-            if !cache.insert(env.node_id, env.ts_ms, env.nonce, now_ms()) {
-                warn!(
-                    node_id = env.node_id,
-                    nonce = env.nonce,
-                    "mesh frame rejected: replayed nonce"
-                );
-                return;
+            match cache.insert(env.node_id, env.ts_ms, env.nonce, now_ms()) {
+                ReplayAdmission::Accepted => {}
+                ReplayAdmission::Duplicate => {
+                    warn!(
+                        node_id = env.node_id,
+                        nonce = env.nonce,
+                        "mesh frame rejected: replayed nonce"
+                    );
+                    return;
+                }
+                ReplayAdmission::CacheFull => {
+                    warn!(
+                        node_id = env.node_id,
+                        nonce = env.nonce,
+                        "mesh frame rejected: replay cache full inside skew window"
+                    );
+                    return;
+                }
             }
         }
         if matches!(
@@ -2793,22 +2804,47 @@ struct ReplayCache {
     seen: HashMap<u32, VecDeque<(u64, u64)>>,
 }
 
+/// F-10 Part A: admission outcome distinguishes a plain duplicate (normal
+/// steady-state replay defence) from CACHE_FULL — the honest-peer stall cliff
+/// (sustained ~136 frames/s for one skew window fills the cache and every
+/// further frame fails closed until the window slides). Only CacheFull drives
+/// the observable metric; duplicates stay warn-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayAdmission {
+    Accepted,
+    Duplicate,
+    CacheFull,
+}
+
+/// F-10 Part A: count of frames rejected because the per-peer replay cache was
+/// full inside the skew window (the cliff signal — see ReplayAdmission).
+static REPLAY_CACHE_FULL_REJECTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// F-10 Part A: observability hook for dashboards/tests.
+pub fn replay_cache_full_rejections() -> u64 {
+    REPLAY_CACHE_FULL_REJECTIONS.load(Ordering::Relaxed)
+}
+
 impl ReplayCache {
     /// `ts_ms` is the frame timestamp: entries older than the skew window are
     /// evicted on insert, so the cache cannot grow without bound.
-    fn insert(&mut self, node_id: u32, ts_ms: u64, nonce: u64, now: u64) -> bool {
+    fn insert(&mut self, node_id: u32, ts_ms: u64, nonce: u64, now: u64) -> ReplayAdmission {
         let entries = self.seen.entry(node_id).or_default();
         let cutoff = now.saturating_sub(MAX_CLOCK_SKEW_MS);
         while entries.front().is_some_and(|(ts, _)| *ts < cutoff) {
             entries.pop_front();
         }
-        if entries.iter().any(|(_, n)| *n == nonce) || entries.len() >= MAX_REPLAY_CACHE {
+        if entries.iter().any(|(_, n)| *n == nonce) {
+            return ReplayAdmission::Duplicate;
+        }
+        if entries.len() >= MAX_REPLAY_CACHE {
             // All remaining entries are inside the skew window; dropping one
             // would let its replay pass the timestamp check.
-            return false;
+            REPLAY_CACHE_FULL_REJECTIONS.fetch_add(1, Ordering::Relaxed);
+            return ReplayAdmission::CacheFull;
         }
         entries.push_back((ts_ms, nonce));
-        true
+        ReplayAdmission::Accepted
     }
 }
 
@@ -4068,22 +4104,27 @@ mod frame_tests {
 
     #[test]
     fn replay_cache_rejects_a_duplicated_nonce() {
+        use super::ReplayAdmission;
         let mut cache = super::ReplayCache::default();
         let now = 1_000_000;
-        assert!(
+        assert_eq!(
             cache.insert(7, now, 42, now),
+            ReplayAdmission::Accepted,
             "first delivery of a nonce is accepted"
         );
-        assert!(
-            !cache.insert(7, now, 42, now),
+        assert_eq!(
+            cache.insert(7, now, 42, now),
+            ReplayAdmission::Duplicate,
             "the same frame replayed inside the skew window is rejected"
         );
-        assert!(
+        assert_eq!(
             cache.insert(7, now, 43, now),
+            ReplayAdmission::Accepted,
             "a different nonce from the same peer is accepted"
         );
-        assert!(
+        assert_eq!(
             cache.insert(8, now, 42, now),
+            ReplayAdmission::Accepted,
             "the same nonce from another peer is independent"
         );
     }
@@ -4095,10 +4136,14 @@ mod frame_tests {
     fn replay_cache_evicts_entries_outside_the_skew_window() {
         let mut cache = super::ReplayCache::default();
         let now = 10_000_000;
-        assert!(cache.insert(7, now, 1, now));
+        assert_eq!(
+            cache.insert(7, now, 1, now),
+            super::ReplayAdmission::Accepted
+        );
         let later = now + super::MAX_CLOCK_SKEW_MS + 1;
-        assert!(
+        assert_eq!(
             cache.insert(7, later, 1, later),
+            super::ReplayAdmission::Accepted,
             "an entry older than the skew window is evicted, not replayed"
         );
         let bounded: usize = cache
@@ -4220,23 +4265,52 @@ mod frame_tests {
     }
 
     #[test]
+    fn f10_cache_full_rejection_drives_the_metric() {
+        use super::{ReplayAdmission, replay_cache_full_rejections};
+        let mut cache = super::ReplayCache::default();
+        let now = 2_000_000;
+        for nonce in 1..=super::MAX_REPLAY_CACHE as u64 {
+            assert_eq!(cache.insert(9, now, nonce, now), ReplayAdmission::Accepted);
+        }
+        // duplicate: must NOT drive the cliff metric (no fetch_add on the
+        // Duplicate arm — verified by inspection; a global counter read would
+        // race with the parallel full-cache test, so no equality assert here).
+        assert_eq!(cache.insert(9, now, 1, now), ReplayAdmission::Duplicate);
+        // full: must drive it. Parallel tests also bump the global counter, so
+        // assert monotonic increase, not an exact delta.
+        let before = replay_cache_full_rejections();
+        assert_eq!(
+            cache.insert(9, now, super::MAX_REPLAY_CACHE as u64 + 1, now),
+            ReplayAdmission::CacheFull
+        );
+        assert!(
+            replay_cache_full_rejections() > before,
+            "CacheFull rejection must drive the F-10 cliff metric"
+        );
+    }
+
+    #[test]
     fn replay_cache_rejects_new_frames_when_full_inside_skew_window() {
+        use super::ReplayAdmission;
         let mut cache = super::ReplayCache::default();
         let now = 1_000_000;
         for nonce in 1..=super::MAX_REPLAY_CACHE as u64 {
-            assert!(cache.insert(7, now, nonce, now));
+            assert_eq!(cache.insert(7, now, nonce, now), ReplayAdmission::Accepted);
         }
-        assert!(
-            !cache.insert(7, now, super::MAX_REPLAY_CACHE as u64 + 1, now),
+        assert_eq!(
+            cache.insert(7, now, super::MAX_REPLAY_CACHE as u64 + 1, now),
+            ReplayAdmission::CacheFull,
             "all entries are still fresh; evicting one would admit its replay"
         );
-        assert!(
-            !cache.insert(7, now, 1, now),
+        assert_eq!(
+            cache.insert(7, now, 1, now),
+            ReplayAdmission::Duplicate,
             "a cached replay stays rejected at capacity"
         );
         let later = now + super::MAX_CLOCK_SKEW_MS + 1;
-        assert!(
+        assert_eq!(
             cache.insert(7, later, super::MAX_REPLAY_CACHE as u64 + 1, later),
+            ReplayAdmission::Accepted,
             "entries outside the skew window are evicted"
         );
         let bounded: usize = cache
