@@ -583,9 +583,13 @@ mod update_tests {
     fn update_body_length_mismatch_is_rejected() {
         // RS-AUD-013: a trailing announced-NLRI byte 0x00 is a valid default
         // route, so the mismatch must be an impossible prefix length instead.
+        // Pin the KIND: any reject-for-the-wrong-reason satisfies a bare is_err().
         let mut body = update_body(&[24, 10, 0, 0], &[0x40, 1, 1, 0]);
         body.push(33); // > 32 → invalid announced prefix length
-        assert!(validate_update_body(&body).is_err());
+        assert!(matches!(
+            validate_update_body(&body),
+            Err(BgpError::InvalidPrefixLen(33))
+        ));
     }
 
     #[test]

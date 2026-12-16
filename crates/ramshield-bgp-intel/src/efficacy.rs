@@ -49,7 +49,14 @@ mod tests {
         assert!((b.mean() - 0.5).abs() < 1e-9);
         b.update(false);
         assert!((b.mean() - 3.0 / 7.0).abs() < 1e-9);
-        assert!(b.variance() > 0.0);
+        // Pin the exact closed form, not just >0: Beta(3,4) variance is
+        // a*b/(sum^2*(sum+1)) = 12/392 — a garbage variance impl (e.g. mean
+        // squared, or swapped a/b) still clears a bare positivity check.
+        let v = b.variance();
+        assert!(
+            (v - 12.0 / 392.0).abs() < 1e-9,
+            "Beta(3,4) variance expected 12/392, got {v}"
+        );
         let mut c = Beta::new(1_000_000.0, 1.0);
         c.update(true);
         assert_eq!(c.a, 1_000_000.0);

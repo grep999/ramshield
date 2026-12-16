@@ -721,10 +721,18 @@ mod tests {
                     }],
                 }],
             };
-            assert!(
-                nlri.encode().is_err(),
-                "operand_len {bad_len} must be rejected"
-            );
+            // Pin the error KIND: BgpError::Session mentioning the operand
+            // length — a reject-for-the-wrong-reason (e.g. InvalidPrefixLen)
+            // satisfies a bare is_err().
+            match nlri.encode() {
+                Err(BgpError::Session(m)) => {
+                    assert!(
+                        m.contains(&bad_len.to_string()),
+                        "operand_len {bad_len}: message must name the offending length, got {m:?}"
+                    );
+                }
+                other => panic!("operand_len {bad_len}: expected Session error, got {other:?}"),
+            }
         }
     }
 
