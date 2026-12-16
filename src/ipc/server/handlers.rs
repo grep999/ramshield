@@ -814,5 +814,36 @@ mod tests {
         assert!(validate_reason("carriage\rreturn").is_err());
         assert!(validate_reason("bell\u{7}").is_err());
         assert!(validate_reason("esc\u{1b}[31m").is_err());
+
+        // Chat-audit batch 2: `should_shed` was extracted (T2) so the
+        // production decision could be driven by a test — but no test drove
+        // it. This is that test: the classifier must shed ONLY routine
+        // low-signal traffic once the 75% watermark is crossed, and never
+        // shed attack telemetry below it or at it.
+        // watermark = capacity * 3 / 4.
+        let cap = 8_192;
+        let wm = cap * 3 / 4; // 6144
+        let low = |n: usize| should_shed(n, cap, 200, 0, 512);
+        assert!(!low(0) && !low(wm - 1), "below the watermark nothing sheds");
+        assert!(low(wm), "at the watermark a routine 200 sheds");
+        assert!(low(wm + 1), "above the watermark a routine 200 sheds");
+        // Attack telemetry is never shed, however deep the queue is.
+        assert!(
+            !should_shed(wm + 1, cap, 403, 0, 512),
+            "4xx telemetry is protected"
+        );
+        assert!(
+            !should_shed(wm + 1, cap, 200, 7, 512),
+            "a fingerprinted producer is protected"
+        );
+        assert!(
+            !should_shed(wm + 1, cap, 200, 0, 65_537),
+            "an oversized payload is evidence, not routine traffic"
+        );
+        // Boundary of the payload rule itself: exactly 64 KiB is still low-signal.
+        assert!(should_shed(wm, cap, 200, 0, 65_536));
+        // The watermark saturates instead of overflowing at absurd capacities.
+        let wm_max = shed_watermark(usize::MAX);
+        assert!(wm_max > 0, "saturating mul must not wrap to zero or panic");
     }
 }

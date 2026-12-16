@@ -105,5 +105,12 @@ mod tests {
         assert_eq!(rfc3339_from_unix(1_700_000_000), "2023-11-14T22:13:20Z");
         // Leap year boundary.
         assert_eq!(rfc3339_from_unix(1_709_164_800), "2024-02-29T00:00:00Z");
+        // Chat-audit batch 2: pre-epoch instants were untested, and this is
+        // exactly where `div_euclid` earns its keep — a naive `%`/`/` pair
+        // returns -1 days / positive secs and renders 1970-01-01T23:59:59Z.
+        assert_eq!(rfc3339_from_unix(-1), "1969-12-31T23:59:59Z");
+        assert_eq!(rfc3339_from_unix(-86_400), "1969-12-31T00:00:00Z");
+        // Century boundary before the epoch (1900 is a non-leap century year).
+        assert_eq!(rfc3339_from_unix(-2_208_988_800), "1900-01-01T00:00:00Z");
     }
 }
