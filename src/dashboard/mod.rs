@@ -598,7 +598,10 @@ async fn api_stream(
             "forecasting": modules.iter().find(|m| m.label == "Forecasting").map(|m| m.detail.clone()).unwrap_or_else(|| serde_json::json!({})),
             "cgnat": modules.iter().find(|m| m.label == "CGNAT").map(|m| m.detail.clone()).unwrap_or_else(|| serde_json::json!({})),
             "analytics": modules.iter().find(|m| m.label == "Analytics").map(|m| m.detail.clone()).unwrap_or_else(|| serde_json::json!({})),
-            "mesh": modules.iter().find(|m| m.label == "Mesh").map(|m| m.detail.clone()).unwrap_or_else(|| serde_json::json!({})),
+            "mesh": {
+                "replay_cache_full_rejections_total": ramshield_mesh::transport::replay_cache_full_rejections()
+            },
+            "mesh_detail": modules.iter().find(|m| m.label == "Mesh").map(|m| m.detail.clone()).unwrap_or_else(|| serde_json::json!({})),
             "system": {
                 "cpu_pct": snapshot.cpu_usage,
                 "rss_mb": snapshot.memory_usage_mb,
