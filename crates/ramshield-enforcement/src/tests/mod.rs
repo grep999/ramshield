@@ -4,12 +4,12 @@ use ramshield_metrics::Metrics;
 /// Deterministic applier recording dataplane ops — lets tests assert the
 /// exact block/unblock sequence the service issues.
 struct RecordingApplier {
-    log: std::sync::Mutex<Vec<(String, IpAddr)>>,
+    log: std::sync::Arc<std::sync::Mutex<Vec<(String, IpAddr)>>>,
 }
 impl RecordingApplier {
     fn new() -> Self {
         Self {
-            log: std::sync::Mutex::new(Vec::new()),
+            log: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 }
@@ -517,13 +517,26 @@ async fn block_then_unblock_reaches_dataplane_once() {
 
 #[tokio::test]
 async fn duplicate_decision_is_idempotent() {
-    let mut s = svc(Box::new(RecordingApplier::new()));
+    let applier = RecordingApplier::new();
+    let log = applier.log.clone();
+    let mut s = svc(Box::new(applier));
     let target = ip([9, 9, 9, 8]);
     let cmd = block_cmd(target, 0);
-    s.enforce(cmd.clone()).await.unwrap();
-    s.enforce(cmd).await.unwrap();
-    // One dataplane op: verify via store state + single blocked entry.
+    let first = s.enforce(cmd.clone()).await.unwrap();
+    let second = s.enforce(cmd).await.unwrap();
+    // One dataplane op AND the cached result is what the retry consumer gets:
+    // `blocked_ips.len()==1` alone passes even if the block is re-projected.
     assert_eq!(s.blocked_ips.len(), 1);
+    assert_eq!(
+        log.lock().unwrap().len(),
+        1,
+        "duplicate decision must not re-apply to the dataplane: {:?}",
+        log.lock().unwrap()
+    );
+    assert_eq!(
+        first, second,
+        "replay must return the cached original result"
+    );
 }
 
 #[test]

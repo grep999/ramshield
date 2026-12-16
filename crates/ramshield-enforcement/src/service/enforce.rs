@@ -1073,8 +1073,12 @@ mod rsq01_projection_tests {
             "IP at capacity: LRU evicts"
         );
         assert!(
-            !ip_projection_evicted(false, cap - 1),
+            !ip_projection_evicted(false, cap.saturating_sub(1)),
             "IP below capacity: no eviction"
+        );
+        assert!(
+            ip_projection_evicted(false, cap.saturating_add(1)),
+            "IP above capacity: still evicts"
         );
         assert!(
             !ip_projection_evicted(true, cap),
