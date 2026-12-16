@@ -302,9 +302,10 @@ fn test_bgp_keepalive_encode_decode() {
         "length field must be the exact frame length"
     );
     assert_eq!(data[18], 4, "KEEPALIVE type is 4");
-    assert!(
-        data[19..].iter().all(|&b| b == 0),
-        "KEEPALIVE body must be empty"
+    assert_eq!(
+        data.len(),
+        19,
+        "KEEPALIVE body must be empty (header-only frame)"
     );
     ramshield_bgp::messages::decode_keepalive(&data).unwrap();
 

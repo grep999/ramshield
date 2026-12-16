@@ -67,6 +67,12 @@ fn rtbh_adapter_emits_update_for_v4_32() {
     let mut saw_next_hop_zero = false;
     let mut i = 0;
     while i < attrs.len() {
+        // Walk over self-produced frames, but a malformed attr_len must fail
+        // as an assertion, not a bare index/slice panic.
+        assert!(
+            i + 3 <= attrs.len(),
+            "truncated attribute header at offset {i}"
+        );
         let flags = attrs[i];
         let atype = attrs[i + 1];
         assert!(
@@ -74,6 +80,10 @@ fn rtbh_adapter_emits_update_for_v4_32() {
             "these attrs are all short-form; extended length would need another parse"
         );
         let alen = attrs[i + 2] as usize;
+        assert!(
+            i + 3 + alen <= attrs.len(),
+            "attribute value overruns the attribute section: alen {alen} at {i}"
+        );
         let value = &attrs[i + 3..i + 3 + alen];
         match atype {
             // COMMUNITY is path-attribute type 8 (RFC 1997).

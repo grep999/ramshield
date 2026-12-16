@@ -528,6 +528,11 @@ fn bayesian_cold_start_requires_higher_confidence() {
     // which clears even the cold threshold (0.85) — an extreme spike must
     // alarm immediately, cold or warm. The old comment claimed the opposite
     // but never asserted it.
+    assert!(
+        (0.85..0.87).contains(&cold[1]),
+        "one-tick cold H1 posterior expected ~0.862, got {}",
+        cold[1]
+    );
     let cold_decision = bt.best_above_threshold();
     let (h, cv) = cold_decision.expect("extreme spike must alarm even during cold start");
     assert_eq!(h, super::Hypothesis::VolumetricDoS);
@@ -542,7 +547,7 @@ fn bayesian_cold_start_requires_higher_confidence() {
     let warm_decision = bt_warm.best_above_threshold();
     let (_, wv) = warm_decision.expect("warm system should detect sustained attack");
     // Confidence grows with sustained evidence: warm posterior (~0.980)
-    // strictly above the cold one-tick posterior (~0.933).
+    // strictly above the cold one-tick posterior (~0.862).
     assert!(
         wv > cv,
         "warm posterior {wv} must exceed cold posterior {cv}"
