@@ -819,12 +819,18 @@ mod tests {
             hash,
             "same-hash writers must leave the canonical hash"
         );
-        // Seqlock double-read: a torn read (tier from seq N, value from
-        // N+1) must never be observable as a stable pair.
-        let seq1 = slot.seq.load(Ordering::Acquire);
-        let tier = slot.tier.load(Ordering::Acquire);
-        let seq2 = slot.seq.load(Ordering::Acquire);
-        assert_eq!(seq1, seq2, "tier read must be seqlock-stable");
+        // Seqlock double-read, reader protocol: a torn read (tier from seq N,
+        // value from N+1) must never be observable as a stable pair. Retry
+        // until the sequence is even AND unchanged — seq1==seq2 alone passes
+        // when both are odd (writer mid-write).
+        let (_, tier, _) = loop {
+            let s1 = slot.seq.load(Ordering::Acquire);
+            let t = slot.tier.load(Ordering::Acquire);
+            let s2 = slot.seq.load(Ordering::Acquire);
+            if s1 == s2 && s1 % 2 == 0 {
+                break (s1, t, s2);
+            }
+        };
         assert!(tier <= 3, "tier out of range: {tier}");
         let _ = std::fs::remove_file(path);
     }

@@ -172,7 +172,10 @@ if [[ -n ${PREV_BIN:-} ]] && [[ -x "$PREV_BIN" ]]; then
         else
             # chat batch 2/3: do not boot the binary restore failed to replace —
             # that is the failing new build; surface the failure instead.
+            # Deepseek review r1: distinct exit code — falling through made the
+            # drill exit 0 (warn's status) with the host down.
             warn "restore copy failed; previous binary NOT restarted"
+            exit 4
         fi
     else
         # F-58 (review R1 round 3): cp over a live executable hits ETXTBSY.
@@ -187,6 +190,7 @@ if [[ -n ${PREV_BIN:-} ]] && [[ -x "$PREV_BIN" ]]; then
             systemctl restart ramshield.service 2>/dev/null || true
         else
             warn "restore copy failed; unit left stopped for operator"
+            exit 4
         fi
     fi
 fi

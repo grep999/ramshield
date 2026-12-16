@@ -1259,8 +1259,10 @@ mod recovery_boundary_tests {
         .expect("append");
         wal.flush().expect("flush");
 
-        // Corrupt a byte deep in the segment body (past the header) so the
-        // CRC check fails on replay. Segment name per ramwal seg_path.
+        // Corrupt a byte in the MIDDLE of the segment body so the CRC check
+        // fails on replay deterministically: the last byte can land in the
+        // truncated-tail/padding region the WAL skips on recovery, making the
+        // expect_err flaky. Segment name per ramwal seg_path.
         let seg = std::fs::read_dir(&dir)
             .expect("read dir")
             .filter_map(|e| e.ok())
@@ -1272,7 +1274,7 @@ mod recovery_boundary_tests {
             .open(&seg)
             .expect("open seg");
         let len = f.metadata().expect("meta").len();
-        f.seek(std::io::SeekFrom::Start(len.saturating_sub(1)))
+        f.seek(std::io::SeekFrom::Start(len / 2))
             .expect("seek");
         f.write_all(&[0xFF]).expect("corrupt");
         drop(f);
