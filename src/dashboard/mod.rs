@@ -558,6 +558,24 @@ async fn api_stream(
             serde_json::json!({"stage":"detection","unit":"IPs","ingress":snapshot.pipeline.promoted,"drops":0}),
             serde_json::json!({"stage":"enforcement","unit":"blocks","ingress":snapshot.pipeline.blocked,"drops":0}),
         ];
+        // F-10 Part A: the replay-cliff metric rides inside the mesh module
+        // object so the shipped page reads one shape. Computed before the
+        // json! literal (statements are not allowed inside it).
+        let mut mesh_payload = modules
+            .iter()
+            .find(|m| m.label == "Mesh")
+            .map(|m| m.detail.clone())
+            .unwrap_or_else(|| serde_json::json!({}));
+        // F-10 Part A: the metric lives in the mesh crate, which is an
+        // optional dependency — gate it so the default (mesh-less) build keeps
+        // compiling; without the feature the page shows the ||0 fallback.
+        #[cfg(feature = "mesh")]
+        if let Some(obj) = mesh_payload.as_object_mut() {
+            obj.insert(
+                "replay_cache_full_rejections_total".to_string(),
+                serde_json::json!(ramshield_mesh::transport::replay_cache_full_rejections()),
+            );
+        }
         let payload = serde_json::json!({
             "ts": snapshot.ts_ms,
             "ts_ms": snapshot.ts_ms,
@@ -598,10 +616,7 @@ async fn api_stream(
             "forecasting": modules.iter().find(|m| m.label == "Forecasting").map(|m| m.detail.clone()).unwrap_or_else(|| serde_json::json!({})),
             "cgnat": modules.iter().find(|m| m.label == "CGNAT").map(|m| m.detail.clone()).unwrap_or_else(|| serde_json::json!({})),
             "analytics": modules.iter().find(|m| m.label == "Analytics").map(|m| m.detail.clone()).unwrap_or_else(|| serde_json::json!({})),
-            "mesh": {
-                "replay_cache_full_rejections_total": ramshield_mesh::transport::replay_cache_full_rejections()
-            },
-            "mesh_detail": modules.iter().find(|m| m.label == "Mesh").map(|m| m.detail.clone()).unwrap_or_else(|| serde_json::json!({})),
+            "mesh": mesh_payload,
             "system": {
                 "cpu_pct": snapshot.cpu_usage,
                 "rss_mb": snapshot.memory_usage_mb,
@@ -695,7 +710,9 @@ mod tests {
             .nth(1)
             .expect("the quarantine table must exist");
         let head_section = &table[..table.find("</thead>").expect("the table must have a head")];
-        let head = head_section.matches("<th>").count();
+        // Headers may carry attributes (sortable headers are `<th class=…>`),
+        // so count `<th` starts and exclude the `<thead>` tag itself.
+        let head = head_section.matches("<th").count() - head_section.matches("<thead").count();
         assert_eq!(
             head, 5,
             "the quarantine table's header count changed: {head}"
