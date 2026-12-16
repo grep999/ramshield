@@ -527,11 +527,16 @@ async fn duplicate_decision_is_idempotent() {
     // One dataplane op AND the cached result is what the retry consumer gets:
     // `blocked_ips.len()==1` alone passes even if the block is re-projected.
     assert_eq!(s.blocked_ips.len(), 1);
+    // Snapshot under one lock: the assert's message arg re-locking while the
+    // scrutinee guard is alive deadlocks the same thread on failure — the
+    // panic would hang instead of reporting.
+    let (applied, snap) = {
+        let g = log.lock().unwrap();
+        (g.len(), format!("{g:?}"))
+    };
     assert_eq!(
-        log.lock().unwrap().len(),
-        1,
-        "duplicate decision must not re-apply to the dataplane: {:?}",
-        log.lock().unwrap()
+        applied, 1,
+        "duplicate decision must not re-apply to the dataplane: {snap}"
     );
     assert_eq!(
         first, second,
