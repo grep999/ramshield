@@ -1274,8 +1274,7 @@ mod recovery_boundary_tests {
             .open(&seg)
             .expect("open seg");
         let len = f.metadata().expect("meta").len();
-        f.seek(std::io::SeekFrom::Start(len / 2))
-            .expect("seek");
+        f.seek(std::io::SeekFrom::Start(len / 2)).expect("seek");
         f.write_all(&[0xFF]).expect("corrupt");
         drop(f);
 
