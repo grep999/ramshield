@@ -827,7 +827,7 @@ mod tests {
             let s1 = slot.seq.load(Ordering::Acquire);
             let t = slot.tier.load(Ordering::Acquire);
             let s2 = slot.seq.load(Ordering::Acquire);
-            if s1 == s2 && s1 % 2 == 0 {
+            if s2 == s1 && s1.is_multiple_of(2) {
                 break (s1, t, s2);
             }
         };
