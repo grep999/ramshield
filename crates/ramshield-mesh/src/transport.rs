@@ -3769,6 +3769,23 @@ mod frame_tests {
                 "frame buffer must never exceed MAX_FRAME"
             );
         }
+        // Random halves almost always contain a newline (each push takes the
+        // frame-complete branch and stops at it), so the corpus above cannot
+        // reach the rejection path by chance. Pin it directly, both ways:
+        // (1) a single oversized newline-free input, (2) cumulative overflow
+        // across pushes — the no-op-Ok impl passes every per-case assert.
+        let oversized = vec![b'x'; MAX_FRAME + 1];
+        let mut line = Vec::with_capacity(MAX_FRAME + 16);
+        let err = push_frame_bytes(&mut line, &oversized)
+            .expect_err("MAX_FRAME+1 input must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let half = vec![b'y'; MAX_FRAME / 2 + 8];
+        let mut line = Vec::new();
+        assert!(!push_frame_bytes(&mut line, &half).expect("first half fits"));
+        let err = push_frame_bytes(&mut line, &half)
+            .expect_err("cumulative push overflow must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(line.len() <= MAX_FRAME);
     }
 
     #[test]

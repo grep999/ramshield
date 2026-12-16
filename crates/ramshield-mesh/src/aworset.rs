@@ -2163,8 +2163,9 @@ mod tests {
 
         // Chat-audit batch 3: this was pure smoke (len 0 on a fresh struct).
         // Pin the real property: an empty mesh must round-trip through the
-        // snapshot wire shape without inventing entries, and a merged empty
-        // snapshot must be a no-op that reports false (nothing changed).
+        // snapshot wire shape without inventing entries, and restoring an
+        // empty snapshot over a fresh mesh must stay a no-op (nothing
+        // invented, nothing lost).
         let snapshot = mesh.export_snapshot();
         assert!(snapshot.blocks.is_empty());
         assert!(snapshot.unblocks.is_empty());
@@ -2176,6 +2177,10 @@ mod tests {
             serde_json::from_slice(&wire).expect("empty snapshot must deserialize");
         assert_eq!(back.blocks.len(), 0);
         assert_eq!(back.unblocks.len(), 0);
+        // Restore of the empty snapshot must not invent state either.
+        mesh.restore_snapshot(&back);
+        let after = mesh.export_snapshot();
+        assert!(after.blocks.is_empty() && after.unblocks.is_empty());
     }
 
     #[test]
