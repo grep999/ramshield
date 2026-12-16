@@ -871,6 +871,42 @@ async fn enforce_rejects_block_cidr_covering_protected() {
     );
 }
 
+/// Chat review batch 1 (hive b351dc54): the b050411b guard inside
+/// `restore_cidr_blocks` must fire when the fn is called DIRECTLY — not only
+/// through the replay wrapper. 127.0.0.0/8 covers loopback (static-classes arm
+/// fires even with an empty configured list and unseeded floor); an unrelated
+/// /24 must still restore, so the guard does not over-fire on no-protected-host
+/// configs. (Chat proposed 0.0.0.0/8 — refuted by probe: /8 pins the first
+/// octet, so 0.0.0.0/8 does NOT contain 127.0.0.1.)
+#[test]
+fn restore_cidr_blocks_direct_guard() {
+    let store = Arc::new(Store::new(16));
+    store
+        .traffic
+        .ram_limit_mb
+        .store(512, std::sync::atomic::Ordering::Relaxed);
+    let mut s = EnforcementService::new(
+        store,
+        Arc::new(Metrics::new()),
+        Box::new(RecordingApplier::new()),
+        Arc::new(AtomicBool::new(false)),
+    );
+    // deliberately empty protected list: the static-classes arm of the guard
+    // must carry this alone
+    s.restore_cidr_blocks([("127.0.0.0/8".parse().unwrap(), 0u64)]);
+    let loopback_all: IpNetwork = "127.0.0.0/8".parse().unwrap();
+    assert!(
+        !s.store.active_cidrs.contains_key(&loopback_all),
+        "restore must not arm the loopback prefix (direct call)"
+    );
+    let unrelated: IpNetwork = "198.51.100.0/24".parse().unwrap();
+    s.restore_cidr_blocks([(unrelated, 0u64)]);
+    assert!(
+        s.store.active_cidrs.contains_key(&unrelated),
+        "unrelated CIDR must still restore (guard must not over-fire)"
+    );
+}
+
 /// F-04: WAL CIDR replay must not restore prefixes covering loopback or the
 /// configured protected set — a 0.0.0.0/8 self-block in the WAL would
 /// otherwise re-cut the control plane on every boot.
