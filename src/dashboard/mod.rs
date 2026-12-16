@@ -1005,7 +1005,12 @@ mod tests {
             "xdp_active",
             "wal_lsn",
         ] {
-            assert!(raw.get(key).is_some(), "snapshot must expose {key}");
+            // `is_some()` alone passes a `null`-serialized field — a renamed or
+            // split schema would still green. Reject null too.
+            assert!(
+                raw.get(key).map(|v| !v.is_null()).unwrap_or(false),
+                "snapshot must expose {key} with a real value"
+            );
         }
 
         let json: DashboardSnapshot = serde_json::from_slice(&body).unwrap();
