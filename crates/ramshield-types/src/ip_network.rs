@@ -294,7 +294,11 @@ mod tests {
             64,
         )
         .unwrap();
-        assert_eq!(ipv6_net.prefix_bytes().len(), 8);
+        // 2001:db8::/64 → the first 8 octets in bytes.
+        assert_eq!(
+            ipv6_net.prefix_bytes(),
+            vec![0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0]
+        );
     }
 
     #[test]

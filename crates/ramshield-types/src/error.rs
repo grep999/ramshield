@@ -94,4 +94,43 @@ mod block_reason_tests {
         );
         assert_eq!(BlockReason::L7Cost.as_str(), "l7_cost");
     }
+
+    #[test]
+    fn legacy_aliases_map_to_canonical_variants() {
+        // The alias arms mirror src/enforcement parse_reason; a broken arm
+        // passes the round-trip test above because aliases have no as_str.
+        assert_eq!(
+            BlockReason::from_reason_str("syn_flood"),
+            Some(BlockReason::HighRps)
+        );
+        assert_eq!(
+            BlockReason::from_reason_str("volumetric"),
+            Some(BlockReason::HighRps)
+        );
+        assert_eq!(
+            BlockReason::from_reason_str("slowloris"),
+            Some(BlockReason::HighRps)
+        );
+        assert_eq!(
+            BlockReason::from_reason_str("anomaly"),
+            Some(BlockReason::EntropyAnomaly)
+        );
+        assert_eq!(
+            BlockReason::from_reason_str("manual_block"),
+            Some(BlockReason::ManualBlock)
+        );
+    }
+
+    #[test]
+    fn mesh_reason_strings_fall_back_to_manual_block() {
+        // Mesh gossip emits non-canonical tokens; the documented safe
+        // fallback is ManualBlock, not None (which would drop the block).
+        for tok in ["mesh_final", "mesh_purge", "mesh-final", "mesh-purge"] {
+            assert_eq!(
+                BlockReason::from_reason_str(tok),
+                Some(BlockReason::ManualBlock),
+                "mesh token {tok} must fall back to ManualBlock"
+            );
+        }
+    }
 }

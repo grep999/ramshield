@@ -89,6 +89,10 @@ mod tests {
     #[test]
     fn cidr_target_preserves_normalized_network() {
         let cidr = IpNetwork::new("192.0.2.17".parse().unwrap(), 24).unwrap();
+        // Addr normalization alone passes even if prefix_len is mangled;
+        // pin the prefix and the wire Display too.
         assert_eq!(cidr.addr().to_string(), "192.0.2.0");
+        assert_eq!(cidr.prefix_len(), 24);
+        assert_eq!(cidr.to_string(), "192.0.2.0/24");
     }
 }
