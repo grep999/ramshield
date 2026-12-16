@@ -89,7 +89,7 @@ fn rtbh_adapter_emits_update_for_v4_32() {
             // COMMUNITY is path-attribute type 8 (RFC 1997).
             8 => {
                 assert_eq!(alen % 4, 0, "COMMUNITY values are 4-byte pairs");
-                for pair in value.chunks_exact(4) {
+                for pair in value.as_chunks::<4>().0 {
                     communities.push((
                         u16::from_be_bytes([pair[0], pair[1]]),
                         u16::from_be_bytes([pair[2], pair[3]]),
