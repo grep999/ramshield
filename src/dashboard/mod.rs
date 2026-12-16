@@ -561,7 +561,7 @@ async fn api_stream(
         // F-10 Part A: the replay-cliff metric rides inside the mesh module
         // object so the shipped page reads one shape. Computed before the
         // json! literal (statements are not allowed inside it).
-        let mesh_payload = modules
+        let mut mesh_payload = modules
             .iter()
             .find(|m| m.label == "Mesh")
             .map(|m| m.detail.clone())
