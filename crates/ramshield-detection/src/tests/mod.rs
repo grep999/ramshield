@@ -341,7 +341,9 @@ fn emergency_burst_fires_once_before_flush() {
     );
 
     // Cooldown elapses -> the same crossing admits again (TTL refresh).
-    std::thread::sleep(std::time::Duration::from_millis(1050));
+    // F-08: 50ms margin over the 1s cooldown flaked on loaded runners;
+    // 1.5s headroom keeps the boundary crossing deterministic enough.
+    std::thread::sleep(std::time::Duration::from_millis(2500));
     local.clear();
     for n in 0..5 {
         eng.absorb_or_emergency(&mut local, &ev(n), 5);

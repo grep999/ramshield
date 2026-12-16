@@ -345,7 +345,10 @@ async fn invalid_signature_frame_never_enters_receive_queue() {
         .expect("write forged frame");
     drop(stream);
 
-    sleep(Duration::from_millis(100)).await;
+    // F-08: the rejection is synchronous in the read loop, but on a loaded
+    // runner 100ms could false-pass before the frame is even read. A full
+    // second gives the receiver ample chance to (wrongly) admit it.
+    sleep(Duration::from_millis(1000)).await;
     assert!(
         receiver.drain().await.is_empty(),
         "unauthenticated frame must not enter the receive queue"
