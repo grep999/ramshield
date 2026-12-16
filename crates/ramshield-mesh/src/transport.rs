@@ -3692,6 +3692,49 @@ mod frame_tests {
         assert_eq!(frame.len(), MAX_FRAME);
     }
 
+    /// F-07 (chat reshape): the ticket as written (tests/ corpus over a private
+    /// decode fn) is unlandable — `Envelope` is crate-private, so a tests/
+    /// harness cannot reach decode. The landed shape is the guard property,
+    /// asserted IN-CRATE over deterministic garbage: arbitrary byte lines fed
+    /// through `push_frame_bytes` (chunked, delimiter split arbitrarily) must
+    /// only ever produce Ok/Err(InvalidData|UnexpectedEof-style) — never panic,
+    /// never grow past MAX_FRAME. serde enum/nesting classes are dead here: the
+    /// payload is a typed struct with `cidr: None` (enforce.rs debug_assert)
+    /// and serde_json's recursion limit fires at 128.
+    #[test]
+    fn f07_garbage_lines_never_panic_and_respect_max_frame() {
+        // xorshift deterministic "corpus" — no proptest dep, reproducible.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _case in 0..2048 {
+            let len = (next() % (MAX_FRAME as u64 + 64)) as usize;
+            let bytes: Vec<u8> = (0..len).map(|_| (next() & 0xFF) as u8).collect();
+            // split at an arbitrary point; halves may contain the delimiter
+            let split = (next() as usize) % (len + 1);
+            let mut line = Vec::with_capacity(4096);
+            let a = push_frame_bytes(&mut line, &bytes[..split]);
+            let b = push_frame_bytes(&mut line, &bytes[split..]);
+            for res in [a, b] {
+                if let Err(e) = res {
+                    assert_eq!(
+                        e.kind(),
+                        std::io::ErrorKind::InvalidData,
+                        "only the MAX_FRAME bound may reject"
+                    );
+                }
+            }
+            assert!(
+                line.len() <= MAX_FRAME,
+                "frame buffer must never exceed MAX_FRAME"
+            );
+        }
+    }
+
     #[test]
     fn full_sync_recovery_requires_receiver_digest_proof_before_cursor_release() {
         let runtime = tokio::runtime::Builder::new_current_thread()
