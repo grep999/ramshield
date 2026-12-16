@@ -197,6 +197,10 @@ mod tests {
         assert_eq!(s.check_and_record("kA", &[1; 32]), Err("replay"));
         assert_eq!(s.check_and_record("kB", &[4; 32]), Ok(()));
         assert_eq!(s.len(), 3);
+        // Isolation both ways: kB must reach its OWN cap independently —
+        // kA's saturation neither consumed kB's budget nor the global cap.
+        assert_eq!(s.check_and_record("kB", &[5; 32]), Ok(()));
+        assert_eq!(s.check_and_record("kB", &[6; 32]), Err("capacity"));
     }
 
     #[test]
