@@ -67,7 +67,7 @@ fn replay_store_distinguishes_nonces() {
 
     assert!(store.check_and_record("k1", n1).is_ok());
     // Same nonce replayed -> reject.
-    assert!(store.check_and_record("k1", n1).is_err());
+    assert_eq!(store.check_and_record("k1", n1), Err("replay"));
     // Different nonce -> accept.
     assert!(store.check_and_record("k1", n2).is_ok());
 }
@@ -113,11 +113,12 @@ fn replay_store_capacity_rejects_without_evicting_live() {
         );
     }
     // Further inserts must fail closed without dropping live markers.
-    assert!(
-        store.check_and_record("k1", b"overflow").is_err(),
+    assert_eq!(
+        store.check_and_record("k1", b"overflow"),
+        Err("capacity"),
         "saturated store must reject new nonces"
     );
     assert_eq!(store.len(), cap);
     // Original markers remain replay-protected.
-    assert!(store.check_and_record("k1", b"n0").is_err());
+    assert_eq!(store.check_and_record("k1", b"n0"), Err("replay"));
 }

@@ -63,7 +63,7 @@ When `ipc.auth_keys` is non-empty, every frame MUST carry an `auth` envelope:
 {"auth":{"key_id":"k1","ts_ms":1696000000000,"sig":"<hex>"},"type":"block_ip","ip":"1.2.3.4","reason":"manual","ttl_secs":300}
 ```
 
-- **HMAC-SHA256** over `<ts_ms>.<key_id><payload>` (payload = compact JSON of the frame without `auth`).
+- **HMAC-SHA256** over `<ts_ms>.<u64_le(key_id_len)><key_id><payload>` (payload = compact JSON of the frame without `auth`; the 8-byte little-endian length prefix makes the key-id/payload boundary unambiguous).
 - **Clock skew**: ±10 s (`MAX_CLOCK_SKEW_MS`).
 - **Replay protection**: mandatory in production — `verify_authenticated` requires a `&ReplayStore`. The server constructs one bounded LRU store at startup; production IPC never passes `None`.
 - **Identity (P1)**: the verified `key_id` becomes the `actor` field on every enforcement command — no hard-coded `"admin"`. (This holds only in authenticated mode; see *Default posture* above.)

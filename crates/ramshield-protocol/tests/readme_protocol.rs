@@ -16,12 +16,15 @@ const README: &str = include_str!("../README.md");
 #[test]
 fn readme_states_the_real_mac_input_layout() {
     // The README spells the layout out in prose and in the formula below it.
+    // The u64_le length prefix (C-20261216-19) makes the key-id/payload
+    // boundary unambiguous; the old prefix-free layout aliased ("k1", b"2x")
+    // with ("k12", b"x").
     assert!(
-        README.contains("`ts_ms` ++ `\".\"` ++ `key_id` ++ `payload`"),
-        "the README must state the MAC input as ts_ms ++ \".\" ++ key_id ++ payload"
+        README.contains("`ts_ms` ++ `\".\"` ++ `u64_le(key_id.len())` ++ `key_id` ++"),
+        "the README must state the MAC input with the key_id length prefix"
     );
     assert!(
-        README.contains("HMAC-SHA256(key, \"<ts_ms>.<key_id><payload>\")"),
+        README.contains("HMAC-SHA256(key, \"<ts_ms>.<u64_le(key_id_len)><key_id><payload>\")"),
         "the README must give the signing formula"
     );
     assert!(
@@ -82,10 +85,11 @@ fn readme_formula_recomputed_matches_sign() {
     const TS: u64 = 1_734_000_000_123;
     const PAYLOAD: &[u8] = b"{\"op\":\"block\"}";
 
-    // The documented input: HMAC-SHA256(key, "<ts_ms>.<key_id><payload>")
+    // The documented input: HMAC-SHA256(key, "<ts_ms>.<u64_le(key_id_len)><key_id><payload>")
     let mut mac = Hmac::<Sha256>::new_from_slice(KEY).unwrap();
     mac.update(TS.to_string().as_bytes());
     mac.update(b".");
+    mac.update(&(KEY_ID.len() as u64).to_le_bytes());
     mac.update(KEY_ID.as_bytes());
     mac.update(PAYLOAD);
     let documented = hex::encode(mac.finalize().into_bytes());

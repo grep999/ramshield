@@ -31,10 +31,16 @@ pub const MAX_CLOCK_SKEW_MS: u64 = 10_000;
 /// `key_id` is bound into the MAC input (after `ts_ms`) so two key_ids
 /// holding identical key bytes produce different signatures — a frame
 /// captured under `k1` can't be accepted under `k2`.
+///
+/// MAC input layout: `ts_ms ++ "." ++ u64_le(key_id.len()) ++ key_id ++ payload`.
+/// The u64 length prefix makes the key_id/payload boundary unambiguous:
+/// without it, `("k1", b"2x")` and `("k12", b"x")` produce identical MAC
+/// inputs and a frame signed under one key id verifies under another.
 pub fn sign(key: &[u8], key_id: &str, ts_ms: u64, payload: &[u8]) -> Result<String, &'static str> {
     let mut mac = HmacSha256::new_from_slice(key).map_err(|_| "bad key")?;
     mac.update(ts_ms.to_string().as_bytes());
     mac.update(b".");
+    mac.update(&(key_id.len() as u64).to_le_bytes());
     mac.update(key_id.as_bytes());
     mac.update(payload);
     Ok(hex::encode(mac.finalize().into_bytes()))
@@ -69,6 +75,7 @@ pub fn verify(
     let mut mac = HmacSha256::new_from_slice(key).map_err(|_| "bad key")?;
     mac.update(ts_ms.to_string().as_bytes());
     mac.update(b".");
+    mac.update(&(key_id.len() as u64).to_le_bytes());
     mac.update(key_id.as_bytes());
     mac.update(payload);
     let expected = mac.finalize().into_bytes();
@@ -151,25 +158,27 @@ mod tests {
 
     /// I-024: the MAC input layout is a wire protocol, so pin it byte for
     /// byte. The digest below was computed independently of this crate
-    /// (HMAC-SHA256 over `ts_ms` ++ "." ++ key_id ++ payload), not by calling
-    /// `sign` - a test that recomputes the value with the same code it is
-    /// testing proves nothing.
+    /// (HMAC-SHA256 over `ts_ms ++ "." ++ u64_le(key_id.len()) ++ key_id
+    /// ++ payload`), not by calling `sign` — a test that recomputes the
+    /// value with the same code it is testing proves nothing.
     ///
-    /// The README documented `"{ts_ms}:{payload}"`, a different separator and
-    /// no key_id, so an implementer following it produced signatures this
-    /// crate rejects.
+    /// Layout history: the original `ts_ms ++ "." ++ key_id ++ payload`
+    /// aliased `("k1", b"2x")` with `("k12", b"x")`, so a frame signed
+    /// under one key id verified under another. The u64 length prefix was
+    /// added (breaking wire change, C-20261216-19); the golden digest was
+    /// recomputed for the new layout.
     #[test]
     fn golden_vector_pins_the_mac_input_layout() {
         const KEY: &[u8] = b"secret-key";
         const KEY_ID: &str = "k1";
         const TS_MS: u64 = 1_700_000_000_000;
         const PAYLOAD: &[u8] = br#"{"type":"check_ip","ip":"1.2.3.4"}"#;
-        const EXPECTED: &str = "3bba49ffd4684df1846e0a7af7568d43805e25daffebb33f22f911cc0a8cad8a";
+        const EXPECTED: &str = "68b2e7eb393f31387d7c6adc3c0fccbfe36def58d0a266b0313b9ad8d88d484c";
 
         let sig = sign(KEY, KEY_ID, TS_MS, PAYLOAD).expect("test key non-empty");
         assert_eq!(
             sig, EXPECTED,
-            "the MAC input layout changed: ts_ms ++ \".\" ++ key_id ++ payload"
+            "the MAC input layout changed: ts_ms ++ \".\" ++ u64_le(key_id.len()) ++ key_id ++ payload"
         );
 
         // The layout is not incidental: binding key_id means two key_ids
@@ -178,6 +187,52 @@ mod tests {
         assert_ne!(
             sig, other,
             "key_id must be bound into the MAC input, or a frame signed under one key id is valid under another"
+        );
+    }
+
+    /// C-20261216-19: without a key_id/payload boundary in the MAC input,
+    /// `("k1", b"2x")` and `("k12", b"x")` alias to the same digest — a
+    /// frame signed under `k1` verifies under `k12`. The length prefix
+    /// removes the ambiguity; this test fails if the prefix is dropped.
+    #[test]
+    fn key_id_payload_boundary_is_unambiguous() {
+        let keys = vec![
+            ("k1".to_string(), b"secret-key".to_vec()),
+            ("k12".to_string(), b"secret-key".to_vec()),
+        ];
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let sig_k1 = sign(b"secret-key", "k1", now, b"2x").expect("test key non-empty");
+        let sig_k12 = sign(b"secret-key", "k12", now, b"x").expect("test key non-empty");
+        assert_ne!(sig_k1, sig_k12, "aliased MAC inputs under the old layout");
+        // The k1 signature must NOT verify as k12 (identical key bytes).
+        assert_eq!(
+            verify(&keys, "k12", now, &sig_k1, b"x", &ReplayStore::default()),
+            Err("signature mismatch"),
+        );
+    }
+
+    /// Invalid ASCII hex must be rejected exactly like multibyte input:
+    /// `decode_hex` returns None for non-hex digit pairs, not just for
+    /// odd/multibyte input.
+    #[test]
+    fn decode_hex_rejects_invalid_ascii_hex() {
+        for s in ["zz", "0g", "gh"] {
+            assert!(
+                decode_hex(s).is_none(),
+                "invalid hex {s:?} must decode to None"
+            );
+        }
+        let keys = vec![("k1".to_string(), b"secret-key".to_vec())];
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert_eq!(
+            verify(&keys, "k1", now, "zz", b"payload", &ReplayStore::default()),
+            Err("malformed signature"),
         );
     }
 
@@ -226,10 +281,7 @@ mod tests {
             )
         });
         assert!(r.is_ok(), "verify panicked on a multibyte signature");
-        assert!(
-            r.unwrap().is_err(),
-            "a malformed signature must be rejected"
-        );
+        assert_eq!(r.unwrap(), Err("malformed signature"));
     }
 
     #[test]
@@ -295,6 +347,57 @@ mod tests {
         assert_eq!(
             verify(&keys, "k1", now, &sig, payload, &store),
             Err("replay")
+        );
+        // The store keys on the DECODED digest, not the sig_hex text:
+        // re-encoding the same signature in uppercase hex is still a replay.
+        let upper = sig.to_ascii_uppercase();
+        assert_eq!(
+            verify(&keys, "k1", now, &upper, payload, &store),
+            Err("replay"),
+        );
+    }
+
+    /// Rejected frames must not consume replay-store state: the store is
+    /// only written after the MAC compare succeeds, so a mutant that
+    /// records before verifying is caught by the len() assertion.
+    #[test]
+    fn rejected_frames_do_not_pollute_replay_store() {
+        let keys = vec![("k1".to_string(), b"secret-key".to_vec())];
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let sig = sign(b"secret-key", "k1", now, b"honest payload").expect("test key non-empty");
+        let store = ReplayStore::new(10, Duration::from_secs(1));
+        assert_eq!(
+            verify(&keys, "k1", now, &sig, b"evil payload", &store),
+            Err("signature mismatch"),
+        );
+        assert_eq!(
+            verify(&keys, "k1", now, &sig, b"evil payload", &store),
+            Err("signature mismatch"),
+            "a rejected frame must not be recorded as a nonce",
+        );
+        assert_eq!(store.len(), 0, "store must stay empty after rejections");
+    }
+
+    /// Store saturation surfaces as `Err("capacity")` through verify, not
+    /// as a swallowed error or a fake replay verdict.
+    #[test]
+    fn verify_propagates_store_capacity_error() {
+        let keys = vec![("k1".to_string(), b"secret-key".to_vec())];
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let payload = b"x";
+        let store = ReplayStore::new(1, Duration::from_secs(60));
+        // Saturate the single slot without going through verify.
+        store.check_and_record("k1", b"preexisting").expect("fill");
+        let sig = sign(b"secret-key", "k1", now, payload).expect("test key non-empty");
+        assert_eq!(
+            verify(&keys, "k1", now, &sig, payload, &store),
+            Err("capacity"),
         );
     }
 }

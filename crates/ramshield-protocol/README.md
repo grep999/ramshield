@@ -137,12 +137,15 @@ pub fn verify(
 ) -> Result<(), &'static str>
 ```
 
-**The MAC input is `ts_ms` ++ `"."` ++ `key_id` ++ `payload`** — the decimal
-timestamp, a single `.` separator, the key id, then the payload bytes, with
-no trailing separator:
+**The MAC input is `ts_ms` ++ `"."` ++ `u64_le(key_id.len())` ++ `key_id` ++
+`payload`** — the decimal timestamp, a single `.` separator, an 8-byte
+little-endian key-id length prefix, the key id, then the payload bytes, with
+no trailing separator. The length prefix makes the key-id/payload boundary
+unambiguous: without it, `("k1", b"2x")` and `("k12", b"x")` alias to the
+same MAC input.
 
 ```
-HMAC-SHA256(key, "<ts_ms>.<key_id><payload>")
+HMAC-SHA256(key, "<ts_ms>.<u64_le(key_id_len)><key_id><payload>")
 ```
 
 `key_id` is inside the MAC input on purpose: two key ids holding identical
