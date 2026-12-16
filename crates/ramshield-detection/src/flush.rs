@@ -432,4 +432,26 @@ mod histogram_tests {
         let total: u64 = a.iter().sum();
         assert_eq!(total, (1..=600).map(|n| (n % 17 + 1) as u64).sum::<u64>());
     }
+
+    // Chat-audit batch 5: the bucket MAPPING itself was never pinned — only
+    // order-stability and sum conservation. Pin the fold formula end-to-end:
+    // a known subnet key must land in the bucket the documented rule
+    // (key = lo ^ hi, bucket = key % 256) predicts, alone in it.
+    #[test]
+    fn histogram_bucket_mapping_matches_the_documented_fold() {
+        let mut m: HashMap<SubnetKey, (u32, Vec<IpAddr>)> = HashMap::new();
+        let sk: SubnetKey = 1u128 << 64; // lo = 0, hi = 1 → key = 1 → bucket 1
+        m.insert(sk, (7, Vec::new()));
+        let hist = subnet_histogram(&m);
+        assert_eq!(
+            hist[1], 7,
+            "subnet 1<<64 must land in bucket 1 with its count"
+        );
+        let nonzero: Vec<usize> = (0..256).filter(|&b| hist[b] != 0).collect();
+        assert_eq!(
+            nonzero,
+            vec![1],
+            "exactly the predicted bucket is populated"
+        );
+    }
 }
