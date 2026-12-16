@@ -37,7 +37,15 @@ proptest! {
         let _ = std::fs::write(&path, format!("{prefix}{suffix}"));
         let res = ramshield_config::Config::from_toml_file(path.to_str().unwrap());
         let _ = std::fs::remove_file(&path);
-        let _: Result<ramshield_config::Config, anyhow::Error> = res;
+        // Ok is legitimate (empty/whitespace toml parses to defaults); an Err
+        // must carry a non-empty parser message — a blank error is the
+        // "fails loudly but uselessly" failure mode this guards.
+        if let Err(e) = res {
+            assert!(
+                !e.to_string().trim().is_empty(),
+                "partial toml must fail with a non-empty error message"
+            );
+        }
     }
 }
 

@@ -243,10 +243,24 @@ fn zero_detection_windows_are_rejected() {
 fn resource_limits_are_bounded() {
     let mut cfg = Config::default();
     cfg.engine.worker_threads = 257;
-    assert!(cfg.validate().is_err());
+    let err = cfg.validate().expect_err("257 workers must be rejected");
+    // Pin the message: a validator firing for the wrong field would still
+    // satisfy a bare is_err().
+    assert!(
+        err.to_string()
+            .contains("worker_threads must be <= 256 (got 257)"),
+        "wrong validator fired: {err}"
+    );
     cfg.engine.worker_threads = 1;
     cfg.ipc.max_connections = 8193;
-    assert!(cfg.validate().is_err());
+    let err = cfg
+        .validate()
+        .expect_err("8193 ipc connections must be rejected");
+    assert!(
+        err.to_string()
+            .contains("ipc.max_connections should not exceed 1,024"),
+        "wrong validator fired: {err}"
+    );
 }
 
 #[test]
