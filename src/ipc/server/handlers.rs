@@ -177,13 +177,15 @@ fn handle_discovery_summary(ctx: &RequestContext<'_>) -> Response {
     }
 }
 
-struct RequestContext<'a> {
-    engine: &'a Arc<Engine>,
-    event_tx: &'a Sender<ConnectionEvent>,
-    store: &'a Store,
-    enforcement_tx: &'a mpsc::Sender<EnforceCommand>,
-    dropped_events: &'a Arc<AtomicU64>,
-    actor: String,
+// `pub(crate)` fields: the server tests drive the real handler with a
+// saturated queue, so they must construct the context honestly.
+pub(crate) struct RequestContext<'a> {
+    pub(crate) engine: &'a Arc<Engine>,
+    pub(crate) event_tx: &'a Sender<ConnectionEvent>,
+    pub(crate) store: &'a Store,
+    pub(crate) enforcement_tx: &'a mpsc::Sender<EnforceCommand>,
+    pub(crate) dropped_events: &'a Arc<AtomicU64>,
+    pub(crate) actor: String,
 }
 
 /// A handler received a request variant meant for another handler.
@@ -251,7 +253,7 @@ fn handle_check_ip(req: Request, ctx: &RequestContext<'_>) -> Response {
     }
 }
 
-fn handle_block_ip(req: Request, ctx: &RequestContext<'_>) -> Response {
+pub(crate) fn handle_block_ip(req: Request, ctx: &RequestContext<'_>) -> Response {
     let RequestContext {
         engine,
         enforcement_tx,
@@ -504,6 +506,21 @@ fn handle_get_ip_stats(req: Request, ctx: &RequestContext<'_>) -> Response {
                     bytes_in: rec.bytes_in,
                     first_seen_s: rec.first_seen_ns / 1_000_000_000,
                     last_seen_s: rec.last_seen_ns / 1_000_000_000,
+                })
+            } else if store.is_blocked_by_cidr(&ip_addr).is_some() {
+                // F-38: a CIDR-covered address is actively blocked at the
+                // dataplane even without a per-IP record; reporting
+                // "not_tracked" here contradicted handle_check_ip on the
+                // same port.
+                Response::IpDetail(crate::ipc::IpDetail {
+                    ip,
+                    count: 0,
+                    ewma_rps: 0.0,
+                    threat: 0.0,
+                    state: "blocked_by_cidr".into(),
+                    bytes_in: 0,
+                    first_seen_s: 0,
+                    last_seen_s: 0,
                 })
             } else {
                 Response::IpDetail(crate::ipc::IpDetail {
@@ -797,5 +814,36 @@ mod tests {
         assert!(validate_reason("carriage\rreturn").is_err());
         assert!(validate_reason("bell\u{7}").is_err());
         assert!(validate_reason("esc\u{1b}[31m").is_err());
+
+        // Chat-audit batch 2: `should_shed` was extracted (T2) so the
+        // production decision could be driven by a test — but no test drove
+        // it. This is that test: the classifier must shed ONLY routine
+        // low-signal traffic once the 75% watermark is crossed, and never
+        // shed attack telemetry below it or at it.
+        // watermark = capacity * 3 / 4.
+        let cap = 8_192;
+        let wm = cap * 3 / 4; // 6144
+        let low = |n: usize| should_shed(n, cap, 200, 0, 512);
+        assert!(!low(0) && !low(wm - 1), "below the watermark nothing sheds");
+        assert!(low(wm), "at the watermark a routine 200 sheds");
+        assert!(low(wm + 1), "above the watermark a routine 200 sheds");
+        // Attack telemetry is never shed, however deep the queue is.
+        assert!(
+            !should_shed(wm + 1, cap, 403, 0, 512),
+            "4xx telemetry is protected"
+        );
+        assert!(
+            !should_shed(wm + 1, cap, 200, 7, 512),
+            "a fingerprinted producer is protected"
+        );
+        assert!(
+            !should_shed(wm + 1, cap, 200, 0, 65_537),
+            "an oversized payload is evidence, not routine traffic"
+        );
+        // Boundary of the payload rule itself: exactly 64 KiB is still low-signal.
+        assert!(should_shed(wm, cap, 200, 0, 65_536));
+        // The watermark saturates instead of overflowing at absurd capacities.
+        let wm_max = shed_watermark(usize::MAX);
+        assert!(wm_max > 0, "saturating mul must not wrap to zero or panic");
     }
 }

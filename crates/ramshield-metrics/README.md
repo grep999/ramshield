@@ -273,7 +273,7 @@ Measured in the workspace `hot_paths` bench (see `docs/archive/BENCHMARKS_0.3.4.
 
 ## Testing
 
-20 tests: JSON-cache invalidation for the block log and the batch history,
+35 tests: JSON-cache invalidation for the block log and the batch history,
 the 1-second Prometheus render cache, the ingest depth and peak gauges,
 the IPC rejection breakdown series, the bloom series and the k=2
 false-positive formula, the XDP staleness and apply-failure counters, the

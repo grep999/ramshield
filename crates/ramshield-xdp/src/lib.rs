@@ -212,9 +212,19 @@ mod tests {
             .collect();
         for ip in &ips {
             assert_eq!(xdp_map_for(*ip), "BLOCKLIST");
+            let IpAddr::V4(v4) = ip else {
+                unreachable!("v4 test list")
+            };
             let key = BlocklistKey::from_ip(*ip);
-            // Key must be reconstructable from the same IP (roundtrip)
-            assert_eq!(BlocklistKey::from_ip(*ip), key);
+            // Pin the C wire layout, not a self-roundtrip: `from_ip` compared
+            // against itself passes on any impl. key[0] = saddr in network
+            // order, upper 96 bits zero (same contract wire_contract_v4 pins).
+            assert_eq!(
+                &key.0[..4],
+                &v4.octets(),
+                "{ip}: key[0] must be the address"
+            );
+            assert_eq!(&key.0[4..], &[0u8; 12], "{ip}: upper 96 bits must be zero");
         }
     }
 
@@ -232,8 +242,13 @@ mod tests {
         .collect();
         for ip in &ips {
             assert_eq!(xdp_map_for(*ip), "BLOCKLIST6");
+            let IpAddr::V6(v6) = ip else {
+                unreachable!("v6 test list")
+            };
             let key = BlocklistKey::from_ip(*ip);
-            assert_eq!(BlocklistKey::from_ip(*ip), key);
+            // Pin the C memcpy layout: Rust memory must equal the wire
+            // octets (same contract wire_contract_v6 pins).
+            assert_eq!(key.0, v6.octets(), "{ip}: key must equal wire octets");
         }
     }
 

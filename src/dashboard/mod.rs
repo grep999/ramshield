@@ -336,14 +336,21 @@ async fn api_set_config(
         // On loopback (dev), allow missing Origin/Referer for curl/operator convenience
         if header.is_none() {
             // Check if this is a non-loopback bind by looking for non-localhost host
+            // F-62: Host always carries a port for these binds
+            // ("127.0.0.1:9999"); compare host:port against the loopback
+            // set with the port stripped, else the dev fail-open branch is
+            // unreachable and every Origin-less POST is 403.
             let is_non_loopback = host
                 .as_ref()
                 .map(|h| {
-                    !h.eq_ignore_ascii_case("localhost")
-                        && !h.eq_ignore_ascii_case("127.0.0.1")
-                        && !h.starts_with("[::1]")
-                        && !h.starts_with("fe80:")
+                    let bare = h.split(':').next().unwrap_or(h);
+                    let bare = bare.trim_start_matches('[').trim_end_matches(']');
+                    bare.eq_ignore_ascii_case("localhost")
+                        || bare.eq_ignore_ascii_case("127.0.0.1")
+                        || bare.eq_ignore_ascii_case("::1")
+                        || bare.starts_with("fe80")
                 })
+                .map(|is_loopback| !is_loopback)
                 .unwrap_or(false);
             if is_non_loopback {
                 return true; // fail-closed: treat as cross-origin
@@ -433,16 +440,28 @@ async fn api_set_config(
     if let Some(v) = patch.engine {
         cfg.engine = v;
     }
-    if let Some(v) = patch.detection {
-        cfg.detection = v;
+    // F-37: bloom_bits / batch_channel_capacity are read once at construction;
+    // a live patch would be accepted, shown in ConfigView, and have no effect.
+    // Reject it like the dashboard section instead of lying to the operator.
+    if patch.detection.is_some() {
+        warn!("config patch rejected: detection fields require a restart");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ConfigResponse {
+                ok: false,
+                config: ConfigView::from_config(&state.engine.config.load()),
+            }),
+        );
     }
     if let Some(v) = patch.ipc {
         // A session-gated admin can relax the IPC mutation gate. That is
         // within an admin's authority, but it must not be silent: the
         // unauthenticated local mutator surface reopens for the lifetime of
         // the process.
-        if v.require_auth_for_mutations
-            && !state.engine.config.load().ipc.require_auth_for_mutations
+        // F-60: polarity fix — warn when the patch DISABLES the gate
+        // (new=false while current=true), not when it enables it.
+        if !v.require_auth_for_mutations
+            && state.engine.config.load().ipc.require_auth_for_mutations
         {
             warn!(
                 "config patch disables ipc.require_auth_for_mutations — the unauthenticated \
@@ -485,8 +504,9 @@ async fn api_set_config(
         }
     }
     if let Some(v) = patch.dashboard {
-        if v.require_auth_for_config
-            && !state.engine.config.load().dashboard.require_auth_for_config
+        // F-60: same polarity fix as the ipc gate above.
+        if !v.require_auth_for_config
+            && state.engine.config.load().dashboard.require_auth_for_config
         {
             warn!(
                 "config patch disables dashboard.require_auth_for_config — the unauthenticated \
@@ -538,6 +558,27 @@ async fn api_stream(
             serde_json::json!({"stage":"detection","unit":"IPs","ingress":snapshot.pipeline.promoted,"drops":0}),
             serde_json::json!({"stage":"enforcement","unit":"blocks","ingress":snapshot.pipeline.blocked,"drops":0}),
         ];
+        // F-10 Part A: the replay-cliff metric rides inside the mesh module
+        // object so the shipped page reads one shape. Computed before the
+        // json! literal (statements are not allowed inside it).
+        // mut only under the mesh feature (as_object_mut below); without it
+        // the mut is unused and -D warnings fails — hence the allow.
+        #[allow(unused_mut)]
+        let mut mesh_payload = modules
+            .iter()
+            .find(|m| m.label == "Mesh")
+            .map(|m| m.detail.clone())
+            .unwrap_or_else(|| serde_json::json!({}));
+        // F-10 Part A: the metric lives in the mesh crate, which is an
+        // optional dependency — gate it so the default (mesh-less) build keeps
+        // compiling; without the feature the page shows the ||0 fallback.
+        #[cfg(feature = "mesh")]
+        if let Some(obj) = mesh_payload.as_object_mut() {
+            obj.insert(
+                "replay_cache_full_rejections_total".to_string(),
+                serde_json::json!(ramshield_mesh::transport::replay_cache_full_rejections()),
+            );
+        }
         let payload = serde_json::json!({
             "ts": snapshot.ts_ms,
             "ts_ms": snapshot.ts_ms,
@@ -555,7 +596,12 @@ async fn api_stream(
                 "rejected_total": snapshot.events_rejected,
                 "frames_rejected_total": snapshot.frames_rejected_total,
                 "shed_total": snapshot.events_shed,
-                "active_connections": 0,
+                // F-61: live gauge from Metrics (previously hardcoded 0).
+                "active_connections": state
+                    .engine
+                    .metrics
+                    .ipc_active_connections
+                    .load(std::sync::atomic::Ordering::Relaxed),
                 "ring_depth": snapshot.channel_depth,
                 "ring_capacity": state.engine.channel_capacity()
             },
@@ -573,7 +619,7 @@ async fn api_stream(
             "forecasting": modules.iter().find(|m| m.label == "Forecasting").map(|m| m.detail.clone()).unwrap_or_else(|| serde_json::json!({})),
             "cgnat": modules.iter().find(|m| m.label == "CGNAT").map(|m| m.detail.clone()).unwrap_or_else(|| serde_json::json!({})),
             "analytics": modules.iter().find(|m| m.label == "Analytics").map(|m| m.detail.clone()).unwrap_or_else(|| serde_json::json!({})),
-            "mesh": modules.iter().find(|m| m.label == "Mesh").map(|m| m.detail.clone()).unwrap_or_else(|| serde_json::json!({})),
+            "mesh": mesh_payload,
             "system": {
                 "cpu_pct": snapshot.cpu_usage,
                 "rss_mb": snapshot.memory_usage_mb,
@@ -667,7 +713,9 @@ mod tests {
             .nth(1)
             .expect("the quarantine table must exist");
         let head_section = &table[..table.find("</thead>").expect("the table must have a head")];
-        let head = head_section.matches("<th>").count();
+        // Headers may carry attributes (sortable headers are `<th class=…>`),
+        // so count `<th` starts and exclude the `<thead>` tag itself.
+        let head = head_section.matches("<th").count() - head_section.matches("<thead").count();
         assert_eq!(
             head, 5,
             "the quarantine table's header count changed: {head}"
@@ -936,9 +984,64 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), 100_000)
             .await
             .unwrap();
+
+        // Chat-audit batch 0: this test used to assert one field. Now it pins
+        // (a) the wire schema — every operator-facing key must be present, a
+        // renamed/missing field is a dashboard break, and (b) fresh-engine
+        // invariants, not smoke.
+        let raw: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        for key in [
+            "ts_ms",
+            "uptime_secs",
+            "ips_tracked",
+            "blocked_total",
+            "ram_bytes",
+            "ram_limit_mb",
+            "ram_pct",
+            "ipc_requests",
+            "events_ingested",
+            "events_rejected",
+            "channel_depth",
+            "is_healthy",
+            "health_reason",
+            "protection_state",
+            "xdp_active",
+            "wal_lsn",
+        ] {
+            // `is_some()` alone passes a `null`-serialized field — a renamed or
+            // split schema would still green. Reject null too.
+            assert!(
+                raw.get(key).map(|v| !v.is_null()).unwrap_or(false),
+                "snapshot must expose {key} with a real value"
+            );
+        }
+
         let json: DashboardSnapshot = serde_json::from_slice(&body).unwrap();
-        // Uptime can be 0 for a freshly created engine with cached snapshot
-        assert!(json.events_ingested == 0);
+        // Uptime can be 0 for a freshly created engine with cached snapshot —
+        // that fact stays, but it is no longer the only thing checked.
+        assert_eq!(json.events_ingested, 0, "fresh engine has ingested nothing");
+        assert_eq!(json.blocked_total, 0, "fresh engine has blocked nothing");
+        assert_eq!(json.ips_tracked, 0, "fresh engine tracks no ips");
+        assert_eq!(json.wal_lsn, 0, "no WAL is configured for this engine");
+        assert!(
+            !json.xdp_active,
+            "a test engine attaches no XDP program; claiming active would be a lie"
+        );
+        assert!(
+            (0.0..=100.0).contains(&json.ram_pct),
+            "ram_pct is a percentage, got {}",
+            json.ram_pct
+        );
+        assert!(
+            json.ram_limit_mb > 0 || json.ram_pct == 0.0,
+            "an unset memory limit must not invent a percentage: limit={} pct={}",
+            json.ram_limit_mb,
+            json.ram_pct
+        );
+        assert!(
+            !json.health_reason.is_empty(),
+            "health_reason must always be human-readable, never empty"
+        );
     }
 
     #[tokio::test]

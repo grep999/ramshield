@@ -81,6 +81,9 @@ All crates include comprehensive test suites:
 - `ramshield-storage/tests/recovery_test.rs` — full recovery cycle
 - `ramshield-mesh/tests/mesh_acceptance.rs` — mesh acceptance criteria
 - `ramshield-protocol/tests/replay.rs` — protocol message round-trips
+- `ramshield-protocol/tests/fuzz.rs` + `ramshield-storage/tests/fuzz.rs` — property fuzz (never-panic)
+- `crates/ramshield-bgp/tests/bgp_fault_injection.rs` — BGP fault injection incl. HMAC tamper rejection
+- The lists above are representative, not exhaustive — `tests/` and per-crate `tests/` carry more (chat rule: doc silence refutes nothing; `ls` + test count is the anchor).
 
 ### Coverage Requirements
 - Every public function must have at least one test

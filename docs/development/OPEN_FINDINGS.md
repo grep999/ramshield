@@ -954,9 +954,11 @@ handles `dual` correctly, which is what makes this one an outlier.
 
 `dual` now emits a /24 and a /64 per index, the way the sibling
 generator does. `scripts/test_network_tools.py` has a case for it:
-against the old generator it fails with `dual produced only {4}`. The
-CLI still never asks for `dual` - `main()` always passes `v4` - so this
-is a library-API fix.
+against the old generator it fails with `dual produced only {4}`.
+Resolution update (2026-12-15): the CLI now exposes `--family` with
+`v4|v6|dual` (`scripts/network_create.py:69,76`), so the earlier
+"CLI never asks for dual" residual no longer holds; this is fully
+resolved.
 
 ---
 
@@ -1764,6 +1766,12 @@ Found by the 2026-10-22 full-codebase audit.
 The parser reads the priority column and the status cell of the real table format, and the reported counts match a hand-count.
 
 ---
+
+> NOTE (2026-12-15): `src/engine/waf.rs` was removed from master in
+> b581cbda (dead code, 0 callers). The F52/F53/F54 entries below describe
+> fixes to a file that no longer exists; they are retained as historical
+> record only. `docs/SECURITY_GATEWAY.md` WAF references were updated to
+> match (F-50).
 
 ## F52 — The WAF's request line accepts a tab as a field separator
 

@@ -118,6 +118,10 @@ impl Intent {
 
     /// Full decision fingerprint: action fields, score, confidence and
     /// entropy must all match the intent that was authorized.
+    // F-19: the float equality here is deliberate fingerprint comparison —
+    // the intent must be bit-identical to the authorized decision, so an
+    // epsilon would WEAKEN the binding rather than fix a comparison bug.
+    #[allow(clippy::float_cmp)]
     pub fn matches(&self, decision: &Decision) -> bool {
         match (&self.action, &decision.action) {
             (a, Some(b)) => {
@@ -167,25 +171,39 @@ mod tests {
 
     #[test]
     fn intent_requires_action_evidence_and_ttl() {
-        assert!(
+        // Pin the error KIND, not just err-ness: a validator that rejects
+        // for the wrong reason satisfies a bare is_err().
+        fn expect_invalid_field(r: Result<Intent, crate::Error>, want: &str) {
+            match r {
+                Err(crate::Error::InvalidField(m)) => assert_eq!(m, want),
+                other => panic!("expected InvalidField({want:?}), got {other:?}"),
+            }
+        }
+        expect_invalid_field(
             Intent::new(
                 &Decision::none(
                     &Field::new(
                         vec!["p".into()],
                         vec![1.0],
                         vec![],
-                        crate::FieldConfig::default()
+                        crate::FieldConfig::default(),
                     )
-                    .unwrap()
+                    .unwrap(),
                 ),
                 "e",
                 0,
-                60
-            )
-            .is_err()
+                60,
+            ),
+            "intent requires an action",
         );
-        assert!(Intent::new(&decision(), "", 0, 60).is_err());
-        assert!(Intent::new(&decision(), "e", 0, 0).is_err());
+        expect_invalid_field(
+            Intent::new(&decision(), "", 0, 60),
+            "intent requires evidence",
+        );
+        expect_invalid_field(
+            Intent::new(&decision(), "e", 0, 0),
+            "intent ttl must be > 0",
+        );
     }
 
     /// RS-CUR-04: the fingerprint must cover every security-relevant field.

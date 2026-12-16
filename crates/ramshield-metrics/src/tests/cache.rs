@@ -56,6 +56,23 @@ fn prometheus_cache_reuses_within_ttl() {
     // stray stdout writes happened (println! would not appear here, but
     // the old bug also added nothing to `out`; assert clean termination).
     assert!(a.ends_with('\n') && !a.ends_with("\n\n"));
+    // TTL expiry must re-render: backdate the cached stamp past the 1s TTL
+    // (no sleep — the timestamp is crate-visible state) and require a fresh
+    // Arc, not the cached one.
+    {
+        let mut cache = m
+            .metrics_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (at, text) = cache.take().expect("cache populated by first render");
+        let _ = text;
+        *cache = Some((at - std::time::Duration::from_secs(2), a.clone()));
+    }
+    let c = m.render_prometheus_cached();
+    assert!(
+        !Arc::ptr_eq(&a, &c),
+        "an expired cache entry must re-render, not serve the stale Arc"
+    );
 }
 
 #[test]

@@ -587,11 +587,16 @@ impl Metrics {
         // F-59: the message is operator-supplied text in an exposition HELP
         // line. Strip newlines so it cannot inject extra series, and clamp it
         // to the documented 128 chars.
+        // F-78: exposition format also requires backslash escaping in HELP
+        // text; an error string containing '\' produced malformed output
+        // for strict parsers.
         let bgp_err: String = bgp_err
             .chars()
             .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
             .take(128)
-            .collect();
+            .collect::<String>()
+            // exposition format: backslash must be doubled inside HELP text.
+            .replace('\\', "\\\\");
         out.push_str(&format!(
             "# HELP ramshield_bgp_last_error BGP speaker: last error (1 if set): {bgp_err}\n# TYPE ramshield_bgp_last_error gauge\nramshield_bgp_last_error {}\n",
             if bgp_err.is_empty() { 0 } else { 1 }
@@ -643,13 +648,6 @@ impl Metrics {
             "ramshield_detector_invalid_input_total",
             self.detector_invalid_input_total.load(Ordering::Relaxed),
             "Detector samples rejected for invalid input or corrupted internal state.",
-            "counter"
-        ));
-        out.push_str(&emit!(
-            "ramshield_out_of_order_sample_dropped_total",
-            self.out_of_order_sample_dropped_total
-                .load(Ordering::Relaxed),
-            "Samples dropped because they arrived before the 1-second bucket boundary.",
             "counter"
         ));
         out.push_str(&emit!(

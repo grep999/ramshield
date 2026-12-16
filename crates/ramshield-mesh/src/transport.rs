@@ -1800,13 +1800,24 @@ impl MeshHandle {
         // replay state untouched.
         {
             let mut cache = self.replay_cache.lock().await;
-            if !cache.insert(env.node_id, env.ts_ms, env.nonce, now_ms()) {
-                warn!(
-                    node_id = env.node_id,
-                    nonce = env.nonce,
-                    "mesh frame rejected: replayed nonce"
-                );
-                return;
+            match cache.insert(env.node_id, env.ts_ms, env.nonce, now_ms()) {
+                ReplayAdmission::Accepted => {}
+                ReplayAdmission::Duplicate => {
+                    warn!(
+                        node_id = env.node_id,
+                        nonce = env.nonce,
+                        "mesh frame rejected: replayed nonce"
+                    );
+                    return;
+                }
+                ReplayAdmission::CacheFull => {
+                    warn!(
+                        node_id = env.node_id,
+                        nonce = env.nonce,
+                        "mesh frame rejected: replay cache full inside skew window"
+                    );
+                    return;
+                }
             }
         }
         if matches!(
@@ -2793,22 +2804,47 @@ struct ReplayCache {
     seen: HashMap<u32, VecDeque<(u64, u64)>>,
 }
 
+/// F-10 Part A: admission outcome distinguishes a plain duplicate (normal
+/// steady-state replay defence) from CACHE_FULL — the honest-peer stall cliff
+/// (sustained ~136 frames/s for one skew window fills the cache and every
+/// further frame fails closed until the window slides). Only CacheFull drives
+/// the observable metric; duplicates stay warn-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayAdmission {
+    Accepted,
+    Duplicate,
+    CacheFull,
+}
+
+/// F-10 Part A: count of frames rejected because the per-peer replay cache was
+/// full inside the skew window (the cliff signal — see ReplayAdmission).
+static REPLAY_CACHE_FULL_REJECTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// F-10 Part A: observability hook for dashboards/tests.
+pub fn replay_cache_full_rejections() -> u64 {
+    REPLAY_CACHE_FULL_REJECTIONS.load(Ordering::Relaxed)
+}
+
 impl ReplayCache {
     /// `ts_ms` is the frame timestamp: entries older than the skew window are
     /// evicted on insert, so the cache cannot grow without bound.
-    fn insert(&mut self, node_id: u32, ts_ms: u64, nonce: u64, now: u64) -> bool {
+    fn insert(&mut self, node_id: u32, ts_ms: u64, nonce: u64, now: u64) -> ReplayAdmission {
         let entries = self.seen.entry(node_id).or_default();
         let cutoff = now.saturating_sub(MAX_CLOCK_SKEW_MS);
         while entries.front().is_some_and(|(ts, _)| *ts < cutoff) {
             entries.pop_front();
         }
-        if entries.iter().any(|(_, n)| *n == nonce) || entries.len() >= MAX_REPLAY_CACHE {
+        if entries.iter().any(|(_, n)| *n == nonce) {
+            return ReplayAdmission::Duplicate;
+        }
+        if entries.len() >= MAX_REPLAY_CACHE {
             // All remaining entries are inside the skew window; dropping one
             // would let its replay pass the timestamp check.
-            return false;
+            REPLAY_CACHE_FULL_REJECTIONS.fetch_add(1, Ordering::Relaxed);
+            return ReplayAdmission::CacheFull;
         }
         entries.push_back((ts_ms, nonce));
-        true
+        ReplayAdmission::Accepted
     }
 }
 
@@ -3692,6 +3728,66 @@ mod frame_tests {
         assert_eq!(frame.len(), MAX_FRAME);
     }
 
+    /// F-07 (chat reshape): the ticket as written (tests/ corpus over a private
+    /// decode fn) is unlandable — `Envelope` is crate-private, so a tests/
+    /// harness cannot reach decode. The landed shape is the guard property,
+    /// asserted IN-CRATE over deterministic garbage: arbitrary byte lines fed
+    /// through `push_frame_bytes` (chunked, delimiter split arbitrarily) must
+    /// only ever produce Ok/Err(InvalidData|UnexpectedEof-style) — never panic,
+    /// never grow past MAX_FRAME. serde enum/nesting classes are dead here: the
+    /// payload is a typed struct with `cidr: None` (enforce.rs debug_assert)
+    /// and serde_json's recursion limit fires at 128.
+    #[test]
+    fn f07_garbage_lines_never_panic_and_respect_max_frame() {
+        // xorshift deterministic "corpus" — no proptest dep, reproducible.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _case in 0..2048 {
+            let len = (next() % (MAX_FRAME as u64 + 64)) as usize;
+            let bytes: Vec<u8> = (0..len).map(|_| (next() & 0xFF) as u8).collect();
+            // split at an arbitrary point; halves may contain the delimiter
+            let split = (next() as usize) % (len + 1);
+            let mut line = Vec::with_capacity(4096);
+            let a = push_frame_bytes(&mut line, &bytes[..split]);
+            let b = push_frame_bytes(&mut line, &bytes[split..]);
+            for res in [a, b] {
+                if let Err(e) = res {
+                    assert_eq!(
+                        e.kind(),
+                        std::io::ErrorKind::InvalidData,
+                        "only the MAX_FRAME bound may reject"
+                    );
+                }
+            }
+            assert!(
+                line.len() <= MAX_FRAME,
+                "frame buffer must never exceed MAX_FRAME"
+            );
+        }
+        // Random halves almost always contain a newline (each push takes the
+        // frame-complete branch and stops at it), so the corpus above cannot
+        // reach the rejection path by chance. Pin it directly, both ways:
+        // (1) a single oversized newline-free input, (2) cumulative overflow
+        // across pushes — the no-op-Ok impl passes every per-case assert.
+        let oversized = vec![b'x'; MAX_FRAME + 1];
+        let mut line = Vec::with_capacity(MAX_FRAME + 16);
+        let err = push_frame_bytes(&mut line, &oversized)
+            .expect_err("MAX_FRAME+1 input must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let half = vec![b'y'; MAX_FRAME / 2 + 8];
+        let mut line = Vec::new();
+        assert!(!push_frame_bytes(&mut line, &half).expect("first half fits"));
+        let err = push_frame_bytes(&mut line, &half)
+            .expect_err("cumulative push overflow must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(line.len() <= MAX_FRAME);
+    }
+
     #[test]
     fn full_sync_recovery_requires_receiver_digest_proof_before_cursor_release() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4025,22 +4121,27 @@ mod frame_tests {
 
     #[test]
     fn replay_cache_rejects_a_duplicated_nonce() {
+        use super::ReplayAdmission;
         let mut cache = super::ReplayCache::default();
         let now = 1_000_000;
-        assert!(
+        assert_eq!(
             cache.insert(7, now, 42, now),
+            ReplayAdmission::Accepted,
             "first delivery of a nonce is accepted"
         );
-        assert!(
-            !cache.insert(7, now, 42, now),
+        assert_eq!(
+            cache.insert(7, now, 42, now),
+            ReplayAdmission::Duplicate,
             "the same frame replayed inside the skew window is rejected"
         );
-        assert!(
+        assert_eq!(
             cache.insert(7, now, 43, now),
+            ReplayAdmission::Accepted,
             "a different nonce from the same peer is accepted"
         );
-        assert!(
+        assert_eq!(
             cache.insert(8, now, 42, now),
+            ReplayAdmission::Accepted,
             "the same nonce from another peer is independent"
         );
     }
@@ -4052,10 +4153,14 @@ mod frame_tests {
     fn replay_cache_evicts_entries_outside_the_skew_window() {
         let mut cache = super::ReplayCache::default();
         let now = 10_000_000;
-        assert!(cache.insert(7, now, 1, now));
+        assert_eq!(
+            cache.insert(7, now, 1, now),
+            super::ReplayAdmission::Accepted
+        );
         let later = now + super::MAX_CLOCK_SKEW_MS + 1;
-        assert!(
+        assert_eq!(
             cache.insert(7, later, 1, later),
+            super::ReplayAdmission::Accepted,
             "an entry older than the skew window is evicted, not replayed"
         );
         let bounded: usize = cache
@@ -4177,23 +4282,52 @@ mod frame_tests {
     }
 
     #[test]
+    fn f10_cache_full_rejection_drives_the_metric() {
+        use super::{ReplayAdmission, replay_cache_full_rejections};
+        let mut cache = super::ReplayCache::default();
+        let now = 2_000_000;
+        for nonce in 1..=super::MAX_REPLAY_CACHE as u64 {
+            assert_eq!(cache.insert(9, now, nonce, now), ReplayAdmission::Accepted);
+        }
+        // duplicate: must NOT drive the cliff metric (no fetch_add on the
+        // Duplicate arm — verified by inspection; a global counter read would
+        // race with the parallel full-cache test, so no equality assert here).
+        assert_eq!(cache.insert(9, now, 1, now), ReplayAdmission::Duplicate);
+        // full: must drive it. Parallel tests also bump the global counter, so
+        // assert monotonic increase, not an exact delta.
+        let before = replay_cache_full_rejections();
+        assert_eq!(
+            cache.insert(9, now, super::MAX_REPLAY_CACHE as u64 + 1, now),
+            ReplayAdmission::CacheFull
+        );
+        assert!(
+            replay_cache_full_rejections() > before,
+            "CacheFull rejection must drive the F-10 cliff metric"
+        );
+    }
+
+    #[test]
     fn replay_cache_rejects_new_frames_when_full_inside_skew_window() {
+        use super::ReplayAdmission;
         let mut cache = super::ReplayCache::default();
         let now = 1_000_000;
         for nonce in 1..=super::MAX_REPLAY_CACHE as u64 {
-            assert!(cache.insert(7, now, nonce, now));
+            assert_eq!(cache.insert(7, now, nonce, now), ReplayAdmission::Accepted);
         }
-        assert!(
-            !cache.insert(7, now, super::MAX_REPLAY_CACHE as u64 + 1, now),
+        assert_eq!(
+            cache.insert(7, now, super::MAX_REPLAY_CACHE as u64 + 1, now),
+            ReplayAdmission::CacheFull,
             "all entries are still fresh; evicting one would admit its replay"
         );
-        assert!(
-            !cache.insert(7, now, 1, now),
+        assert_eq!(
+            cache.insert(7, now, 1, now),
+            ReplayAdmission::Duplicate,
             "a cached replay stays rejected at capacity"
         );
         let later = now + super::MAX_CLOCK_SKEW_MS + 1;
-        assert!(
+        assert_eq!(
             cache.insert(7, later, super::MAX_REPLAY_CACHE as u64 + 1, later),
+            ReplayAdmission::Accepted,
             "entries outside the skew window are evicted"
         );
         let bounded: usize = cache
@@ -4497,6 +4631,13 @@ mod f55_security_tests {
 
     /// F55/#99 security tests: a compromised peer holding only its own key
     /// must not be able to speak for another node.
+    fn lane_delta(octet4: [u8; 4]) -> ClusterBlockDelta {
+        ClusterBlockDelta {
+            ip: IpAddr::V4(std::net::Ipv4Addr::from(octet4)),
+            ..valid_block_delta()
+        }
+    }
+
     fn valid_block_delta() -> ClusterBlockDelta {
         let created_at_ms = now_ms();
         ClusterBlockDelta {
@@ -5576,7 +5717,9 @@ mod f55_security_tests {
                             3,
                             seq,
                             None,
-                            WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+                            // Distinct IP per lane so "both lanes converge" is
+                            // observable — a shared IP would collapse the set.
+                            WireMessage::Standard(MeshMessage::Block(lane_delta([192, 0, 2, 10]))),
                         );
                         send_raw(addr, &envelope).await;
                     }
@@ -5596,7 +5739,7 @@ mod f55_security_tests {
                             3,
                             seq,
                             None,
-                            WireMessage::Standard(MeshMessage::Block(valid_block_delta())),
+                            WireMessage::Standard(MeshMessage::Block(lane_delta([192, 0, 2, 11]))),
                         );
                         send_raw(addr, &envelope).await;
                     }
@@ -5612,7 +5755,13 @@ mod f55_security_tests {
                     _ => String::new(),
                 })
                 .collect();
-            assert!(!lanes.is_empty(), "at least one lane must converge");
+            // Chat-audit batch 3: this used to assert only !lanes.is_empty(),
+            // so a stalled lane passed. Both lanes must converge, every frame.
+            assert_eq!(
+                lanes.len(),
+                2,
+                "both peer lanes must converge, got {lanes:?}"
+            );
             c.shutdown();
         });
     }

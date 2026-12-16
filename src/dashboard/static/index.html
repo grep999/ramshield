@@ -93,6 +93,16 @@
   }
   .panel-title { font-size: 12px; font-weight: 600; text-transform: uppercase; color: var(--text-secondary); letter-spacing: 0.5px; }
   .panel-body { padding: 20px; flex: 1; position: relative; }
+  th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
+  th.sortable:hover { color: var(--text-primary); }
+  .sort-arrow { margin-left: 4px; opacity: .7; }
+  .panel { transition: border-color .2s ease; }
+  .panel:hover { border-color: var(--accent-dim); }
+  .ops-panel { transition: border-color .2s ease, transform .12s ease; }
+  .ops-panel:hover { border-color: var(--accent-dim); transform: translateY(-1px); }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-thumb { background: #1e293b; border-radius: 4px; }
+  ::-webkit-scrollbar-track { background: transparent; }
 
   canvas.chart-canvas { width: 100%; height: 240px; display: block; }
 
@@ -208,6 +218,7 @@
       <span id="cluster-status-text">HEALTHY</span>
     </div>
     <span class="mono" id="current-timestamp" style="color: var(--text-muted)">--:--:-- UTC</span>
+    <span class="mono" id="data-age" title="Age of the last successful data refresh — amber means the feed is stale" style="color: var(--text-muted)">data —</span>
   </div>
 </nav>
 
@@ -323,11 +334,11 @@
         <table class="data-table" id="quarantineTable">
           <thead>
             <tr>
-              <th>TARGET IP</th>
-              <th>DETECTION MECHANISM</th>
-              <th>SEVERITY</th>
-              <th>ACTIVE TIER</th>
-              <th>TIME LOGGED</th>
+              <th class="sortable" onclick="sortTable(0)">TARGET IP<span class="sort-arrow" id="sa-0"></span></th>
+              <th class="sortable" onclick="sortTable(1)">DETECTION MECHANISM<span class="sort-arrow" id="sa-1"></span></th>
+              <th class="sortable" onclick="sortTable(2)">SEVERITY<span class="sort-arrow" id="sa-2"></span></th>
+              <th class="sortable" onclick="sortTable(3)">ACTIVE TIER<span class="sort-arrow" id="sa-3"></span></th>
+              <th class="sortable" onclick="sortTable(4)">TIME LOGGED<span class="sort-arrow" id="sa-4"></span></th>
             </tr>
           </thead>
           <tbody id="quarantineBody">
@@ -397,6 +408,7 @@
         <div class="ops-row"><span class="ops-label">Ban Sync</span><span class="ops-value" id="od-mban">0</span></div>
         <div class="ops-row"><span class="ops-label">Unban Sync</span><span class="ops-value" id="od-munban">0</span></div>
         <div class="ops-row"><span class="ops-label">Purge Ticks</span><span class="ops-value" id="od-mpurge">0</span></div>
+        <div class="ops-row"><span class="ops-label" title="F-10: frames rejected because the per-peer replay cache filled inside the 30s skew window — sustained growth here is the honest-peer stall cliff">Replay Cache Full</span><span class="ops-value" id="od-mrcf">0</span></div>
       </div>
       <div class="ops-panel" id="ops-system">
         <div class="ops-title">System Resources</div>
@@ -444,13 +456,32 @@
     ctx.resetTransform(); ctx.scale(dpr, dpr); ctx.clearRect(0, 0, w, h);
     ctx.strokeStyle = '#1e293b'; ctx.lineWidth = 1;
     for (let i = 1; i <= 3; i++) { const y = (h / 4) * i; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+    // Legend (F-10 polish): the two series are only distinguishable by color
+    // unless labeled — draw it inside the plot, top-right.
+    ctx.font = '10px ui-sans-serif, system-ui';
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#06b6d4'; ctx.fillText('— ingress', w - 86, 14);
+    ctx.fillStyle = '#ef4444'; ctx.fillText('— drops', w - 12, 14);
     if (historyData.count < 2) return;
     let maxVal = 1000;
-    for (let i = 0; i < historyData.count; i++) { if (historyData.drops[i] > maxVal) maxVal = historyData.drops[i]; if (historyData.ingress[i] > maxVal) maxVal = historyData.ingress[i]; }
-    maxVal *= 1.15;
     const start = (historyData.head - historyData.count + HISTORY_LEN) % HISTORY_LEN;
-    const getX = i => (i / (HISTORY_LEN - 1)) * w;
+    // Chat review (deepseek): scan the same chronological indexing the plot
+    // uses, so a future refactor of one cannot silently diverge from the other.
+    for (let i = 0; i < historyData.count; i++) { const idx = (start + i) % HISTORY_LEN; if (historyData.drops[idx] > maxVal) maxVal = historyData.drops[idx]; if (historyData.ingress[idx] > maxVal) maxVal = historyData.ingress[idx]; }
+    maxVal *= 1.15;
+    // Chat review (particle): one denominator for grow AND slide — the plot
+    // spans full width from the first two samples instead of drifting in
+    // against full-width gridlines.
+    const span = Math.max(historyData.count - 1, 1);
+    const getX = i => (i / span) * w;
     const getY = val => h - (val / maxVal) * (h - 20) - 10;
+    // Cyan area fill under ingress for depth; the line stays crisp on top.
+    ctx.beginPath();
+    for (let i = 0; i < historyData.count; i++) { const idx = (start + i) % HISTORY_LEN; const x = getX(i); const y = getY(historyData.ingress[idx]); i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y); }
+    const fill = ctx.createLinearGradient(0, 0, 0, h);
+    fill.addColorStop(0, 'rgba(6,182,212,0.18)'); fill.addColorStop(1, 'rgba(6,182,212,0)');
+    ctx.lineTo(getX(historyData.count - 1), h); ctx.lineTo(getX(0), h); ctx.closePath();
+    ctx.fillStyle = fill; ctx.fill();
     ctx.beginPath();
     for (let i = 0; i < historyData.count; i++) { const idx = (start + i) % HISTORY_LEN; const x = getX(i); const y = getY(historyData.ingress[idx]); i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y); }
     ctx.strokeStyle = '#06b6d4'; ctx.lineWidth = 1.5; ctx.stroke();
@@ -482,7 +513,7 @@
       filterTable();
     } catch(e){console.error('quarantine feed:',e)}
   }
-  async function refresh(){if(refreshInFlight)return;refreshInFlight=true;try{const [snap,mods,subs]=await Promise.all(['/api/snapshot','/api/status/modules','/api/traffic/subnets'].map(u=>fetch(u).then(r=>{if(!r.ok)throw Error(u+' '+r.status);return r.json()})));latestSubnets=subs||[];renderTelemetry(snap,mods,latestSubnets);await loadBlocks()}catch(e){$('cluster-status').className='badge-status degraded';$('cluster-status-text').textContent='DISCONNECTED';console.error('dashboard refresh:',e)}finally{refreshInFlight=false}}
+  async function refresh(){if(refreshInFlight)return;refreshInFlight=true;try{const [snap,mods,subs]=await Promise.all(['/api/snapshot','/api/status/modules','/api/traffic/subnets'].map(u=>fetch(u).then(r=>{if(!r.ok)throw Error(u+' '+r.status);return r.json()})));latestSubnets=subs||[];renderTelemetry(snap,mods,latestSubnets);await loadBlocks();lastGoodRefresh=Date.now()}catch(e){$('cluster-status').className='badge-status degraded';$('cluster-status-text').textContent='DISCONNECTED';console.error('dashboard refresh:',e)}finally{refreshInFlight=false}}
   function renderPipeline(p){
     if(!Array.isArray(p))return;
     const get=k=>{const st=p.find(s=>s.stage===k);return st?{ingest:+st.ingress||0,egress:+st.egress||0,drop:+st.drops||0,unit:st.unit||''}:null;};
@@ -539,6 +570,7 @@
     $('od-blcap').textContent=fmt(snap.blocked_total,0);
     $('od-ingest').textContent=fmt(dSlots.ingest_total_pps,1)+' events/s ('+fmt(dSlots.ingest_total,0)+' total)'; $('od-reject').textContent=fmt(ipc.rejected_total,0); $('od-badframe').textContent=fmt(ipc.frames_rejected_total||0,0); $('od-shed').textContent=fmt(dSlots.shed_total_pps,1)+' /s'; $('od-chan').textContent=fmt(ipc.ring_depth,0)+' / '+fmt(ipc.ring_capacity,0); $('od-chan-bar').style.width=Math.min(100,(ipc.ring_depth||0)/(ipc.ring_capacity||1)*100)+'%';
     const fc=d.forecasting||{},cg=d.cgnat||{},an=d.analytics||{},mh=d.mesh||{},sy=d.system||{};
+    $('od-mrcf').textContent=fmt(mh.replay_cache_full_rejections_total||0,0);
     $('od-promo').textContent=fmt(det.promotions_total,1); $('od-cold').textContent=fmt(det.cold_skipped_total,1); $('od-bdet').textContent=fmt(det.blocks_detection||0,0); $('od-bsub').textContent=fmt(det.subnet_blocks||0,0); $('od-bfc').textContent=fmt(det.forecast_blocks||0,0); $('od-capex').textContent=fmt(det.capacity_exceeded_total||0,0)+' refusals ('+fmt(det.capacity_refused_ips_total||0,0)+' IPs)';
     $('od-fcst').textContent=fmt(fc.hw_forecast,1); $('od-zscore').textContent=fmt(fc.hw_zscore,2); $('od-baseline').textContent=fmt(fc.hw_rps,1); $('od-ent').textContent=fmt(fc.entropy,2); $('od-entt').textContent=fmt(fc.entropy_ticks,0); $('od-fctt').textContent=fmt(fc.forecast_ticks,0);
     $('od-cgcls').textContent=fmt(cg.classify_ticks,0); $('od-cgallow').textContent=fmt(cg.tier_allow,0); $('od-cgchall').textContent=fmt(cg.tier_challenge,0); $('od-cgpow').textContent=fmt(cg.tier_powdrop,0); $('od-cgblock').textContent=fmt(cg.tier_block,0); $('od-cgpub').textContent=fmt(cg.shm_publishes,0); $('od-cghit').textContent=fmt(cg.shm_cache_hits,0);
@@ -601,7 +633,31 @@
   // forever while the SSE-driven KPIs keep moving. 5s is fast enough to look
   // live and 20x cheaper than the 100ms telemetry stream.
   setInterval(refresh,5000);
+  // F-10 polish: data-freshness indicator — the clock lies when the feed is
+  // stale; show the age of the last successful refresh, amber past 15s.
+  let lastGoodRefresh=0;
+  setInterval(function(){const el=$('data-age');if(!el)return;if(!lastGoodRefresh){el.textContent='data —';return}const age=Math.round((Date.now()-lastGoodRefresh)/1000);el.textContent='data '+age+'s ago';el.style.color=age>15?'var(--warn, #ffc857)':'var(--text-muted)'},1000); // 15s = 3x the 5s refresh cadence
   function filterTable() { const q = $('tableSearch').value.toLowerCase(); document.querySelectorAll('#quarantineBody tr').forEach(r => { r.style.display = r.textContent.toLowerCase().includes(q) ? '' : 'none'; }); }
+  // Column sort for the quarantine table: click toggles asc/desc per column.
+  // Rows with the placeholder colspan are ignored. Numeric compare for tier,
+  // string compare otherwise; severity uses a fixed order (it is a label).
+  const SEV_ORDER = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+  let sortCol = -1, sortDir = 1;
+  function sortTable(col) {
+    const tbody = $('quarantineBody');
+    const rows = Array.from(tbody.rows).filter(r => r.cells.length > 1);
+    if (!rows.length) return;
+    if (sortCol === col) sortDir = -sortDir; else { sortCol = col; sortDir = 1; }
+    for (let i = 0; i < 5; i++) { const el = $('sa-' + i); el.textContent = i === col ? (sortDir > 0 ? '▲' : '▼') : ''; }
+    const key = r => {
+      const t = r.cells[col].textContent.trim();
+      if (col === 2) return SEV_ORDER[t.toLowerCase()] ?? 9;
+      const n = Number(t.replace(/[^\d.]/g, ''));
+      return isNaN(n) || col !== 3 ? t.toLowerCase() : n;
+    };
+    rows.sort((a, b) => { const ka = key(a), kb = key(b); return (ka > kb ? 1 : ka < kb ? -1 : 0) * sortDir; });
+    rows.forEach(r => tbody.appendChild(r));
+  }
 
 </script>
 </body>

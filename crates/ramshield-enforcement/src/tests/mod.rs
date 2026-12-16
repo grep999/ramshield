@@ -4,12 +4,12 @@ use ramshield_metrics::Metrics;
 /// Deterministic applier recording dataplane ops — lets tests assert the
 /// exact block/unblock sequence the service issues.
 struct RecordingApplier {
-    log: std::sync::Mutex<Vec<(String, IpAddr)>>,
+    log: std::sync::Arc<std::sync::Mutex<Vec<(String, IpAddr)>>>,
 }
 impl RecordingApplier {
     fn new() -> Self {
         Self {
-            log: std::sync::Mutex::new(Vec::new()),
+            log: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 }
@@ -517,13 +517,31 @@ async fn block_then_unblock_reaches_dataplane_once() {
 
 #[tokio::test]
 async fn duplicate_decision_is_idempotent() {
-    let mut s = svc(Box::new(RecordingApplier::new()));
+    let applier = RecordingApplier::new();
+    let log = applier.log.clone();
+    let mut s = svc(Box::new(applier));
     let target = ip([9, 9, 9, 8]);
     let cmd = block_cmd(target, 0);
-    s.enforce(cmd.clone()).await.unwrap();
-    s.enforce(cmd).await.unwrap();
-    // One dataplane op: verify via store state + single blocked entry.
+    let first = s.enforce(cmd.clone()).await.unwrap();
+    let second = s.enforce(cmd).await.unwrap();
+    // One dataplane op AND the cached result is what the retry consumer gets:
+    // `blocked_ips.len()==1` alone passes even if the block is re-projected.
     assert_eq!(s.blocked_ips.len(), 1);
+    // Snapshot under one lock: the assert's message arg re-locking while the
+    // scrutinee guard is alive deadlocks the same thread on failure — the
+    // panic would hang instead of reporting.
+    let (applied, snap) = {
+        let g = log.lock().unwrap();
+        (g.len(), format!("{g:?}"))
+    };
+    assert_eq!(
+        applied, 1,
+        "duplicate decision must not re-apply to the dataplane: {snap}"
+    );
+    assert_eq!(
+        first, second,
+        "replay must return the cached original result"
+    );
 }
 
 #[test]
@@ -724,7 +742,17 @@ async fn startup_purge_removes_protected_self_blocks() {
         Arc::new(AtomicBool::new(false)),
     )
     .with_protected_ips(vec![self_ip]);
-    s.enforce(block_cmd(self_ip, 300)).await.unwrap();
+    // F-01: the live enforce path now REJECTS blocks for protected targets,
+    // so seed the pre-guard store state directly (as a detection-era record
+    // would exist before this guard landed).
+    assert!(s.store.update_block_state(
+        self_ip,
+        BlockState::Blocked {
+            reason: ramshield_types::BlockReason::ManualBlock,
+            since_ns: 0,
+        },
+        512 * 1024 * 1024,
+    ));
     s.enforce(block_cmd(attacker, 300)).await.unwrap();
     assert!(
         s.store.get(&self_ip).is_some(),
@@ -755,6 +783,210 @@ async fn startup_purge_removes_protected_self_blocks() {
         s.store.get(&attacker).is_some(),
         "attacker store record untouched"
     );
+}
+
+/// F-01: the LIVE enforce path must reject a Block for the node's own or
+/// configured protected address — same predicate the WAL replay guard uses.
+/// A mesh peer signing a Block for the management IP would otherwise arm the
+/// XDP map and cut the control plane (console-only recovery).
+#[tokio::test]
+async fn enforce_rejects_block_for_protected_address() {
+    let store = Arc::new(Store::new(16));
+    store
+        .traffic
+        .ram_limit_mb
+        .store(512, std::sync::atomic::Ordering::Relaxed);
+    let self_ip: IpAddr = "10.200.0.1".parse().unwrap();
+    let mut s = EnforcementService::new(
+        store,
+        Arc::new(Metrics::new()),
+        Box::new(RecordingApplier::new()),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .with_protected_ips(vec![self_ip]);
+    // own IP (configured protected)
+    let res = s.enforce(block_cmd(self_ip, 300)).await;
+    assert!(
+        matches!(&res, Err(EnforcementError::InvalidCommand(m)) if m.contains("protected")),
+        "live Block for protected IP must be rejected, got {res:?}"
+    );
+    // loopback (protected by predicate even with empty configured set)
+    let res = s
+        .enforce(block_cmd(IpAddr::from([127, 0, 0, 1]), 300))
+        .await;
+    assert!(res.is_err(), "live Block for loopback must be rejected");
+    // the XDP map must be unchanged: no block was applied
+    assert!(
+        !s.blocked_ips.contains(&self_ip),
+        "protected IP must not enter the blocked set"
+    );
+    // Unblock is the recovery action and stays allowed
+    let _ = s.enforce(unblock_cmd(self_ip)).await;
+}
+
+/// Round-2 review (deepseek + glm53flash): the predicate must also honor the
+/// boot-time protected floor — a config hot-reload that drops an interface IP
+/// must not let that IP be blocked. Seeds the floor with an address absent
+/// from the configured list (positive control: a non-protected Block still
+/// passes the guard and reaches the applier).
+#[tokio::test]
+async fn enforce_rejects_block_for_floor_protected_address() {
+    // ponytail: floor is process-global (OnceLock) — pick an IP outside every
+    // other test's CIDR range (192.0.2.0/24, 198.51.100.0/24, 203.0.113.x are
+    // in use) or the seeded floor flips unrelated parallel tests.
+    let floor_ip: IpAddr = "198.18.123.4".parse().unwrap();
+    ramshield_types::set_protected_floor(vec![floor_ip]);
+    let store = Arc::new(Store::new(16));
+    store
+        .traffic
+        .ram_limit_mb
+        .store(512, std::sync::atomic::Ordering::Relaxed);
+    let mut s = EnforcementService::new(
+        store,
+        Arc::new(Metrics::new()),
+        Box::new(RecordingApplier::new()),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .with_protected_ips(vec!["10.200.0.1".parse().unwrap()]);
+    // floor-seeded IP, absent from the configured list -> still rejected
+    let res = s.enforce(block_cmd(floor_ip, 300)).await;
+    assert!(
+        matches!(&res, Err(EnforcementError::InvalidCommand(m)) if m.contains("protected")),
+        "live Block for floor-protected IP must be rejected, got {res:?}"
+    );
+    // positive control: an ordinary address passes the guard
+    let victim: IpAddr = "203.0.113.9".parse().unwrap();
+    let res = s.enforce(block_cmd(victim, 300)).await;
+    assert!(
+        res.is_ok(),
+        "non-protected Block must pass the guard, got {res:?}"
+    );
+}
+
+/// Round-2 review (glm53flash): the live BlockCidr guard needs its own test —
+/// a prefix covering a protected host must be rejected on the live path too.
+#[tokio::test]
+async fn enforce_rejects_block_cidr_covering_protected() {
+    let store = Arc::new(Store::new(16));
+    store
+        .traffic
+        .ram_limit_mb
+        .store(512, std::sync::atomic::Ordering::Relaxed);
+    let protected: IpAddr = "10.200.0.1".parse().unwrap();
+    let mut s = EnforcementService::new(
+        store,
+        Arc::new(Metrics::new()),
+        Box::new(RecordingApplier::new()),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .with_protected_ips(vec![protected]);
+    let mut cmd = block_cmd("203.0.113.50".parse().unwrap(), 300);
+    cmd.cidr = Some("10.200.0.0/24".parse().unwrap());
+    let res = s.enforce(cmd).await;
+    assert!(
+        matches!(&res, Err(EnforcementError::InvalidCommand(m)) if m.contains("protected")),
+        "live BlockCidr covering a protected host must be rejected, got {res:?}"
+    );
+}
+
+/// Chat review batch 1 (hive b351dc54): the b050411b guard inside
+/// `restore_cidr_blocks` must fire when the fn is called DIRECTLY — not only
+/// through the replay wrapper. 127.0.0.0/8 covers loopback (static-classes arm
+/// fires even with an empty configured list and unseeded floor); an unrelated
+/// /24 must still restore, so the guard does not over-fire on no-protected-host
+/// configs. (Chat proposed 0.0.0.0/8 — refuted by probe: /8 pins the first
+/// octet, so 0.0.0.0/8 does NOT contain 127.0.0.1.)
+#[test]
+fn restore_cidr_blocks_direct_guard() {
+    let store = Arc::new(Store::new(16));
+    store
+        .traffic
+        .ram_limit_mb
+        .store(512, std::sync::atomic::Ordering::Relaxed);
+    let mut s = EnforcementService::new(
+        store,
+        Arc::new(Metrics::new()),
+        Box::new(RecordingApplier::new()),
+        Arc::new(AtomicBool::new(false)),
+    );
+    // deliberately empty protected list: the static-classes arm of the guard
+    // must carry this alone
+    s.restore_cidr_blocks([("127.0.0.0/8".parse().unwrap(), 0u64)]);
+    let loopback_all: IpNetwork = "127.0.0.0/8".parse().unwrap();
+    assert!(
+        !s.store.active_cidrs.contains_key(&loopback_all),
+        "restore must not arm the loopback prefix (direct call)"
+    );
+    let unrelated: IpNetwork = "198.51.100.0/24".parse().unwrap();
+    s.restore_cidr_blocks([(unrelated, 0u64)]);
+    assert!(
+        s.store.active_cidrs.contains_key(&unrelated),
+        "unrelated CIDR must still restore (guard must not over-fire)"
+    );
+}
+
+/// F-04: WAL CIDR replay must not restore prefixes covering loopback or the
+/// configured protected set — a 0.0.0.0/8 self-block in the WAL would
+/// otherwise re-cut the control plane on every boot.
+#[test]
+fn replay_wal_cidrs_skips_protected() {
+    let dir = std::env::temp_dir().join(format!("rs_replay_cidr_protected_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let wal = Wal::open(
+        dir.to_str().unwrap(),
+        false,
+        ramshield_types::Durability::None,
+        64 * 1024 * 1024,
+        0,
+    )
+    .unwrap();
+    let protected: IpAddr = "10.200.0.1".parse().unwrap();
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    wal.append(&WalEntry::BlockCidr {
+        // covers the protected host 10.200.0.1 — exercises the filter branch
+        cidr: "10.0.0.0/8".parse().unwrap(),
+        reason: "test".into(),
+        ttl_secs: None,
+        ts_ns: now_ns,
+    })
+    .unwrap();
+    wal.append(&WalEntry::BlockCidr {
+        cidr: "198.51.100.0/24".parse().unwrap(),
+        reason: "test".into(),
+        ttl_secs: None,
+        ts_ns: now_ns,
+    })
+    .unwrap();
+    // append buffers in memory; close + reopen so replay() sees the records
+    drop(wal);
+    let wal = Wal::open(
+        dir.to_str().unwrap(),
+        false,
+        ramshield_types::Durability::None,
+        64 * 1024 * 1024,
+        0,
+    )
+    .unwrap();
+    let (restored, final_cidrs) =
+        replay_wal_cidrs_seeded(&wal, 0, std::collections::HashMap::new(), &[protected]).unwrap();
+    assert!(
+        !final_cidrs.contains(&"10.0.0.0/8".parse().unwrap()),
+        "the covering prefix must be filtered, got {final_cidrs:?}"
+    );
+    assert!(
+        !final_cidrs.iter().any(|c| c.contains(protected)),
+        "no restored CIDR may cover a protected address, got {final_cidrs:?}"
+    );
+    assert!(
+        restored
+            .iter()
+            .any(|(c, _)| *c == "198.51.100.0/24".parse().unwrap()),
+        "unrelated CIDR must still restore"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// F-55/R3-1 replay test: a WAL block on a protected address must be

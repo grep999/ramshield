@@ -227,12 +227,6 @@ impl Metrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Record an out-of-order sample drop (arrived before 1s bucket boundary).
-    pub fn inc_out_of_order_sample_dropped(&self) {
-        self.out_of_order_sample_dropped_total
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
     /// Record a numerical calculation failure (CUSUM, variance, windup ceiling).
     pub fn inc_numerical_calculation_failure(&self) {
         self.numerical_calculation_failure_total

@@ -32,21 +32,6 @@ impl Metrics {
         }
     }
 
-    pub fn record_block(&self, ip: &str, reason: &str, module: &str) {
-        if let Ok(mut log) = self.block_log.lock() {
-            while log.len() >= self.block_log_cap {
-                log.pop_front();
-            }
-            log.push_back(BlockRecord {
-                ts_ms: now_ms(),
-                ip: ip.to_string(),
-                reason: reason.to_string(),
-                module: module.to_string(),
-            });
-            self.block_seq.fetch_add(1, Ordering::Release);
-        }
-    }
-
     /// Record a block event with `IpAddr`, avoiding caller-side `to_string()`.
     #[inline]
     pub fn record_block_ip(&self, ip: &IpAddr, reason: &str, module: &str) {

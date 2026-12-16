@@ -702,6 +702,12 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Ok(Ok(()))));
+        // Chat-audit batch 6: the sibling drop test asserts connectivity;
+        // this one must too — a stop must leave the session disconnected.
+        assert!(
+            !session.is_connected(),
+            "run_keepalive stopping must not leave the session connected"
+        );
     }
 
     #[tokio::test]

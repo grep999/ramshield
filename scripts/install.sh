@@ -64,12 +64,24 @@ if [[ ! -f "$CONFIG_DIR/config.toml" ]]; then
   # Config integrity: HTTPS transport only. The baseline config is a separate
   # release asset — it is NOT covered by the archive's checksum/Sigstore check,
   # so transport encryption is the only guarantee for this file.
-  curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "$BASE/config.baseline.toml" -o "$CONFIG_DIR/config.toml"
+  # F-53: download to a temp file and move atomically. A partial transfer
+  # must never leave a truncated config.toml at the final path: the
+  # idempotency guard below would treat the broken file as existing config
+  # on every rerun and skip key substitution.
+  curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "$BASE/config.baseline.toml" -o "$CONFIG_DIR/config.toml.partial"
   # Replace the tracked development credential with a unique 256-bit key.
   # The installed config remains HMAC-authenticated even on loopback.
   IPC_KEY="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
   [[ "$IPC_KEY" =~ ^[0-9a-f]{64}$ ]] || die 'failed to generate IPC authentication key'
-  sed -i "s/k1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/k1:$IPC_KEY/" "$CONFIG_DIR/config.toml"
+  sed -i "s/k1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/k1:$IPC_KEY/" "$CONFIG_DIR/config.toml.partial" \
+    || die 'failed to substitute IPC key'
+  # F-52: a sed that matches nothing still exits 0 — verify the dev
+  # credential is actually gone, else the tracked key ships to production.
+  grep -q "k1:$IPC_KEY" "$CONFIG_DIR/config.toml.partial" \
+    || die 'IPC key substitution did not match the baseline credential; config.baseline.toml format may have changed'
+  grep -q "k1:0123456789abcdef" "$CONFIG_DIR/config.toml.partial" \
+    && die 'tracked development IPC credential still present after substitution'
+  mv -f "$CONFIG_DIR/config.toml.partial" "$CONFIG_DIR/config.toml"
   # Persistent WAL directory for production installs: never /tmp under systemd PrivateTmp.
   sed -i "s|dir = \"/tmp/ramshield-wal\"|dir = \"${STATE_DIR}/wal\"|" "$CONFIG_DIR/config.toml"
   chown root:"$GROUP_NAME" "$CONFIG_DIR/config.toml"; chmod 0640 "$CONFIG_DIR/config.toml"

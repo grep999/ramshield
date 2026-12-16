@@ -366,35 +366,54 @@ mod tests {
     #[test]
     fn metric_distribution_normal_with_sufficient_observations() {
         use crate::MetricAssessment;
-        let mut moments = CountMoments::default();
-        moments.push(10);
-        moments.push(12);
-        moments.push(11);
-        moments.push(13);
-        moments.push(10);
-        moments.push(11);
-        moments.push(12);
-        moments.push(10);
-        moments.push(11);
-        moments.push(13);
-        let assessment = MetricAssessment {
-            metric: CountMetric::Packets,
-            observed_packets: 113,
-            quality: ObservationQuality::Clean,
-            moments,
-            clean_observations: 10,
-            degraded_observations: 0,
-            baseline_source: None,
-            last_updated_secs: 0,
+        // Chat-audit batch 4 (stats.rs WEAK): "Normal | RequiresReview" pins
+        // nothing. The dispersion rule is: Normal iff
+        // 0.5 * mean <= variance <= 1.5 * mean. Pin the exact variant for
+        // datasets on each side of both bounds, with hand-computed moments.
+        let assess = |values: &[u64]| {
+            let mut moments = CountMoments::default();
+            for v in values {
+                moments.push(*v);
+            }
+            let assessment = MetricAssessment {
+                metric: CountMetric::Packets,
+                observed_packets: values.iter().sum::<u64>() + 3,
+                quality: ObservationQuality::Clean,
+                moments,
+                clean_observations: values.len() as u64,
+                degraded_observations: 0,
+                baseline_source: None,
+                last_updated_secs: 0,
+            };
+            assess_metric_distribution(&assessment)
         };
-        let result = assess_metric_distribution(&assessment);
-        assert!(
-            matches!(
-                result,
-                DistributionAssessment::Normal | DistributionAssessment::RequiresReview
-            ),
-            "Expected Normal or RequiresReview, got {:?}",
-            result
+
+        // Tight cluster: mean 11.3, sample variance 12.1/9 = 1.344 — far
+        // below 0.5 * mean = 5.65. Under-dispersion must flag for review,
+        // not silently pass as Normal.
+        let tight = [10u64, 12, 11, 13, 10, 11, 12, 10, 11, 13];
+        assert_eq!(
+            assess(&tight),
+            DistributionAssessment::RequiresReview,
+            "under-dispersion (1.344 < 5.65) must be RequiresReview"
+        );
+
+        // Spread that tracks a Poisson-like count: mean 10.0, sample
+        // variance 78/9 = 8.667 — inside [5.0, 15.0]. Must be Normal.
+        let poissonish = [5u64, 15, 10, 12, 8, 9, 11, 13, 7, 10];
+        assert_eq!(
+            assess(&poissonish),
+            DistributionAssessment::Normal,
+            "variance 8.667 in [5.0, 15.0] must be Normal"
+        );
+
+        // Degenerate: all-identical values have variance 0 with mean > 0 —
+        // under-dispersed by the rule, never auto-Normal.
+        let same = [10u64; 10];
+        assert_eq!(
+            assess(&same),
+            DistributionAssessment::RequiresReview,
+            "zero-variance with nonzero mean is under-dispersed"
         );
     }
 }

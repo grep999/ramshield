@@ -68,3 +68,31 @@ fn readme_states_the_real_skew_window() {
         "the README still quotes a 30-second skew window; the code allows {secs}"
     );
 }
+
+/// Recompute the README-documented formula independently and compare against
+/// `sign`. String-presence checks above can survive an implementation change
+/// that drifts from the documented input; this cannot.
+#[test]
+fn readme_formula_recomputed_matches_sign() {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+
+    const KEY: &[u8] = b"readme-recompute-key";
+    const KEY_ID: &str = "k1";
+    const TS: u64 = 1_734_000_000_123;
+    const PAYLOAD: &[u8] = b"{\"op\":\"block\"}";
+
+    // The documented input: HMAC-SHA256(key, "<ts_ms>.<key_id><payload>")
+    let mut mac = Hmac::<Sha256>::new_from_slice(KEY).unwrap();
+    mac.update(TS.to_string().as_bytes());
+    mac.update(b".");
+    mac.update(KEY_ID.as_bytes());
+    mac.update(PAYLOAD);
+    let documented = hex::encode(mac.finalize().into_bytes());
+
+    let actual = ramshield_protocol::auth::sign(KEY, KEY_ID, TS, PAYLOAD).unwrap();
+    assert_eq!(
+        documented, actual,
+        "README-documented MAC formula diverged from auth::sign"
+    );
+}

@@ -356,7 +356,6 @@ fn build_fixture(dir: &str, data: &[Vec<u8>]) -> (PathBuf, Vec<FixtureRec>) {
 
 struct OracleExpectation {
     count: usize,
-    is_err: bool,
     repaired: bool,
 }
 
@@ -364,7 +363,6 @@ struct OracleExpectation {
 fn oracle_clean(recs: &[FixtureRec]) -> OracleExpectation {
     OracleExpectation {
         count: recs.len(),
-        is_err: false,
         repaired: false,
     }
 }
@@ -379,20 +377,7 @@ fn oracle_truncate(recs: &[FixtureRec], at: u64) -> OracleExpectation {
     }
     OracleExpectation {
         count,
-        is_err: false,
         repaired: true,
-    }
-}
-
-/// Predict outcome for CRC corruption on record `idx` (0-based).
-/// Only the first record of the newest (here, only) segment is repairable.
-fn oracle_corrupt_crc(_recs: &[FixtureRec], _idx: usize) -> OracleExpectation {
-    // A complete record whose checksum fails is corruption, regardless of
-    // position. There is no first-record exception.
-    OracleExpectation {
-        count: 0,
-        is_err: true,
-        repaired: false,
     }
 }
 
@@ -449,9 +434,33 @@ fn golden_corrupt_crc_first() {
     let d = test_dir();
     let (_, recs) = build_fixture(&d, &[b"aaa".to_vec(), b"bbb".to_vec()]);
     corrupt_byte(&d, 1, 18, 0xFF);
+    // Pin the error SHAPE, not just err-ness: a complete record with a bad
+    // checksum must surface as Corruption{segment:1, ChecksumMismatch} — the
+    // constant oracle below only encoded "is_err".
     let r = recover_dir(&d);
-    let o = oracle_corrupt_crc(&recs, 0);
-    assert_eq!(r.is_err(), o.is_err);
+    let Err(e) = &r else {
+        panic!("corrupt CRC must be an error, got Ok")
+    };
+    // Outer offset = the record's start (0); the ChecksumMismatch reason
+    // carries the corrupted byte's absolute offset and the record's LSN.
+    let (seg, off, reason) = match e {
+        ramwal::Error::Corruption {
+            segment,
+            offset,
+            reason,
+        } => (segment, offset, reason),
+        other => panic!("expected Corruption, got {other:?}"),
+    };
+    assert_eq!(*seg, 1);
+    assert_eq!(*off, 0, "outer offset is the record start");
+    match reason {
+        ramwal::Corruption::ChecksumMismatch { offset, lsn } => {
+            assert_eq!(*offset, 18, "reason offset is the corrupted byte");
+            assert_eq!(lsn.get(), 1);
+        }
+        other => panic!("expected ChecksumMismatch, got {other:?}"),
+    }
+    let _ = recs;
     clean(&d);
 }
 
@@ -461,9 +470,38 @@ fn golden_corrupt_crc_last() {
     let (_, recs) = build_fixture(&d, &[b"aaa".to_vec(), b"bbb".to_vec()]);
     let offset = recs[0].rec_end + 18; // CRC of second record
     corrupt_byte(&d, 1, offset, 0xFF);
+    // Same shape pin at the LAST record: no first-record exception, and the
+    // reported offset must be the actual corruption site.
     let r = recover_dir(&d);
-    let o = oracle_corrupt_crc(&recs, 1);
-    assert_eq!(r.is_err(), o.is_err);
+    let Err(e) = &r else {
+        panic!("corrupt CRC must be an error, got Ok")
+    };
+    // Last record: outer offset = second record's start (recs[0].rec_end),
+    // reason offset = the corrupted CRC byte, LSN = 2. No first-record exception.
+    let rec_start = recs[0].rec_end;
+    let (seg, off, reason) = match e {
+        ramwal::Error::Corruption {
+            segment,
+            offset,
+            reason,
+        } => (segment, offset, reason),
+        other => panic!("expected Corruption, got {other:?}"),
+    };
+    assert_eq!(*seg, 1);
+    assert_eq!(*off, rec_start, "outer offset is the second record's start");
+    match reason {
+        ramwal::Corruption::ChecksumMismatch { offset, lsn } => {
+            // The reason offset is the CRC field's position within the record
+            // header (18), not the absolute file offset — the outer offset
+            // carries the record start. Pin the actual contract.
+            assert_eq!(
+                *offset, 18,
+                "reason offset is the header CRC field position"
+            );
+            assert_eq!(lsn.get(), 2);
+        }
+        other => panic!("expected ChecksumMismatch, got {other:?}"),
+    }
     clean(&d);
 }
 

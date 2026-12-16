@@ -1,64 +1,13 @@
 //! BGP fault injection tests — mirrors mesh_fault_injection.rs pattern.
 //!
-//! Exercises: session crash/restart, HMAC failure handling, FSM flap detection,
-//! and convergence after notification.
+//! Exercises: session crash/restart, HMAC failure handling, and
+//! BgpSession OPEN negotiation/teardown (F-39/40 review: the deleted FSM
+//! tests only covered the unused state machine; these cover the live one).
 
-use ramshield_bgp::fsm::{BgpEvent, BgpFsm, BgpState};
 use ramshield_bgp::messages::BgpHeader;
 use ramshield_bgp::{BgpConfig, BgpError, verify_hmac};
-use std::net::IpAddr;
 
-/// Verify that a sequence of BGP FSM events produces the expected state transitions.
-/// Simulates a session that establishes, receives a notification (peer error),
-/// and restarts.
-#[test]
-fn fsm_establish_notify_restart_converges() {
-    let peer_ip = IpAddr::from([192, 0, 2, 1]);
-    let mut fsm = BgpFsm::new(65001, 174, peer_ip, 0x0A00_0001);
-
-    // Idle -> Connect -> OpenSent -> OpenConfirm -> Established
-    fsm.process_event(BgpEvent::ManualStart).unwrap();
-    assert_eq!(fsm.state(), BgpState::Connect);
-    fsm.process_event(BgpEvent::TcpConnectionConfirmed).unwrap();
-    assert_eq!(fsm.state(), BgpState::OpenSent);
-    fsm.process_event(BgpEvent::OpenReceived).unwrap();
-    assert_eq!(fsm.state(), BgpState::OpenConfirm);
-    fsm.process_event(BgpEvent::KeepaliveReceived).unwrap();
-    assert_eq!(fsm.state(), BgpState::Established);
-    assert!(fsm.is_established());
-
-    // Peer sends NOTIFICATION → Idle
-    fsm.process_event(BgpEvent::NotificationReceived).unwrap();
-    assert_eq!(fsm.state(), BgpState::Idle);
-    assert!(!fsm.is_established());
-
-    // Restart: Idle -> Connect -> OpenSent -> OpenConfirm -> Established
-    fsm.process_event(BgpEvent::ManualStart).unwrap();
-    fsm.process_event(BgpEvent::TcpConnectionConfirmed).unwrap();
-    fsm.process_event(BgpEvent::OpenReceived).unwrap();
-    fsm.process_event(BgpEvent::KeepaliveReceived).unwrap();
-    assert_eq!(fsm.state(), BgpState::Established);
-    assert!(fsm.is_established(), "session must reconverge after notify");
-}
-
-/// Verify that a hold timer expiry in Established returns to Idle.
-#[test]
-fn hold_timer_expiry_returns_to_idle() {
-    let peer_ip = IpAddr::from([192, 0, 2, 2]);
-    let mut fsm = BgpFsm::new(65001, 174, peer_ip, 0x0A00_0002);
-
-    fsm.process_event(BgpEvent::ManualStart).unwrap();
-    fsm.process_event(BgpEvent::TcpConnectionConfirmed).unwrap();
-    fsm.process_event(BgpEvent::OpenReceived).unwrap();
-    fsm.process_event(BgpEvent::KeepaliveReceived).unwrap();
-    assert!(fsm.is_established());
-
-    fsm.process_event(BgpEvent::HoldTimerExpired).unwrap();
-    assert_eq!(fsm.state(), BgpState::Idle);
-    assert!(!fsm.is_established());
-}
-
-/// Verify HMAC verification rejects tampered messages.
+/// Verify that HMAC verification rejects tampered BGP messages.
 #[test]
 fn hmac_rejects_tampered_message() {
     let key = b"peer-shared-secret";
@@ -180,4 +129,84 @@ fn config_from_toml_parses_hmac_key() {
         cfg.experimental_peer_shared_key,
         Some(vec![0xAA, 0xBB, 0xCC, 0xDD])
     );
+}
+
+// F-39/40 (independent review): BgpSession is the live state machine. Cover
+// its OPEN validation and close path so removal of the unused RFC4271 FSM
+// does not leave session establishment untested.
+fn open(asn: u16, version: u8, id: u32, hold: u16) -> ramshield_bgp::messages::BgpOpen {
+    ramshield_bgp::messages::BgpOpen {
+        version,
+        my_asn: asn,
+        hold_time: hold,
+        bgp_id: id,
+        opt_params: vec![],
+    }
+}
+
+#[tokio::test]
+async fn session_open_validates_peer_and_negotiates_hold() {
+    use ramshield_bgp::BgpSession;
+    // Chat-audit batch 6: built via from_config so the session carries a
+    // local hold time — BgpSession::new() defaults hold_time to 0, and
+    // RFC 4271 §6.2 then (correctly) disables keepalive for ANY OPEN. The
+    // negotiation below pins the real 90/30 outcome from_config produces.
+    let mut s = BgpSession::from_config(&ramshield_bgp::config::BgpConfig {
+        local_asn: 65001,
+        peer_asn: 65002,
+        peer_ip: "127.0.0.1".parse().unwrap(),
+        router_id: 0x0A00_0001, // 10.0.0.1 — distinct from the peer id below
+        ..ramshield_bgp::config::BgpConfig::default()
+    });
+    assert!(!s.is_connected());
+    assert!(
+        s.validate_open(&open(999, 4, 2, 90)).await.is_err(),
+        "ASN mismatch"
+    );
+    assert!(
+        s.validate_open(&open(65002, 5, 2, 90)).await.is_err(),
+        "bad version"
+    );
+    assert!(
+        s.validate_open(&open(65002, 4, 0, 90)).await.is_err(),
+        "zero BGP id"
+    );
+    assert!(
+        s.validate_open(&open(65002, 4, 2, 1)).await.is_err(),
+        "hold < 3"
+    );
+    assert!(
+        s.validate_open(&open(65002, 4, 0x0A00_0001, 90))
+            .await
+            .is_err(),
+        "id collision"
+    );
+    // Chat-audit batch 6: the accepting case must pin the negotiation, not
+    // just is_ok() — the name promises hold/keepalive negotiation.
+    assert!(s.validate_open(&open(65002, 4, 2, 90)).await.is_ok());
+    // hold_time itself is private; the derived keepalive pins it exactly:
+    // 90/3 = 30 only if the OPEN's 90 was accepted.
+    assert_eq!(
+        s.negotiated_keepalive(),
+        30,
+        "keepalive must be hold/3 of the negotiated 90"
+    );
+    // Note: validate_open is the state-machine step only — connectivity is
+    // set by the TCP establish path, so is_connected is NOT asserted here.
+    s.close().await;
+    assert!(!s.is_connected());
+}
+
+#[tokio::test]
+async fn session_open_zero_hold_disables_keepalive() {
+    use ramshield_bgp::BgpSession;
+    let mut s = BgpSession::new_with_router_id(
+        65001,
+        65002,
+        "127.0.0.1".parse().unwrap(),
+        179,
+        "0.0.0.1".parse().unwrap(),
+    );
+    assert!(s.validate_open(&open(65002, 4, 2, 0)).await.is_ok());
+    assert_eq!(s.negotiated_keepalive(), 0);
 }

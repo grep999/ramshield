@@ -317,13 +317,26 @@ mod cli_tests {
 
     #[test]
     fn command_succeeded_requires_zero_exit_status() {
-        let mut success = std::process::Command::new("sh");
-        success.args(["-c", "exit 0"]);
-        assert!(super::command_succeeded(&mut success));
-
-        let mut failure = std::process::Command::new("sh");
-        failure.args(["-c", "exit 1"]);
-        assert!(!super::command_succeeded(&mut failure));
+        // Full truth table for the exit-status contract, not a mirror of the
+        // one-liner (chat-audit batch 0): zero succeeds; non-zero codes,
+        // signal death, and spawn failure must all fail.
+        let sh = |script: &str| {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", script]);
+            super::command_succeeded(&mut c)
+        };
+        assert!(sh("exit 0"));
+        assert!(!sh("exit 1"), "non-zero status must fail");
+        assert!(!sh("exit 3"), "any non-zero status must fail, not just 1");
+        assert!(
+            !sh("kill -9 $$"),
+            "a signal-killed child is not a success, even though sh exits"
+        );
+        let mut missing = std::process::Command::new("definitely-not-a-binary-9x7q");
+        assert!(
+            !super::command_succeeded(&mut missing),
+            "a spawn failure (io::Error) must read as failure, not panic"
+        );
     }
 
     #[test]

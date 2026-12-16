@@ -220,14 +220,43 @@ mod pulse_tracker_tests {
 
     #[test]
     fn pulse_tracker_quiet_never_fires() {
+        // Chat-audit batch 5: the old loop reset `c=0; s=now` every
+        // iteration, so it re-tested a fresh window 100 times instead of
+        // sustained quiet. Drive the real state through 100 one-second
+        // quiet samples: the window must expire naturally, the count must
+        // stay 0 throughout, and quiet-after-fire must stay quiet too.
         let mut c = 0u8;
         let mut s = 0u64;
         for i in 0..100u64 {
             let now = 1_000_000_000u64 + i * 1_000_000_000;
-            let (_, _, fired) = pulse_tracker_step(c, s, now, false, 6, 2);
-            assert!(!fired, "no over-threshold samples must not fire");
-            c = 0;
-            s = now;
+            let (nc, ns, fired) = pulse_tracker_step(c, s, now, false, 6, 2);
+            assert!(!fired, "quiet sample {i} must not fire");
+            assert_eq!(nc, 0, "quiet must never accumulate count");
+            // The window start persists while the window is alive and only
+            // moves forward when the 6s window has expired.
+            if i == 0 || now - s > 6_000_000_000 {
+                assert_eq!(ns, now, "sample {i}: expired window restarts at now");
+            } else {
+                assert_eq!(ns, s, "sample {i}: live window keeps its start");
+            }
+            c = nc;
+            s = ns;
+        }
+
+        // Quiet-after-fire: a fired window followed by quiet must not
+        // re-fire on stale state.
+        let now0 = 1_000_000_000u64;
+        let (c, s, fired) = pulse_tracker_step(0, 0, now0, true, 6, 2);
+        assert!(!fired, "first over-threshold sample opens the window");
+        let (_, _, fired2) = pulse_tracker_step(c, s, now0 + 1_500_000_000, true, 6, 2);
+        assert!(fired2, "second over-threshold inside the window fires");
+        for i in 3..20u64 {
+            let now = now0 + i * 1_000_000_000;
+            let (nc, _, quiet_fired) = pulse_tracker_step(2, now0, now, false, 6, 2);
+            assert!(!quiet_fired, "quiet sample {i} after a fire must not fire");
+            if now > now0 + 6_000_000_000 {
+                assert_eq!(nc, 0, "expired window resets the count");
+            }
         }
     }
 

@@ -833,86 +833,77 @@ mod tests {
     }
     #[test]
     fn workload_execution_duration_bounds() {
+        // Chat-audit batch 4 (calendar.rs WEAK): every case was bare
+        // is_ok()/is_err() — a wrong error kind or a regression that
+        // rejects for the wrong reason passed. Pin kind AND message for
+        // each rejection; both bounds stay inclusive-exact.
         let p = path();
-        // F-62: start times must be near wall time now; use a near-future start.
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
         let mut calendar = TrafficCalendar::open(&p).unwrap();
         let id: String = "test-exec".into();
-        // Valid duration accepted
-        let valid = WorkloadExecution {
+        let exec = |description: &str, start: u64, hours: u64| WorkloadExecution {
             id: id.clone(),
-            description: "valid".into(),
+            description: description.into(),
             state: ExecutionState::Scheduled,
-            start_time_secs: now_secs + 3_600,
-            expected_duration_hours: 100,
+            start_time_secs: start,
+            expected_duration_hours: hours,
             actual_duration_hours: None,
             declared_by: "ops".into(),
             notes: None,
         };
-        assert!(calendar.declare_execution(valid).is_ok());
-        // Duration of 0 rejected
-        let zero = WorkloadExecution {
-            id: id.clone(),
-            description: "zero".into(),
-            state: ExecutionState::Scheduled,
-            start_time_secs: now_secs + 3_600,
-            expected_duration_hours: 0,
-            actual_duration_hours: None,
-            declared_by: "ops".into(),
-            notes: None,
+        let expect_err = |label: &str, result: io::Result<()>| match result {
+            Ok(()) => panic!("{label}: expected rejection, got Ok"),
+            Err(e) => e,
         };
-        assert!(calendar.declare_execution(zero).is_err());
-        // Duration of 8761 rejected (exceeds 1 year)
-        let one_year_plus = WorkloadExecution {
-            id: id.clone(),
-            description: "one-year-plus".into(),
-            state: ExecutionState::Scheduled,
-            start_time_secs: now_secs + 3_600,
-            expected_duration_hours: 8761,
-            actual_duration_hours: None,
-            declared_by: "ops".into(),
-            notes: None,
-        };
-        assert!(calendar.declare_execution(one_year_plus).is_err());
-        // Duration of 8760 accepted (exactly 1 year)
-        let exactly_one_year = WorkloadExecution {
-            id: id.clone(),
-            description: "exactly-one-year".into(),
-            state: ExecutionState::Scheduled,
-            start_time_secs: now_secs + 3_600,
-            expected_duration_hours: 8760,
-            actual_duration_hours: None,
-            declared_by: "ops".into(),
-            notes: None,
-        };
-        assert!(calendar.declare_execution(exactly_one_year).is_ok());
-        // Start_time_secs == 0 rejected
-        let zero_start = WorkloadExecution {
-            id: id.clone(),
-            description: "zero-start".into(),
-            state: ExecutionState::Scheduled,
-            start_time_secs: 0,
-            expected_duration_hours: 100,
-            actual_duration_hours: None,
-            declared_by: "ops".into(),
-            notes: None,
-        };
-        assert!(calendar.declare_execution(zero_start).is_err());
-        // Overflow start_time + duration
-        let overflow = WorkloadExecution {
-            id: id.clone(),
-            description: "overflow".into(),
-            state: ExecutionState::Scheduled,
-            start_time_secs: u64::MAX,
-            expected_duration_hours: 1,
-            actual_duration_hours: None,
-            declared_by: "ops".into(),
-            notes: None,
-        };
-        assert!(calendar.declare_execution(overflow).is_err());
+
+        // Valid duration accepted.
+        calendar
+            .declare_execution(exec("valid", now_secs + 3_600, 100))
+            .expect("a sane mid-range duration must be accepted");
+        // Exactly one year accepted — the bound is inclusive.
+        calendar
+            .declare_execution(exec("exactly-one-year", now_secs + 7_200, 8_760))
+            .expect("8760 hours is the documented inclusive bound");
+
+        // Duration 0 and 8761: the 1..=8760 rule, same message both sides.
+        for (label, hours) in [("zero", 0u64), ("one-year-plus", 8_761u64)] {
+            let e = expect_err(
+                label,
+                calendar.declare_execution(exec(label, now_secs + 3_600, hours)),
+            );
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{label}");
+            assert!(
+                e.to_string().contains("1..=8760"),
+                "{label}: operator must be told the 1..=8760 bound, got: {e}"
+            );
+        }
+
+        // start_time_secs == 0: distinct rule, distinct message.
+        let e = expect_err(
+            "zero-start",
+            calendar.declare_execution(exec("zero-start", 0, 100)),
+        );
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            e.to_string().contains("nonzero"),
+            "zero start must name the nonzero rule, got: {e}"
+        );
+
+        // u64::MAX start: checked arithmetic must reject the overflow case,
+        // not wrap — wrapping here would schedule an execution 584M years out.
+        let e = expect_err(
+            "overflow",
+            calendar.declare_execution(exec("overflow", u64::MAX, 1)),
+        );
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            e.to_string().contains("overflow"),
+            "overflow must be named as an overflow, got: {e}"
+        );
+
         let _ = fs::remove_file(p);
     }
 

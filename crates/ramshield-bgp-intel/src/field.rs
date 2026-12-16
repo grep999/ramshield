@@ -230,4 +230,73 @@ mod field_tests {
         f.step();
         assert_eq!(f.nodes[0].strain, 0.0);
     }
+
+    /// The tests above are zero-input smoke: a `step` that does nothing
+    /// passes them. This one exercises excess, neighbor coupling, and the
+    /// Hawkes term with a nonzero source.
+    #[test]
+    fn excess_spreads_to_neighbors_and_hawkes_excites() {
+        let cfg = FieldConfig {
+            decay: 0.35,
+            coupling: 0.5,
+            excitation: 0.5,
+            excitation_decay: 0.5,
+        };
+        let mut f = Field::new(
+            vec!["a".into(), "b".into()],
+            vec![100.0, 100.0],
+            vec![(0, 1, 1.0)],
+            cfg,
+        )
+        .unwrap();
+        f.observe(&[crate::observation::Observation {
+            node: 0,
+            mass: 200.0,
+            confidence: 1.0,
+        }])
+        .unwrap();
+        f.step();
+        // Node 0: excess 100 + Hawkes 0.5*e^0 = 100.5; strain = 0.35 * 100.5.
+        let s0 = f.nodes[0].strain;
+        assert!(
+            (s0 - 0.35 * 100.5).abs() < 1e-9,
+            "Hawkes-excited strain expected ~35.175, got {s0}"
+        );
+        // Coupling uses the OLD strain, so the neighbor is still zero.
+        assert_eq!(f.nodes[1].strain, 0.0);
+        f.step();
+        let s1 = f.nodes[1].strain;
+        assert!(
+            s1 > 0.0,
+            "coupling must spread strain to the neighbor: {s1}"
+        );
+        // Same input with excitation disabled yields strictly less strain —
+        // the Hawkes term actually contributes, not just compiles.
+        let mut g = Field::new(
+            vec!["a".into()],
+            vec![100.0],
+            vec![],
+            FieldConfig {
+                excitation: 0.0,
+                ..cfg
+            },
+        )
+        .unwrap();
+        g.observe(&[crate::observation::Observation {
+            node: 0,
+            mass: 200.0,
+            confidence: 1.0,
+        }])
+        .unwrap();
+        g.step();
+        let s0h = g.nodes[0].strain;
+        assert!(
+            (s0h - 35.0).abs() < 1e-9,
+            "plain strain expected 35.0, got {s0h}"
+        );
+        assert!(
+            s0 > s0h,
+            "Hawkes excitation must raise strain: {s0} vs {s0h}"
+        );
+    }
 }

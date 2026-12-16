@@ -324,6 +324,20 @@ impl EnforcementService {
         // for the representative `cmd.ip`. IP and CIDR are independent
         // detention domains released independently.
         if let Some(network) = cmd.cidr {
+            // F-04 (review R2/R3): the LIVE CIDR path needs the same
+            // protected boundary as the replay path — a BlockCidr covering
+            // loopback, the boot floor or a configured protected host cuts
+            // the control plane exactly like a replayed one would.
+            if ramshield_types::cidr_covers_protected(&network)
+                || self
+                    .protected_ips
+                    .iter()
+                    .any(|p| network.contains(ramshield_types::canonical_ip(*p)))
+            {
+                return Err(EnforcementError::InvalidCommand(
+                    "CIDR covers a protected address".into(),
+                ));
+            }
             // CIDR detention is its own state domain.
             // RS-AUD-007: the preflight rejects a full table before journaling;
             // a `false` here means a concurrent insert consumed the last slot
@@ -531,6 +545,21 @@ impl EnforcementService {
             );
             return Err(EnforcementError::InvalidCommand(
                 "loopback/multicast IP is not blockable".into(),
+            ));
+        }
+        // F-01: an authenticated (or compromised-but-signed) mesh peer must
+        // not be able to block this node's own or configured protected
+        // addresses on the LIVE path — the WAL replay guard (F-55/R3-1) had
+        // this and the live gate did not. Without it a mesh Block for the
+        // management IP arms the XDP map, kills mesh/SSH/IPC, and the Unblock
+        // that would fix it is itself blocked (console-only recovery).
+        // Unblock stays allowed: it is the recovery action.
+        if matches!(cmd.action, EnforceAction::Block)
+            && is_protected_block_target(cmd.ip, &self.protected_ips)
+        {
+            trace!(ip = %cmd.ip, reason = %cmd.reason, "enforce rejected: protected address");
+            return Err(EnforcementError::InvalidCommand(
+                "protected address is not blockable".into(),
             ));
         }
 
@@ -1044,8 +1073,12 @@ mod rsq01_projection_tests {
             "IP at capacity: LRU evicts"
         );
         assert!(
-            !ip_projection_evicted(false, cap - 1),
+            !ip_projection_evicted(false, cap.saturating_sub(1)),
             "IP below capacity: no eviction"
+        );
+        assert!(
+            ip_projection_evicted(false, cap.saturating_add(1)),
+            "IP above capacity: still evicts"
         );
         assert!(
             !ip_projection_evicted(true, cap),

@@ -188,7 +188,13 @@ impl ShmTableManager {
     /// cause an SHM init PermissionDenied. In CI or restricted containers, temp_dir
     /// is always used.
     pub fn default_path() -> PathBuf {
-        let dev_shm = Path::new("/dev/shm");
+        Self::default_path_in(Path::new("/dev/shm"))
+    }
+
+    /// Selection rule for `dir` (the real `/dev/shm` or a test double):
+    /// usable only when absent (create path will make it) or a regular file
+    /// we own; a symlink or foreign-owned file falls back to temp_dir.
+    fn default_path_in(dev_shm: &Path) -> PathBuf {
         if dev_shm.exists() && dev_shm.is_dir() {
             let dev_path = dev_shm.join("ramshield_rules");
             // If /dev/shm/ramshield_rules exists and is not writable (e.g. owned by
@@ -813,7 +819,18 @@ mod tests {
             hash,
             "same-hash writers must leave the canonical hash"
         );
-        let tier = slot.tier.load(Ordering::Acquire);
+        // Seqlock double-read, reader protocol: a torn read (tier from seq N,
+        // value from N+1) must never be observable as a stable pair. Retry
+        // until the sequence is even AND unchanged — seq1==seq2 alone passes
+        // when both are odd (writer mid-write).
+        let (_, tier, _) = loop {
+            let s1 = slot.seq.load(Ordering::Acquire);
+            let t = slot.tier.load(Ordering::Acquire);
+            let s2 = slot.seq.load(Ordering::Acquire);
+            if s2 == s1 && s1.is_multiple_of(2) {
+                break (s1, t, s2);
+            }
+        };
         assert!(tier <= 3, "tier out of range: {tier}");
         let _ = std::fs::remove_file(path);
     }
@@ -968,19 +985,33 @@ mod path_safety {
 
 #[cfg(test)]
 mod path_tests {
+    use super::*;
     /// F-029: a planted symlink must not be selected as the SHM path.
     #[cfg(unix)]
     #[test]
     fn symlink_at_default_path_falls_back() {
+        // Exercise the real selection rule via default_path_in with a test
+        // double for /dev/shm — the old test asserted the stdlib metadata,
+        // never the fallback decision (F-029).
         let dir = std::env::temp_dir().join(format!("rs-shm-path-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let link = dir.join("ramshield_rules");
         std::os::unix::fs::symlink(dir.join("target"), &link).unwrap();
-        let meta = std::fs::symlink_metadata(&link).unwrap();
-        assert!(meta.file_type().is_symlink());
-        // The selection rule: symlink => not usable.
-        assert!(!meta.file_type().is_file());
+        // A planted symlink at the candidate path must fall back to temp_dir.
+        assert_eq!(
+            ShmTableManager::default_path_in(&dir),
+            std::env::temp_dir().join("ramshield_rules"),
+            "symlink at the default path must fall back to temp_dir (F-029)"
+        );
+        // A regular file we own stays usable.
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, b"x").unwrap();
+        assert_eq!(
+            ShmTableManager::default_path_in(&dir),
+            link,
+            "a regular owned file at the candidate path must be used"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

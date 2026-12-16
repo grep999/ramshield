@@ -594,6 +594,15 @@ impl Config {
         {
             anyhow::bail!("ipc.max_line_length must be >= 256 bytes or None (default 32MB)");
         }
+        // F-59: upstream.cooldown_secs is subtracted from Instant::now() at
+        // boot (`Instant::now() - Duration::from_secs(..)`), which panics —
+        // and the release profile aborts — when the value exceeds monotonic
+        // uptime. Cap it at one day: far above any legitimate cooldown.
+        if self.upstream.cooldown_secs > 86_400 {
+            anyhow::bail!(
+                "upstream.cooldown_secs must be <= 86400 (Instant arithmetic would abort at boot)"
+            );
+        }
         Ok(())
     }
 

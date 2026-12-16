@@ -1,7 +1,10 @@
-//! DDoS stress tests — proves RamShield XDP survives peak attack load.
+//! Map-capacity stress tests. These exercise userspace BPF-map CRUD at
+//! load (insert/evict/reconcile bounds) — they do NOT attach the XDP
+//! program or observe packet drops; dataplane behavior is covered by the
+//! netns smoke gate (ci xdp_netns_gate).
 //! All tests require root. Run with:
 //!   sudo env PATH="$HOME/.cargo/bin:$PATH" RUSTUP_HOME="$HOME/.rustup" \
-//!     "$HOME/.cargo/bin/cargo" test -p ramshield-xdp --features elf \
+//!     "$HOME/.cargo/bin/cargo" test -p ramshield-xdp \
 //!     -- --ignored ddos_ --test-threads=1
 
 #![allow(unsafe_code, unsafe_op_in_unsafe_fn)] // test-only raw BPF syscall wrappers, root-gated
@@ -460,4 +463,35 @@ fn ddos_counters_map_loads() {
         .map(|n| n.get())
         .unwrap_or(1);
     eprintln!("[counters] COUNTERS map loaded, 4 slots, {nr_cpus} CPUs, all zero");
+}
+
+// F-42 reviewer residual: the honest rename was not enough — wire ONE
+// netns-attached assertion to the real gate. Ignored by default (needs root
+// + netns); CI's xdp_netns_gate sets RAMSHIELD_NETNS_BINARY to a built
+// ramshield binary. This test asserts the dataplane gate actually runs,
+// not just userspace map CRUD.
+#[test]
+#[ignore = "requires root + netns + RAMSHIELD_NETNS_BINARY"]
+fn netns_attached_dataplane_assertion() {
+    let bin = match std::env::var("RAMSHIELD_NETNS_BINARY") {
+        Ok(b) if !b.is_empty() => b,
+        _ => panic!("set RAMSHIELD_NETNS_BINARY to run the netns dataplane gate"),
+    };
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/xdp_netns_smoke.sh"
+    );
+    assert!(
+        std::path::Path::new(script).exists(),
+        "netns gate script missing"
+    );
+    let out = std::process::Command::new("sudo")
+        .args(["bash", script, &bin])
+        .output()
+        .expect("sudo bash netns gate");
+    assert!(
+        out.status.success(),
+        "netns XDP smoke failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

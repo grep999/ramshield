@@ -115,6 +115,23 @@ pub fn replay_wal_into_store_seeded_with_mesh_protected(
     replay_wal_into_store_seeded_internal(store, wal, min_lsn, seed, mesh_seed, protected_ips)
 }
 
+/// F-01/F-04: is `ip` a protected block target? Canonicalizes both sides
+/// (v4-mapped forms resolve to v4). Shared by the live enforce path, the
+/// WAL IP replay guard and the WAL CIDR replay filter.
+pub fn is_protected_block_target(ip: IpAddr, protected_ips: &[IpAddr]) -> bool {
+    let c = ramshield_types::canonical_ip(ip);
+    c.is_loopback()
+        // Round-2 review (deepseek + glm53flash): the boot floor is the
+        // whole point of the pinned interface set — a hot-reloaded config
+        // that drops an interface IP must not reopen the self-block hole
+        // on the IP paths. CIDR paths get the floor via
+        // `cidr_covers_protected`; the IP predicate needs it too.
+        || ramshield_types::in_protected_floor(c)
+        || protected_ips
+            .iter()
+            .any(|p| ramshield_types::canonical_ip(*p) == c)
+}
+
 fn replay_wal_into_store_seeded_internal(
     store: &Arc<Store>,
     wal: &Wal,
@@ -202,15 +219,10 @@ fn replay_wal_into_store_seeded_internal(
     }
     let mut restored: Vec<(IpAddr, u64)> = Vec::new();
     for (ip, (reason, ts_ns, deadline_ns)) in blocked {
-        // F-55/R3-1: a pre-guard detection-era self-block must never
-        // resurrect from WAL replay — purge any store record and skip.
-        // Protected set = loopback ∪ configured/local protected addresses.
-        let c = ramshield_types::canonical_ip(ip);
-        let protected = c.is_loopback()
-            || protected_ips
-                .iter()
-                .any(|p| ramshield_types::canonical_ip(*p) == c);
-        if protected {
+        // F-55/R3-1 + F-01: a pre-guard detection-era self-block must never
+        // resurrect from WAL replay — purge any store record and skip. Uses
+        // the shared protected predicate (the live enforce path uses it too).
+        if is_protected_block_target(ip, protected_ips) {
             store.remove(&ip);
             continue;
         }
@@ -494,11 +506,11 @@ fn replay_mesh_state(
 }
 
 pub fn replay_wal_cidrs(wal: &Wal) -> anyhow::Result<Vec<(IpNetwork, u64)>> {
-    replay_wal_cidrs_seeded(wal, 0, std::collections::HashMap::new()).map(|r| r.0)
+    replay_wal_cidrs_seeded(wal, 0, std::collections::HashMap::new(), &[]).map(|r| r.0)
 }
 
 pub fn replay_wal_cidrs_from(wal: &Wal, min_lsn: u64) -> anyhow::Result<Vec<(IpNetwork, u64)>> {
-    replay_wal_cidrs_seeded(wal, min_lsn, std::collections::HashMap::new()).map(|r| r.0)
+    replay_wal_cidrs_seeded(wal, min_lsn, std::collections::HashMap::new(), &[]).map(|r| r.0)
 }
 
 /// Replay CIDR state from a checkpoint seed plus the WAL tail. The returned
@@ -511,6 +523,7 @@ pub fn replay_wal_cidrs_seeded(
     wal: &Wal,
     min_lsn: u64,
     seed: std::collections::HashMap<IpNetwork, Option<u64>>,
+    protected_ips: &[IpAddr],
 ) -> anyhow::Result<(Vec<(IpNetwork, u64)>, std::collections::HashSet<IpNetwork>)> {
     let now_ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -548,6 +561,19 @@ pub fn replay_wal_cidrs_seeded(
     let mut final_cidrs = std::collections::HashSet::new();
     let mut restored = Vec::new();
     for (cidr, (_ts_ns, deadline)) in blocked {
+        // F-04: a restored CIDR must not cover the node's own/protected
+        // addresses — same boundary the IP replay path enforces. A prefix
+        // containing a protected host re-cuts the control plane on every
+        // boot until console intervention (sticky across restarts).
+        // `cidr_covers_protected` handles loopback ∪ boot floor; the
+        // configured set is checked by host containment.
+        if ramshield_types::cidr_covers_protected(&cidr)
+            || protected_ips
+                .iter()
+                .any(|p| cidr.contains(ramshield_types::canonical_ip(*p)))
+        {
+            continue;
+        }
         if let Some(deadline) = deadline {
             if deadline <= now_ns {
                 continue;

@@ -98,6 +98,14 @@ else
     fi
 fi
 
+# F-56: remove the installer's iptables ACCEPT rule (matched by its owner
+# comment, so only the rule install_simple.sh added is touched).
+if command -v iptables >/dev/null 2>&1; then
+    while iptables -D INPUT -p tcp --dport 7890 -m comment --comment "ramshield-installer" -j ACCEPT 2>/dev/null; do
+        log "removed ramshield iptables ACCEPT rule (dport 7890)"
+    done
+fi
+
 if [[ $MODE == system && $EUID -eq 0 ]] && id -u ramshield >/dev/null 2>&1; then
     log "user 'ramshield' left in place (it may own files elsewhere); remove with: userdel ramshield"
 fi

@@ -147,7 +147,11 @@ pub(crate) async fn handle_connection(
         // the write_resp calls below (take(self) would move it).
         let n = match read_chunk(&mut socket, &mut chunk, &config).await? {
             Some(n) => n,
-            None => return Ok(()),
+            // F-35: a per-read timeout is NOT the idle semantics — the
+            // idle_timeout check at the top of the loop owns closing idle
+            // connections. Returning here made read_timeout_ms the effective
+            // idle cap and silently dropped >read_timeout producers.
+            None => continue,
         };
 
         if n == 0 {

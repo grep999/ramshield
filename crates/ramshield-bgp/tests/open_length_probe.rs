@@ -21,6 +21,8 @@ async fn open_header_length_matches_bytes() {
         .await
         .unwrap()
         .unwrap();
+    // F-48: OPEN header is 19 bytes — guard against partial read / n==0 panic.
+    assert!(n >= 19, "BGP OPEN read too short ({n} < 19 bytes)",);
     let len = u16::from_be_bytes([buf[16], buf[17]]) as usize;
     assert_eq!(len, n, "OPEN length field must equal bytes on wire");
 }

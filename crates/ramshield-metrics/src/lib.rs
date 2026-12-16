@@ -79,6 +79,9 @@ pub struct Metrics {
     /// Discovery subsystem drops: owner-thread ingest failures, flush
     /// failures, tee overflows. Zero when `[discovery].enabled = false`.
     pub discovery_drops: Arc<AtomicU64>,
+    /// Live gauge of open IPC connections. Owned by Metrics (not the IPC
+    /// server) so the dashboard SSE stream can report it without plumbing.
+    pub ipc_active_connections: Arc<AtomicU64>,
     /// #90: frames the kernel reports delivered to each capture socket
     /// (PACKET_STATISTICS.tp_packets, accumulated per epoch). Compare with
     /// native_frames_walked to separate kernel-side loss from walk loss.
@@ -148,9 +151,6 @@ pub struct Metrics {
     pub hw_z_bits: Arc<AtomicU64>,
     pub hw_forecast_bits: Arc<AtomicU64>,
     pub entropy_bits: Arc<AtomicU64>,
-    /// Number of out-of-order samples dropped because they arrived before the
-    /// 1-second bucket boundary. Preserved for telemetry of detection accuracy.
-    pub out_of_order_sample_dropped_total: Arc<AtomicU64>,
     /// Number of times a numerical calculation (CUSUM, variance, windup ceiling)
     /// produced a non-finite value and was rejected. Preserved for debugging.
     pub numerical_calculation_failure_total: Arc<AtomicU64>,
@@ -303,6 +303,7 @@ impl Metrics {
             native_tpacket_rejects: Arc::new(AtomicU64::new(0)),
             native_ingest_emitted: Arc::new(AtomicU64::new(0)),
             discovery_drops: Arc::new(AtomicU64::new(0)),
+            ipc_active_connections: Arc::new(AtomicU64::new(0)),
             native_socket_packets: Arc::new(AtomicU64::new(0)),
             native_socket_drops: Arc::new(AtomicU64::new(0)),
             native_ingest_drops_disconnected: Arc::new(AtomicU64::new(0)),
@@ -331,7 +332,6 @@ impl Metrics {
             hw_z_bits: Arc::new(AtomicU64::new(0)),
             hw_forecast_bits: Arc::new(AtomicU64::new(0)),
             entropy_bits: Arc::new(AtomicU64::new(0)),
-            out_of_order_sample_dropped_total: Arc::new(AtomicU64::new(0)),
             numerical_calculation_failure_total: Arc::new(AtomicU64::new(0)),
             adaptive_breach_total: Arc::new(AtomicU64::new(0)),
             non_monotonic_timestamp_total: Arc::new(AtomicU64::new(0)),

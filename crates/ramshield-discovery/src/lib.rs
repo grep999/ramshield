@@ -1336,25 +1336,79 @@ mod tests {
 
     #[test]
     fn cardinality_estimator_bounded_memory() {
-        let mut ce = CardinalityEstimator::new(64); // tiny bitmap
-        // Insert many distinct identities
+        // Chat-audit batch 4: the old asserts were tautologies (bit_count()
+        // <= 64 on a 64-bit estimator is true by construction). Pin what the
+        // estimator is FOR: memory constant under growth, estimate sane at
+        // two scales, and distinct-input monotonicity.
+        // 4096 bits is the documented default (~2000 distinct capacity), so
+        // 500 distinct inputs must land in a sane Linear-Counting band.
+        let mut ce = CardinalityEstimator::new(4096);
         for i in 0..500u64 {
             ce.observe(i);
         }
+        assert_eq!(ce.bit_count(), 4096);
         let est = ce.estimate();
-        // Memory is always 64 bits regardless of 500 inserted
-        // Estimate will be approximate with significant error at this scale
-        assert!(est.estimate > 0, "estimate should be > 0");
-        // Memory stays bounded - verify bitmap size via bit_count accessor
         assert!(
-            ce.bit_count() <= 64,
-            "bitmap memory should be bounded (64 bits)"
+            est.estimate >= 400 && est.estimate <= 600,
+            "500 distinct inputs must estimate in [400, 600], got {}",
+            est.estimate
+        );
+
+        // Memory is identical after 3x more inputs — that is the bound.
+        for i in 500..1_500u64 {
+            ce.observe(i);
+        }
+        assert_eq!(
+            ce.bit_count(),
+            4096,
+            "bitmap must not grow with input count"
+        );
+
+        // A tiny bitmap under load SATURATES: all bits set must report
+        // u64::MAX, the sentinel downstream gating treats as unreliable
+        // evidence (InsufficientData), not a small wrong number.
+        let mut tiny = CardinalityEstimator::new(64);
+        for i in 0..500u64 {
+            tiny.observe(i);
+        }
+        assert_eq!(
+            tiny.bit_count(),
+            64,
+            "bitmap stays exactly 64 bits under load"
+        );
+        assert_eq!(
+            tiny.estimate().estimate,
+            u64::MAX,
+            "a saturated 64-bit bitmap must report the saturation sentinel"
+        );
+
+        // Zero distinct inputs must not hallucinate cardinality.
+        let empty = CardinalityEstimator::new(64);
+        assert_eq!(empty.estimate().estimate, 0, "empty estimator estimates 0");
+
+        // Duplicate observations must not inflate the estimate.
+        let mut dup = CardinalityEstimator::new(64);
+        for _ in 0..1_000 {
+            dup.observe(7);
+        }
+        assert!(
+            dup.estimate().estimate <= 2,
+            "one distinct value observed 1000x must estimate ~1, got {}",
+            dup.estimate().estimate
         );
     }
 
     #[test]
     fn restart_durable_service_profiles() {
-        let path = std::env::temp_dir().join("rs-discovery-restart-test.json");
+        // Chat-audit batch 4: fixed temp filenames collide when the suite runs in
+        // parallel or two CI jobs overlap; derive a per-run unique name.
+        let path = std::env::temp_dir().join(format!(
+            "rs-discovery-restart-test-{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let config = DiscoveryConfig {
             observation_days: 7,
             max_ports_per_hour: 256,
@@ -1822,7 +1876,13 @@ mod tests {
 
     #[test]
     fn corruption_rejects_persisted_state() {
-        let path = std::env::temp_dir().join("rs-discovery-corrupt-test.json");
+        let path = std::env::temp_dir().join(format!(
+            "rs-discovery-corrupt-test-{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         // Write a persisted state with wrong schema version directly
         let state = serde_json::to_vec(&crate::PersistedState {
             schema: 999,
@@ -1842,7 +1902,19 @@ mod tests {
             ..DiscoveryConfig::default()
         };
         let res = Discovery::open(&path, config);
-        assert!(res.is_err(), "wrong schema should be rejected");
+        // Pin the kind: InvalidData with the mismatch message — the same
+        // InvalidData also fires for corrupt JSON, so the message separates
+        // schema-mismatch from parse failure.
+        match res {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                assert!(
+                    e.to_string().contains("schema/configuration mismatch"),
+                    "wrong schema must report the mismatch, got {e}"
+                );
+            }
+            Err(e) => panic!("wrong schema should be InvalidData mismatch, got {e}"),
+            Ok(_) => panic!("wrong schema should be rejected, but open() succeeded"),
+        }
     }
 
     #[test]

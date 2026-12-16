@@ -19,6 +19,7 @@ POLL_TIMEOUT=30
 
 info()  { echo "[*] $*"; }
 error() { echo "[!] $*" >&2; }
+warn()  { error "$*"; }
 die()   { error "$*"; exit 1; }
 
 usage() {
@@ -48,7 +49,11 @@ done
 # Resolve previous version if not given
 if [[ -z "$VERSION" ]]; then
     info "Discovering previous release tag..."
-    if ! VERSION=$(git -C "$(dirname "$0")/.." describe --tags --abbrev=0 2>/dev/null); then
+    # F-58: `git describe --tags --abbrev=0` returns the MOST RECENT tag —
+    # the currently deployed version — so the primary path reinstalled the
+    # same release and "verified" nothing. Pin N-1 explicitly: the tag
+    # before HEAD's latest.
+    if ! VERSION=$(git -C "$(dirname "$0")/.." describe --tags --abbrev=0 "HEAD^" 2>/dev/null); then
         # Fallback: fetch from GitHub API
         VERSION=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases" \
             | grep -o '"tag_name": "v[^"]*"' | head -2 | tail -1 | cut -d'"' -f4)
@@ -86,6 +91,19 @@ curl -fsSL "${url}.sha256" -o "${tmpdir}/ramshield.tar.gz.sha256" || die "Checks
 (cd "${tmpdir}" && sha256sum -c ramshield.tar.gz.sha256) || die "Checksum mismatch"
 
 info "Installing..."
+# F-58 (R1 round 4): a resolved PATH is not a backup — install(1) overwrites
+# this exact path, so a restore from it copies the NEW binary onto itself.
+# Copy the old binary's CONTENT into tmpdir before installing.
+PREV_BIN=""
+# F-58 (R1 round 5): back up the install TARGET's current content, not
+# whatever `ramshield` PATH resolves to (diverges under PREFIX override).
+src="${PREFIX}/bin/ramshield"
+if [[ -x $src ]]; then
+    cp "$src" "${tmpdir}/ramshield.prev" 2>/dev/null && PREV_BIN="${tmpdir}/ramshield.prev"
+elif command -v ramshield >/dev/null 2>&1; then
+    cp "$(command -v ramshield)" "${tmpdir}/ramshield.prev" 2>/dev/null \
+        && PREV_BIN="${tmpdir}/ramshield.prev"
+fi
 tar -xzf "${tmpdir}/ramshield.tar.gz" -C "${tmpdir}"
 sudo install -m 755 "${tmpdir}/ramshield" "${PREFIX}/bin/ramshield" || \
     install -m 755 "${tmpdir}/ramshield" "${PREFIX}/bin/ramshield"
@@ -104,11 +122,17 @@ if systemctl is-active --quiet ramshield.service 2>/dev/null; then
     systemctl restart ramshield.service
 elif pgrep -x ramshield >/dev/null; then
     info "Restarting manual process..."
+    # F-58: use the SYSTEM config path (the systemd unit runs /etc/...); the
+    # script default CONFIG_DIR (~/.config) silently booted a different
+    # configuration. And if health never returns, restore the previous
+    # binary instead of leaving the host down.
     pkill -x ramshield || true
-    nohup ramshield --config "${CONFIG_DIR}/config.toml" >/dev/null 2>&1 &
+    nohup ramshield --config /etc/ramshield/config.toml >/dev/null 2>&1 &
+    MANUAL_PID=$!
 else
     info "No running daemon detected; starting fresh..."
-    nohup ramshield --config "${CONFIG_DIR}/config.toml" >/dev/null 2>&1 &
+    nohup ramshield --config /etc/ramshield/config.toml >/dev/null 2>&1 &
+    MANUAL_PID=$!
 fi
 
 # Poll healthz
@@ -124,4 +148,50 @@ while (( SECONDS < deadline )); do
     fi
     sleep 1
 done
+# F-58: a failed health poll must not leave the host down — the previous
+# binary is still on disk, so restore it and report the drill as failed.
+# F-58 (review R1): restore only makes sense when the drill actually
+# replaced a binary, and it must stop the (restarted) process first —
+# copying over a live executable hits ETXTBSY.
+if [[ -n ${PREV_BIN:-} ]] && [[ -x "$PREV_BIN" ]]; then
+    warn "restoring previous binary $PREV_BIN"
+    # F-58 (review R1): only kill what this drill started (manual path). Under
+    # systemd the unit owns the process — restore the file and let the unit
+    # restart it, never pkill from underneath systemd.
+    if [[ -n ${MANUAL_PID:-} ]]; then
+        # F-58 (R2 round 6): kill only the process this drill restarted, not
+        # every ramshield on the host (pkill -x is overbroad).
+        kill "$MANUAL_PID" 2>/dev/null || true
+        sleep 1
+        RESTORE_OK=1
+        cp "$PREV_BIN" "${PREFIX}/bin/ramshield" 2>/dev/null \
+            || sudo -n cp "$PREV_BIN" "${PREFIX}/bin/ramshield" 2>/dev/null \
+            || RESTORE_OK=0
+        if [[ $RESTORE_OK -eq 1 ]]; then
+            nohup "${PREFIX}/bin/ramshield" --config /etc/ramshield/config.toml >/dev/null 2>&1 &
+        else
+            # chat batch 2/3: do not boot the binary restore failed to replace —
+            # that is the failing new build; surface the failure instead.
+            # Deepseek review r1: distinct exit code — falling through made the
+            # drill exit 0 (warn's status) with the host down.
+            warn "restore copy failed; previous binary NOT restarted"
+            exit 4
+        fi
+    else
+        # F-58 (review R1 round 3): cp over a live executable hits ETXTBSY.
+        # Stop the unit first, copy, then start.
+        systemctl stop ramshield.service 2>/dev/null || true
+        sleep 1
+        RESTORE_OK=1
+        cp "$PREV_BIN" "${PREFIX}/bin/ramshield" 2>/dev/null \
+            || sudo -n cp "$PREV_BIN" "${PREFIX}/bin/ramshield" 2>/dev/null \
+            || RESTORE_OK=0
+        if [[ $RESTORE_OK -eq 1 ]]; then
+            systemctl restart ramshield.service 2>/dev/null || true
+        else
+            warn "restore copy failed; unit left stopped for operator"
+            exit 4
+        fi
+    fi
+fi
 die "Healthz never returned ok within ${POLL_TIMEOUT}s"

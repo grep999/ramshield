@@ -55,6 +55,11 @@ fn xdp_capability_hint() -> String {
     )
 }
 
+/// F-24 (chat gate 595deaf2): the replay error is a TYPED `RsError` boxed
+/// inside the `io::Error` — recovery callers match `CorruptWal` via
+/// `err.get_ref().downcast_ref::<RsError>()`. NEVER re-stringify this error
+/// (`to_string()`/`format!` here re-flattens the boundary and the type is
+/// lost). Load-bearing comment: the fix is half comment, half map_err.
 #[cfg(feature = "mesh")]
 fn restore_mesh_crdt_from_wal(
     mesh: &AworsetBlocklist,
@@ -69,7 +74,10 @@ fn restore_mesh_crdt_from_wal(
         n => wal.replay_from(n),
     };
     let entries = replay
-        .map_err(|error| std::io::Error::other(format!("mesh WAL replay failed: {error}")))?;
+        // F-24: keep the typed RsError inside io::Error (Error::other boxes the
+        // source) so recovery callers can downcast_ref::<RsError>() and match
+        // CorruptWal — stringifying here erased the type boundary.
+        .map_err(std::io::Error::other)?;
     let mut restored = 0usize;
     for entry in entries {
         // AUD-013: expand both mesh record shapes to one event per dot. A local
@@ -674,19 +682,23 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
                             .collect::<std::collections::HashMap<_, _>>()
                     })
                     .unwrap_or_default();
-                let (restored_cidrs, final_cidrs) =
-                    match replay_wal_cidrs_seeded(&wal, min_lsn, cidr_seed) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            tracing::error!("WAL CIDR replay: {}", e);
-                            if hard_wal {
-                                return Err(std::io::Error::other(format!(
-                                    "WAL CIDR replay failed (allow_volatile_fallback=false): {e}"
-                                )));
-                            }
-                            (vec![], std::collections::HashSet::new())
+                let (restored_cidrs, final_cidrs) = match replay_wal_cidrs_seeded(
+                    &wal,
+                    min_lsn,
+                    cidr_seed,
+                    &cfg_snapshot.engine.protected_ips,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::error!("WAL CIDR replay: {}", e);
+                        if hard_wal {
+                            return Err(std::io::Error::other(format!(
+                                "WAL CIDR replay failed (allow_volatile_fallback=false): {e}"
+                            )));
                         }
-                    };
+                        (vec![], std::collections::HashSet::new())
+                    }
+                };
                 if snapshot_used {
                     let snapshot_cidrs = snapshot_seed
                         .as_ref()
@@ -824,7 +836,13 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
             "detection workers failed to start; refusing ready state",
         ));
     }
-    *engine.detection.lock().unwrap_or_else(|e| e.into_inner()) = Some(detection.clone());
+    // F-36: use set_detection so the documented capacity-invariant guard
+    // actually runs — the direct field assignment bypassed it, making the
+    // fail-closed boot check dead code.
+    engine.set_detection(detection.clone()).map_err(|e| {
+        engine.shutdown.store(true, Ordering::Release);
+        std::io::Error::other(format!("detection capacity invariant failed: {e}"))
+    })?;
 
     // F-05: discovery subsystem. Off unless `[discovery].enabled = true` (the
     // default and the production baseline). Fail closed like native ingest:
@@ -1194,6 +1212,82 @@ mod recovery_boundary_tests {
             "replayed blocks must not resurrect"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-24: the map_err at the replay boundary must PRESERVE the typed
+    /// RsError inside io::Error — recovery callers match CorruptWal via
+    /// downcast_ref. Stringifying here (the old code) erased the boundary.
+    #[cfg(feature = "mesh")]
+    #[test]
+    fn corrupt_wal_preserves_typed_rserror() {
+        use super::restore_mesh_crdt_from_wal;
+        use ramshield_mesh::aworset::AworsetBlocklist;
+        use ramshield_storage::wal::{MeshMutationAction, Wal, WalEntry};
+        use ramshield_types::RsError;
+        use std::io::{Seek, Write};
+        use std::net::IpAddr;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("rs_boot_{}_f24_corrupt", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let wal = Arc::new(
+            Wal::open(
+                dir.to_str().expect("dir"),
+                false,
+                ramshield_types::Durability::None,
+                64 * 1024 * 1024,
+                0,
+            )
+            .expect("wal"),
+        );
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        wal.append(&WalEntry::MeshMutation {
+            schema_version: 1,
+            origin_node_id: 1,
+            origin_incarnation: "00000000-0000-0000-0000-000000000001".into(),
+            origin_counter: 1,
+            ip: ip.to_string(),
+            action: MeshMutationAction::Block,
+            created_at_ms: 100,
+            expires_at_ms: None,
+            tier: 0,
+            signature: None,
+            ts_ns: 100,
+        })
+        .expect("append");
+        wal.flush().expect("flush");
+
+        // Corrupt a byte in the MIDDLE of the segment body so the CRC check
+        // fails on replay deterministically: the last byte can land in the
+        // truncated-tail/padding region the WAL skips on recovery, making the
+        // expect_err flaky. Segment name per ramwal seg_path.
+        let seg = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().starts_with("segment-"))
+            .expect("segment file")
+            .path();
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&seg)
+            .expect("open seg");
+        let len = f.metadata().expect("meta").len();
+        f.seek(std::io::SeekFrom::Start(len / 2)).expect("seek");
+        f.write_all(&[0xFF]).expect("corrupt");
+        drop(f);
+
+        let mesh = Arc::new(AworsetBlocklist::new(1));
+        let err = restore_mesh_crdt_from_wal(&mesh, &wal, 0).expect_err("corrupt wal must fail");
+        let typed = err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<RsError>())
+            .unwrap_or_else(|| panic!("io::Error must carry the typed RsError, got {err}"));
+        assert!(
+            matches!(typed, RsError::CorruptWal { .. }),
+            "expected CorruptWal, got {typed:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

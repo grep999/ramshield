@@ -19,10 +19,26 @@ fn sanitize_ttl_clamps_overflow_class() {
 }
 
 #[test]
-fn replay_cap_override_invalid_falls_back_to_256() {
+fn replay_cap_override_absent_defaults_to_256() {
     assert_eq!(parse_replay_cap_override(None), 256);
-    assert_eq!(parse_replay_cap_override(Some("nope".into())), 256);
     assert_eq!(parse_replay_cap_override(Some("512".into())), 512);
+    assert_eq!(parse_replay_cap_override(Some("1048576".into())), 1_048_576);
+}
+
+// F-64: an invalid override previously fell back to the demo cap silently;
+// it must now fail loudly (replay-protection change without an operator
+// decision is not a fallback case). panic = abort, so catch_unwind.
+#[test]
+fn replay_cap_override_invalid_is_fatal() {
+    let result = std::panic::catch_unwind(|| parse_replay_cap_override(Some("nope".into())));
+    assert!(
+        result.is_err(),
+        "invalid override must be fatal, not silent"
+    );
+    let zero = std::panic::catch_unwind(|| parse_replay_cap_override(Some("0".into())));
+    assert!(zero.is_err(), "zero cap must be fatal");
+    let huge = std::panic::catch_unwind(|| parse_replay_cap_override(Some("99999999999".into())));
+    assert!(huge.is_err(), "over-cap value must be fatal");
 }
 
 /// F-16: the GLOBAL replay-marker cap must come from configuration, not a
@@ -176,42 +192,75 @@ fn unknown_key_is_authentication_failure_not_authz() {
 }
 
 /// P8: enforcement queue full returns explicit 503, not silent drop.
+// Chat-audit batch 0 verdict (round 0ccc5c38): this test previously never
+// asserted a 503 — it filled a raw mpsc and trusted a comment that the
+// response arms "verify" the mapping. Now we drive the real handler with a
+// saturated queue and pin the actual wire contract.
 #[test]
-fn enforcement_queue_full_returns_503() {
-    // Build a tiny bounded channel
-    let (tx, _rx) = mpsc::channel(1);
-    // Fill it
-    let cmd = EnforceCommand {
+fn enforcement_queue_full_maps_to_503_error_response() {
+    use crate::config::Config;
+    use crate::engine::Engine;
+    use crate::ipc::server::handlers::{RequestContext, handle_block_ip};
+    use ramshield_metrics::Metrics;
+    use ramshield_protocol::{Request, Response};
+    use ramshield_storage::Store;
+    use ramshield_types::ConnectionEvent;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    // A queue of exactly 1: cheap, and full is reachable in two sends.
+    let (enforcement_tx, _rx) = mpsc::channel::<EnforceCommand>(1);
+    let (event_tx, _event_rx) = crossbeam_channel::unbounded::<ConnectionEvent>();
+    let engine = Arc::new(Engine::new(
+        Config::default(),
+        Arc::new(Store::new(16)),
+        Arc::new(Metrics::new()),
+    ));
+    let store = Store::new(16);
+    let dropped_events = Arc::new(AtomicU64::new(0));
+
+    // Saturate the queue. `_rx` is still alive, so the first send lands.
+    let fill = EnforceCommand {
         decision_id: Uuid::new_v4(),
         policy_version: 1,
         source: "test".into(),
         actor: "test".into(),
         timestamp_utc: 0,
         ttl_seconds: 60,
-        reason: "t".into(),
+        reason: "saturation".into(),
         ip: "10.0.0.1".parse().unwrap(),
         cidr: None,
         action: EnforceAction::Block,
         evidence_source: ramshield_types::EvidenceSource::Operator,
     };
-    tx.try_send(cmd).unwrap();
-    // Second send → full
-    let err = tx.try_send(EnforceCommand {
-        decision_id: Uuid::new_v4(),
-        policy_version: 1,
-        source: "test".into(),
-        actor: "test".into(),
-        timestamp_utc: 0,
-        ttl_seconds: 60,
-        reason: "t".into(),
-        ip: "10.0.0.2".parse().unwrap(),
-        cidr: None,
-        action: EnforceAction::Block,
-        evidence_source: ramshield_types::EvidenceSource::Operator,
-    });
-    assert!(err.is_err());
-    // The response builder turns this into 503 "enforcement queue full"
-    // Verified by the try_send match arms at 758/813/847/880.
+    enforcement_tx
+        .try_send(fill)
+        .expect("capacity-1 queue takes one");
+
+    let ctx = RequestContext {
+        engine: &engine,
+        event_tx: &event_tx,
+        store: &store,
+        enforcement_tx: &enforcement_tx,
+        dropped_events: &dropped_events,
+        actor: "test".to_string(),
+    };
+    let req = Request::BlockIp {
+        ip: "10.0.0.2".to_string(),
+        reason: "queue-full probe".to_string(),
+        ttl_secs: Some(60),
+    };
+
+    match handle_block_ip(req, &ctx) {
+        Response::Error { code, message } => {
+            assert_eq!(code, 503, "a full enforcement queue must answer 503");
+            assert!(
+                message.contains("queue full"),
+                "the operator-facing message must say the queue is full, got: {message}"
+            );
+        }
+        other => panic!("expected Error response for a full queue, got {other:?}"),
+    }
 }
 
 #[test]

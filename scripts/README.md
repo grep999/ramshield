@@ -13,7 +13,7 @@ python3 scripts/suite.py <layer>
 | `unit` | `cargo test --all` — Rust unit + integration tests | fail count |
 | `e2e`  | Boots a release binary on scratch ports (IPC `:17890`, dash `:19999` via `RAMSHIELD_*` env overrides), drives the real JSON-over-TCP protocol: health, check/block/unblock, batch ingestion → EWMA auto-block, distinct-IP /24 subnet block, stats, dashboard snapshot, malformed-input error frames | fail count |
 | `load` | Attack profiles through the retained simulator (`attack_nexus.py`): `profiles` list, `run --profile NAME --duration S`, `bench` (5-min subnet DDoS benchmark) | process rc |
-| `all`  | `lint` + `unit` + `e2e` in CI order | total fails |
+| `all`  | `lint` + `unit` + `e2e` + `xdp` in CI order (xdp needs the netns/root environment) | total fails |
 
 ## Examples
 

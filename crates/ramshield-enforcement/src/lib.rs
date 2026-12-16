@@ -52,8 +52,8 @@ mod service;
 
 pub use applier::{ReconciliationState, StubXdpApplier, XdpApplier, XdpDropEvent};
 pub use replay::{
-    replay_wal_cidrs, replay_wal_cidrs_from, replay_wal_cidrs_seeded, replay_wal_into_store,
-    replay_wal_into_store_seeded, replay_wal_into_store_seeded_protected,
+    is_protected_block_target, replay_wal_cidrs, replay_wal_cidrs_from, replay_wal_cidrs_seeded,
+    replay_wal_into_store, replay_wal_into_store_seeded, replay_wal_into_store_seeded_protected,
 };
 #[cfg(feature = "mesh")]
 pub use replay::{
