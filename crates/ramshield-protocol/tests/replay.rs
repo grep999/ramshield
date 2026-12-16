@@ -49,7 +49,12 @@ fn replay_outside_window_rejected() {
     let stale_ts = now_ms() - MAX_CLOCK_SKEW_MS - 1;
     let sig = auth::sign(b"server-key", "k1", stale_ts, payload).expect("test key non-empty");
     let store = ReplayStore::new(10, Duration::from_secs(1));
-    assert!(auth::verify(&k, "k1", stale_ts, &sig, payload, &store).is_err());
+    // Pin the reason: a wrong-key or unknown-key_id error also satisfies a
+    // bare is_err().
+    assert_eq!(
+        auth::verify(&k, "k1", stale_ts, &sig, payload, &store),
+        Err("timestamp outside allowed skew window"),
+    );
 }
 
 /// GREEN: fresh `ReplayStore` rejects the first frame's nonce, then accepts

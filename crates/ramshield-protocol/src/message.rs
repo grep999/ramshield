@@ -203,7 +203,10 @@ mod tests {
     #[test]
     fn message_version_roundtrip() {
         let msg = Message::request(Request::GetStatus);
-        assert_eq!(msg.version, PROTOCOL_VERSION);
+        let bytes = serde_json::to_vec(&msg).expect("serialize");
+        let back: Message = serde_json::from_slice(&bytes).expect("deserialize");
+        assert_eq!(back, msg, "serialize/deserialize must round-trip");
+        assert_eq!(back.version, PROTOCOL_VERSION);
     }
 
     /// Item 2 wire contract: `ip` became a typed IpAddr, so the JSON bytes

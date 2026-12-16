@@ -199,7 +199,10 @@ mod tests {
             "a\u{1f600}",
         ] {
             let r = std::panic::catch_unwind(|| decode_hex(s));
-            assert!(r.is_ok(), "decode_hex panicked on {s:?}");
+            let out = r.expect("decode_hex panicked");
+            // Panic-freedom alone passes on a broken impl; the multibyte
+            // input must actually be rejected.
+            assert!(out.is_none(), "multibyte input {s:?} must decode to None");
         }
     }
 
@@ -453,7 +456,14 @@ mod verify_authenticated_tests {
         let keys = vec![("k1".to_string(), b"secret-key".to_vec())];
         let now = now_ms();
         let store = ReplayStore::new(64, Duration::from_millis(MAX_CLOCK_SKEW_MS));
-        assert!(verify_authenticated(&keys, "k1", now, "00", b"x", &store).is_err());
+        // Sign with a DIFFERENT key over the same ts/payload: "00" would
+        // trip the length check, which proves nothing about MAC verification.
+        let wrong_sig = sign(b"attacker-key", "k1", now, b"x").expect("sign with wrong key");
+        assert_eq!(
+            verify_authenticated(&keys, "k1", now, &wrong_sig, b"x", &store),
+            Err("signature mismatch"),
+            "wrong-key MAC must be a signature mismatch, not a length/decode error"
+        );
     }
 
     #[test]
