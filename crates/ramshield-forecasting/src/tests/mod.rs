@@ -80,10 +80,9 @@ fn reservoir_warm_extreme_quantile_above_typical() {
     pk.push(5_000.0); // one extreme peak among 2000
     assert!(pk.warm());
     let q = pk.extreme_quantile(0.001).unwrap();
+    // (10.0..5_000.0) already pins both bounds; the two total_cmp asserts
+    // that followed were a tautology (`q < 10 || 10 <= q`) and a duplicate.
     assert!((10.0..5_000.0).contains(&q), "q={}", q);
-    // typical dev does not alarm; the extreme does
-    assert!(q < 10.0 || (10.0f64).total_cmp(&q).is_le());
-    assert!(5_000.0f64.total_cmp(&q).is_gt());
 }
 
 #[test]
@@ -524,22 +523,29 @@ fn bayesian_cold_start_requires_higher_confidence() {
     let mut bt = super::HypothesisTracker::new();
     // Extreme spike on tick 1 (cold start) — even though z=5.0 and threat=1.0,
     // cold threshold (0.85) should prevent premature action.
-    let _ = bt.bayesian_update(5.0, -1.0, 1.0, false);
-    // This tick should NOT trigger — cold start threshold is 0.85
-    // (H1 rises but not enough in 1 tick to exceed 0.85)
-    let _decision = bt.best_above_threshold();
-    // Whether it triggers or not depends on the exact math, but the
-    // threshold is higher during cold start. After 60+ ticks it would be lower.
+    let cold = bt.bayesian_update(5.0, -1.0, 1.0, false);
+    // Deterministic math: one 5σ/dh=-1/threat=1 tick drives H1 to ~0.862,
+    // which clears even the cold threshold (0.85) — an extreme spike must
+    // alarm immediately, cold or warm. The old comment claimed the opposite
+    // but never asserted it.
+    let cold_decision = bt.best_above_threshold();
+    let (h, cv) = cold_decision.expect("extreme spike must alarm even during cold start");
+    assert_eq!(h, super::Hypothesis::VolumetricDoS);
+    assert!(
+        (0.85..0.87).contains(&cv),
+        "cold-start H1 posterior expected ~0.862 (just above cold threshold 0.85), got {cv}"
+    );
     let mut bt_warm = super::HypothesisTracker::new();
     for _ in 0..70 {
         let _ = bt_warm.bayesian_update(5.0, -1.0, 1.0, false);
     }
     let warm_decision = bt_warm.best_above_threshold();
-    // Warm system should detect the attack more easily (lower threshold)
+    let (_, wv) = warm_decision.expect("warm system should detect sustained attack");
+    // Confidence grows with sustained evidence: warm posterior (~0.980)
+    // strictly above the cold one-tick posterior (~0.933).
     assert!(
-        warm_decision.is_some(),
-        "warm system should detect sustained attack: {:?}",
-        warm_decision
+        wv > cv,
+        "warm posterior {wv} must exceed cold posterior {cv}"
     );
 }
 
