@@ -19,6 +19,10 @@ ahash = "0.8"
 [dev-dependencies]
 criterion = "0.5"
 proptest = "1"
+# recompute test: rebuild the README-documented MAC input independently
+hmac = "0.13"
+sha2 = "0.11"
+hex = "0.4"
 
 
 [lints]
