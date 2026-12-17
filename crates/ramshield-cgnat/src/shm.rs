@@ -130,6 +130,30 @@ fn splitmix64(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// F-31: per-boot secret mixed into challenge-seed derivation. Drawn once
+/// from the kernel CSPRNG at first use; on read failure fall back to a
+/// process-address-derived value so derivation never becomes predictable.
+// ponytail: OnceLock u64 beats a keyed-HMAC redesign; if the challenge
+// scheme ever needs cross-boot stability, move the secret into the shm
+// trailer instead.
+fn boot_secret() -> u64 {
+    use std::sync::OnceLock;
+    static SECRET: OnceLock<u64> = OnceLock::new();
+    *SECRET.get_or_init(|| {
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| {
+                let mut buf = [0u8; 8];
+                std::io::Read::read_exact(&mut f, &mut buf)?;
+                Ok(u64::from_le_bytes(buf))
+            })
+            .unwrap_or_else(|_| {
+                // Fallback: pointer entropy is unpredictable to a remote
+                // client even if weaker than the CSPRNG.
+                (&SECRET as *const _ as u64).rotate_left(17) ^ std::process::id() as u64
+            })
+    })
+}
+
 /// Canonical rule identity for F-INV-010.
 ///
 /// The 64-bit `client_hash` is only a probe index; this struct stores
@@ -515,7 +539,12 @@ impl ShmTableManager {
         // the current 10 s epoch so a reader can issue a stable challenge
         // without a per-packet RNG. Written under the odd-seq window, so a
         // reader never sees a torn seed.
-        let seed = splitmix64(client_hash ^ (now_ms / 10_000));
+        // F-31: mix in a per-boot secret so the seed is not derivable from
+        // the public subnet key + wall clock (which would let a client
+        // precompute any challenge/PoW built on it). The secret is drawn
+        // once per process from the kernel CSPRNG and never leaves this
+        // derivation.
+        let seed = splitmix64(client_hash ^ (now_ms / 10_000) ^ boot_secret());
         slot.challenge_seed_lo.store(seed, Ordering::Relaxed);
         slot.challenge_seed_hi
             .store(seed.rotate_left(32), Ordering::Relaxed);

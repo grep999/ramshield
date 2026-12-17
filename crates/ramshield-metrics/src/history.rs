@@ -27,9 +27,12 @@ impl Metrics {
         }
         h.push_back(Arc::clone(&shared));
         self.batch_seq.fetch_add(1, Ordering::Release);
-        if let Ok(mut lb) = self.last_batch.lock() {
-            *lb = Some(shared);
-        }
+        // F-76: use the poison-recovering pattern so last_batch stays
+        // consistent with batch_history even after a poisoned lock.
+        *self
+            .last_batch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(shared);
     }
 
     /// Record a block event with `IpAddr`, avoiding caller-side `to_string()`.

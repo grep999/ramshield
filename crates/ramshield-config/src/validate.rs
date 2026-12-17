@@ -589,11 +589,9 @@ impl Config {
             }
         }
 
-        if let Some(mll) = self.ipc.max_line_length
-            && mll < 256
-        {
-            anyhow::bail!("ipc.max_line_length must be >= 256 bytes or None (default 32MB)");
-        }
+        // F-68: max_line_length already validated above in this fn; the
+        // duplicate block here was removed.
+
         // F-59: upstream.cooldown_secs is subtracted from Instant::now() at
         // boot (`Instant::now() - Duration::from_secs(..)`), which panics —
         // and the release profile aborts — when the value exceeds monotonic
