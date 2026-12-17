@@ -2330,3 +2330,64 @@ fn mem03_pending_mitigations_sweep_removes_dead_entries() {
     eng.sweep_expired_mitigations(t0 + 31_000_000_000);
     assert_eq!(eng.pending_mitigations_len(), 0);
 }
+
+/// C-20261217 exercise finding (Tier 1, forecaster input): a pressure flush
+/// fired MID-DRAIN in `merge_local` swapped the rate-window start to 0; the
+/// remaining tail keys then re-stamped it to "now", so the next flush divided
+/// a large drained count by a ~microsecond window — the impossible 912M rps
+/// the forecaster logged (z/cusum decisions built on garbage). The window
+/// must survive pressure flushes: the tail aggregates accumulated over the
+/// SAME span as the flushed ones, so the original first-event start stays
+/// correct. Regression: seed a known start, drive a drain that forces
+/// pressure flushes, and require the seeded start to survive.
+#[test]
+fn pressure_flush_mid_drain_keeps_the_rate_window() {
+    let mut config = Config::default();
+    config.detection.pre_aggs_max_size = 2;
+    let cfg = config.into_handle();
+    let store = Arc::new(Store::new(16));
+    let metrics = Arc::new(Metrics::new());
+    let (etx, _erx) = mpsc::channel(4096);
+    let eng = Arc::new(
+        DetectionEngine::try_new(store, cfg, etx, metrics, Arc::new(AtomicBool::new(false)))
+            .expect("detection try_new"),
+    );
+
+    // Seed a recognizable batch start (not 0, not "now").
+    const SEEDED_START: u64 = 1_234_567_890;
+    eng.pre_aggs_batch_start_ns
+        .store(SEEDED_START, Ordering::Relaxed);
+
+    // 6 distinct IPs through a 2-slot map: the drain MUST hit the pressure
+    // path (map full) at least twice.
+    let mut local: HashMap<IpAddr, IpAgg> = HashMap::new();
+    for i in 0..6u32 {
+        let ip = IpAddr::V4(Ipv4Addr::new(
+            198,
+            51,
+            ((i + 1) / 250 + 1) as u8,
+            ((i + 1) % 250 + 1) as u8,
+        ));
+        let a = local.entry(ip).or_default();
+        a.absorb(&ConnectionEvent {
+            ip,
+            timestamp_ns: i as u64,
+            bytes: 64,
+            status_code: 200,
+            proto_fingerprint: 0,
+            l7: None,
+        });
+    }
+    eng.merge_local(&mut local);
+    assert!(a_is_empty(&local), "drain consumed the local buffer");
+
+    assert_eq!(
+        eng.pre_aggs_batch_start_ns.load(Ordering::Relaxed),
+        SEEDED_START,
+        "mid-drain pressure flush must carry the rate window forward, not re-stamp it to now"
+    );
+}
+
+fn a_is_empty(local: &HashMap<IpAddr, IpAgg>) -> bool {
+    local.is_empty()
+}

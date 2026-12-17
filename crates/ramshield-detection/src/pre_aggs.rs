@@ -57,7 +57,20 @@ impl DetectionEngine {
                         .or_insert(agg);
                     break;
                 }
-                self.flush_pre_aggs_locked();
+                // C-20261217 (forecaster 912M rps): the flush consumed the
+                // rate window (start -> 0). The tail keys of THIS drain
+                // accumulated over the same span as the flushed aggregates,
+                // so the original window stays correct for them — restore it
+                // instead of letting the tail re-stamp "now" and dividing a
+                // full count by a microsecond window.
+                if let Some(consumed) = self.flush_pre_aggs_locked() {
+                    let _ = self.pre_aggs_batch_start_ns.compare_exchange(
+                        0,
+                        consumed,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                }
             }
         }
     }
@@ -115,14 +128,18 @@ impl DetectionEngine {
     /// The caller MUST hold `pre_aggs_merge_lock`. It is held for the whole
     /// walk, so the map cannot be refilled while it is drained and the walk
     /// is a consistent cut of the shared aggregate map.
-    fn flush_pre_aggs_locked(&self) {
+    /// Returns the rate-window start (ns) this flush measured from, or None
+    /// when the map was empty (nothing consumed). Callers that re-fill the
+    /// map immediately after (the merge_local pressure path) MUST restore it
+    /// so the surviving aggregates keep their true measurement window.
+    fn flush_pre_aggs_locked(&self) -> Option<u64> {
         let now = mono_ns();
         // Every attempt advances the TIMEOUT SCHEDULER so idle workers don't
         // spin the trigger; the rate window is measured independently below.
         let prev = self.last_pre_aggs_flush_ns.swap(now, Ordering::Relaxed);
 
         if self.pre_aggs.is_empty() {
-            return;
+            return None;
         }
 
         // Rate observation window = since the batch's FIRST event. Empty
@@ -168,5 +185,6 @@ impl DetectionEngine {
             total_events,
             window_ns,
         );
+        Some(start)
     }
 }
