@@ -156,6 +156,57 @@ fn parse_rx_bytes(contents: &str) -> Option<u64> {
     contents.trim().parse().ok()
 }
 
+/// F-71: webhook authority parse. Strips userinfo, handles bracketed IPv6
+/// literals, and FAILS on a malformed/invalid port instead of silently
+/// defaulting to 80 (a wrong silent port hides the notification path).
+/// Returns the host without brackets (TcpStream::connect resolves the bare
+/// v6 literal) and the explicit-or-default port.
+fn parse_webhook_authority(authority: &str) -> Result<(String, u16), String> {
+    // userinfo (user[:pass]@) — strip; credentials in a plaintext http URL
+    // are a deployment mistake but must not corrupt host parsing.
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let (host, port) = if let Some(rest) = hostport.strip_prefix('[') {
+        // IPv6 literal: [xx::yy] or [xx::yy]:port
+        let close = rest.find(']').ok_or_else(|| {
+            format!("webhook authority has unterminated IPv6 literal: {authority}")
+        })?;
+        let host = &rest[..close];
+        let after = &rest[close + 1..];
+        let port = match after.strip_prefix(':') {
+            Some(p) => p
+                .parse::<u16>()
+                .map_err(|_| format!("webhook authority has invalid port in {authority}"))?,
+            None if after.is_empty() => 80,
+            None => {
+                return Err(format!(
+                    "webhook authority has trailing junk after IPv6 literal: {authority}"
+                ));
+            }
+        };
+        (host.to_string(), port)
+    } else {
+        match hostport.rsplit_once(':') {
+            None => (hostport.to_string(), 80),
+            Some((h, p)) => {
+                // bare v4/hostname — but an unbracketed v6 literal (two ':')
+                // must not be mis-split into a garbage port.
+                if h.contains(':') {
+                    (hostport.to_string(), 80)
+                } else {
+                    let port = p.parse::<u16>().map_err(|_| {
+                        format!("webhook authority has invalid port in {authority}")
+                    })?;
+                    (h.to_string(), port)
+                }
+            }
+        }
+    };
+    if host.is_empty() {
+        return Err(format!("webhook authority has empty host: {authority}"));
+    }
+    Ok((host, port))
+}
+
 async fn post_webhook(url: &str, signal: &SaturationSignal) -> Result<(), String> {
     let raw = url.strip_prefix("http://").ok_or_else(|| {
         "upstream webhook currently requires http://; terminate TLS in the deployment proxy"
@@ -166,11 +217,9 @@ async fn post_webhook(url: &str, signal: &SaturationSignal) -> Result<(), String
     } else {
         (raw, "/".to_string())
     };
-    let (host, port) = authority
-        .rsplit_once(':')
-        .map_or((authority, 80u16), |(h, p)| (h, p.parse().unwrap_or(80)));
+    let (host, port) = parse_webhook_authority(authority)?;
     let body = serde_json::to_vec(signal).map_err(|e| e.to_string())?;
-    let mut stream = TcpStream::connect((host, port))
+    let mut stream = TcpStream::connect((host.as_str(), port))
         .await
         .map_err(|e| e.to_string())?;
     let request = format!(
@@ -182,12 +231,29 @@ async fn post_webhook(url: &str, signal: &SaturationSignal) -> Result<(), String
         .await
         .map_err(|e| e.to_string())?;
     stream.write_all(&body).await.map_err(|e| e.to_string())?;
+    // F-72: the status line may arrive split across TCP segments — a single
+    // read can see a partial "HTTP/1." and fail a valid 2xx. Read until the
+    // status line terminates (LF) or the bounded buffer fills.
     let mut response = [0u8; 256];
-    let n = stream
-        .read(&mut response)
-        .await
-        .map_err(|e| e.to_string())?;
-    if n == 0 || !response.starts_with(b"HTTP/1.1 2") && !response.starts_with(b"HTTP/1.0 2") {
+    let mut used = 0usize;
+    loop {
+        if used == response.len() {
+            break;
+        }
+        let n = stream
+            .read(&mut response[used..])
+            .await
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        used += n;
+        if response[..used].contains(&b'\n') {
+            break;
+        }
+    }
+    let status = &response[..used];
+    if used == 0 || !(status.starts_with(b"HTTP/1.1 2") || status.starts_with(b"HTTP/1.0 2")) {
         return Err("upstream webhook returned a non-2xx response".into());
     }
     Ok(())
@@ -277,7 +343,7 @@ fn write_bgp_fifo(path: &str, bytes: &[u8]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_rx_bytes;
+    use super::{parse_rx_bytes, parse_webhook_authority};
 
     #[test]
     fn rx_byte_counter_parses_trimmed_decimal_values() {
@@ -289,5 +355,47 @@ mod tests {
         assert_eq!(parse_rx_bytes(""), None);
         assert_eq!(parse_rx_bytes("not-a-counter"), None);
         assert_eq!(parse_rx_bytes("-1"), None);
+    }
+
+    // F-71: authority parse discriminates the old rsplit_once(':') failure
+    // classes — these asserts fail against the old parser.
+    #[test]
+    fn webhook_authority_parses_host_port_userinfo_and_v6() {
+        assert_eq!(
+            parse_webhook_authority("collector.example.com:8080"),
+            Ok(("collector.example.com".into(), 8080))
+        );
+        assert_eq!(
+            parse_webhook_authority("collector.example.com"),
+            Ok(("collector.example.com".into(), 80))
+        );
+        // userinfo with a ':' used to corrupt the host
+        assert_eq!(
+            parse_webhook_authority("user:pass@collector.example.com:9999"),
+            Ok(("collector.example.com".into(), 9999))
+        );
+        // bracketed v6 literal used to split at the first ':'
+        assert_eq!(
+            parse_webhook_authority("[2001:db8::1]:8443"),
+            Ok(("2001:db8::1".into(), 8443))
+        );
+        assert_eq!(
+            parse_webhook_authority("[2001:db8::1]"),
+            Ok(("2001:db8::1".into(), 80))
+        );
+        // unbracketed v6 must not mis-split
+        assert_eq!(
+            parse_webhook_authority("2001:db8::1"),
+            Ok(("2001:db8::1".into(), 80))
+        );
+    }
+
+    #[test]
+    fn webhook_authority_fails_closed_on_malformed_input() {
+        // old parser silently mapped these to port 80
+        assert!(parse_webhook_authority("collector.example.com:notaport").is_err());
+        assert!(parse_webhook_authority("collector.example.com:99999").is_err());
+        assert!(parse_webhook_authority("[2001:db8::1:8443").is_err()); // unterminated
+        assert!(parse_webhook_authority(":80").is_err()); // empty host
     }
 }
