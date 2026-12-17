@@ -9,6 +9,7 @@ pub mod config {
 }
 pub mod dashboard;
 pub mod doctor;
+pub mod logging;
 pub mod detection {
     pub use ramshield_detection::*;
 }

@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::engine::Engine;
 use axum::{
     Router,
-    extract::State,
+    extract::{Query, State},
     http::{StatusCode, header},
     middleware as axum_mw,
     response::{
@@ -74,6 +74,7 @@ pub async fn serve(engine: Arc<Engine>, addr: &str, cfg: &Config) -> Result<(), 
         .route("/livez", get(api_livez))
         .route("/metrics", get(api_metrics))
         .route("/api/snapshot", get(api_snapshot))
+        .route("/api/logs", get(api_logs))
         .route("/api/stream", get(api_stream))
         .route("/api/history/batches", get(api_history_batches))
         .route("/api/history/blocks", get(api_history_blocks))
@@ -179,6 +180,34 @@ async fn api_metrics(
 
 async fn api_snapshot(State(state): State<AppState>) -> Json<DashboardSnapshot> {
     Json(state.engine.dashboard_snapshot())
+}
+
+/// Tail of the daemon's in-memory log ring (see src/logging.rs). Read-only,
+/// session-gated like every other /api read. Query params:
+///   since=<seq>  incremental tail (default 0 = whole retained window)
+///   level=warn   substring level filter (DEBUG/INFO/WARN/ERROR/TRACE)
+///   max=<n>      cap on returned lines (default 500, hard-capped 2000)
+/// Deliberately NOT part of the SSE stream: logs are pulled on demand by
+/// the Logs panel so debug verbosity cannot flood the telemetry channel.
+#[derive(serde::Deserialize, Default)]
+pub struct LogsQuery {
+    since: Option<u64>,
+    level: Option<String>,
+    max: Option<usize>,
+}
+
+async fn api_logs(Query(q): Query<LogsQuery>) -> Json<serde_json::Value> {
+    let max = q.max.unwrap_or(500).min(2000);
+    let level = q.level.as_deref().filter(|l| !l.is_empty());
+    let entries = crate::logging::tail(q.since.unwrap_or(0), max, level);
+    let lines: Vec<serde_json::Value> = entries
+        .into_iter()
+        .map(|(seq, line)| serde_json::json!({ "seq": seq, "line": line }))
+        .collect();
+    Json(serde_json::json!({
+        "lines": lines,
+        "dropped_total": crate::logging::dropped_total(),
+    }))
 }
 
 async fn api_history_batches(

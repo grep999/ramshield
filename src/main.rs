@@ -1,8 +1,7 @@
 use anyhow::{Context, Result};
-use ramshield::{Config, Engine, dashboard};
+use ramshield::{Config, Engine, dashboard, logging};
 use std::sync::Arc;
 use tracing::info; // Add debug
-use tracing_subscriber::EnvFilter;
 
 /// CLI contract: `--config <path>` and a bare positional `<path>` both select
 /// the config file. Unknown flags and missing values are FATAL — the old
@@ -88,10 +87,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("ramshield=info"));
-
-    tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    logging::init();
 
     let (config_path, no_xdp, doctor, validate, subsystem) = parse_args(&args)?;
     let config_path = doctor_config_path(config_path, doctor);
