@@ -84,5 +84,8 @@ peer_node_ids = [2]
 auth_key = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234568"
 peer_auth_keys = ["abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567"]
 
-[cgnat]
-enabled = true
+# NOTE: CGNAT classification is not operator-configurable — the [cgnat]
+# section that used to live here was an unknown field that failed parsing
+# once Config gained deny_unknown_fields (0975ed1b), breaking the
+# run_debug_logged.sh / run_trace_logged.sh workflows. Removed; see
+# crates/ramshield-config/tests/config_variants_complete.rs.
