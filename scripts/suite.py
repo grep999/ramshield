@@ -84,9 +84,24 @@ def baseline_config(**overrides) -> str:
         for sec, fields in base.items():
             f.write(f"[{sec}]\n")
             for k, v in fields.items():
-                f.write(f"{k} = {json.dumps(v)}\n")
+                f.write(f"{k} = {toml_val(v)}\n")
             f.write("\n")
     return path
+
+
+def toml_val(v) -> str:
+    """Render a Python value as TOML. json.dumps happens to be valid TOML for
+    scalars and arrays of scalars, but NOT for arrays of inline tables
+    (json uses `:` for key-value pairs; TOML requires `=`) — which is how
+    the e2e scratch config broke when baseline gained `key_roles`."""
+    if isinstance(v, dict):
+        inner = ", ".join(f"{json.dumps(k)} = {toml_val(x)}" for k, x in v.items())
+        return "{ " + inner + " }" if inner else "{}"
+    if isinstance(v, list):
+        return "[" + ", ".join(toml_val(x) for x in v) + "]"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    return json.dumps(v)
 
 
 def sh(*args: str, cwd: Path = REPO, timeout: int | None = None) -> int:
@@ -227,6 +242,13 @@ def layer_e2e(keep: bool = False) -> int:
         dashboard__http_addr=f"127.0.0.1:{DASH_PORT}",
         wal__dir="/tmp/rs_e2e_wal",
         xdp__enabled=False,
+        # Harness speaks plain JSON over loopback; HMAC auth is exercised by
+        # its own dedicated suites. Empty keys + require_auth off = the
+        # loopback dev default; validate() rejects anything else.
+        ipc__auth_keys=[],
+        ipc__key_roles=[],
+        ipc__require_auth=False,
+        ipc__require_auth_for_mutations=False,
     )) as srv:
         # health
         with urllib.request.urlopen(f"{DASH_URL}/healthz", timeout=3) as r:
@@ -296,6 +318,39 @@ def layer_e2e(keep: bool = False) -> int:
             snap = json.load(resp)
         c.ok(snap.get("is_healthy") is True, "dashboard snapshot healthy")
         c.ok(snap.get("pipeline", {}).get("blocked", 0) > 0, "snapshot counts blocked events")
+
+        # dashboard field mapping under load: the UI consumes the SSE payload
+        # (/api/stream), NOT the typed /api/snapshot — so the runtime half of
+        # the contract reads one event off the stream and asserts the nested
+        # sections the page renders (fields the static greps only name).
+        raw = urllib.request.urlopen(f"{DASH_URL}/api/stream", timeout=5)
+        event = None
+        try:
+            for line in raw:
+                s = line.decode()
+                if s.startswith("data:"):
+                    event = json.loads(s[5:].strip())
+                    break
+        finally:
+            raw.close()
+        c.ok(event is not None, "stream delivered an SSE event")
+        if event is None:
+            return c.finish()
+        xdp, ipcs, det, sysd = event.get("xdp", {}), event.get("ipc", {}), event.get("detection", {}), event.get("system", {})
+        dur, health = event.get("durability", {}), event.get("health", {})
+        # xdp is disabled in the scratch config (kernel coverage is the xdp
+        # layer's job) — assert the MAPPING, not dataplane activity.
+        c.ok("wire_pass_total" in xdp, "stream.xdp.wire_pass_total present", str(xdp)[:120])
+        c.ok(ipcs.get("ingest_total", 0) > 0, "stream.ipc.ingest_total advanced under load", str(ipcs)[:120])
+        c.ok("active_connections" in ipcs,
+             "stream.ipc.active_connections present (F-61 gauge)", str(ipcs)[:120])
+        c.ok(det.get("promotions_total", 0) > 0, "stream.detection.promotions_total advanced under load", str(det)[:120])
+        c.ok(det.get("blocks_total", 0) > 0, "stream.detection.blocks_total advanced under load", str(det)[:120])
+        c.ok(sysd.get("rss_mb", 0) > 0, "stream.system.rss_mb live", str(sysd)[:120])
+        c.ok(sysd.get("store_ram_limit_mb", 0) > 0, "stream.system.store_ram_limit_mb configured", str(sysd)[:120])
+        c.ok(dur.get("wal_lsn", 0) > 0, "stream.durability.wal_lsn advanced (WAL durable)", str(dur)[:120])
+        c.ok("protection_state" in health, "stream.health.protection_state present", str(health)[:120])
+        c.ok(event.get("ts_ms", 0) > 0, "stream.ts_ms stamped")
 
         # invalid input → typed error frame, connection survives
         r = ipc({"type": "check_ip", "ip": "not-an-ip"})

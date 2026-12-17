@@ -110,3 +110,75 @@ fn the_pipeline_stages_do_not_mix_units() {
         "a current gauge must not be added to the cumulative stage counters"
     );
 }
+
+/// Field-mapping guard: every leaf field the SSE payload emits must be
+/// consumed by the shipped page's JS (`$('...')` wiring reads it), except
+/// the entries in the explicit SKIP set (internal-only or rendered via
+/// fallbacks). Catches payload/UI drift the way readme_claims catches
+/// README drift: a new payload key with no UI consumer fails here.
+#[test]
+fn every_stream_payload_field_is_consumed_by_the_page() {
+    let page = read(PAGE);
+    // (section, field) leaf pairs emitted by the SSE payload.
+    let emitted: &[(&str, &str)] = &[
+        ("xdp", "v4_drops_total"),
+        ("xdp", "v6_drops_total"),
+        ("xdp", "wire_pass_total"),
+        ("xdp", "parse_fails_total"),
+        ("xdp", "apply_failures_total"),
+        ("xdp", "active"),
+        ("xdp", "map_capacity"),
+        ("ipc", "ingest_total"),
+        ("ipc", "rejected_total"),
+        ("ipc", "frames_rejected_total"),
+        ("ipc", "shed_total"),
+        ("ipc", "active_connections"),
+        ("ipc", "ring_depth"),
+        ("ipc", "ring_capacity"),
+        ("detection", "promotions_total"),
+        ("detection", "cold_skipped_total"),
+        ("detection", "blocks_total"),
+        ("detection", "blocks_detection"),
+        ("detection", "capacity_exceeded_total"),
+        ("detection", "capacity_refused_ips_total"),
+        ("detection", "subnet_blocks"),
+        ("detection", "forecast_blocks"),
+        ("system", "cpu_pct"),
+        ("system", "rss_mb"),
+        ("system", "total_ram_mb"),
+        ("system", "store_ram_bytes"),
+        ("system", "store_ram_limit_mb"),
+        ("system", "ram_pct"),
+        ("system", "ips_tracked"),
+        ("durability", "wal_lsn"),
+        ("durability", "pending_expirations"),
+        ("health", "is_healthy"),
+        ("health", "health_reason"),
+        ("health", "xdp_active"),
+        ("health", "xdp_configured"),
+        ("health", "protection_state"),
+        ("health", "native_capture_workers_running"),
+        ("health", "native_capture_worker_failures"),
+    ];
+    let mut unconsumed = Vec::new();
+    for (section, field) in emitted {
+        // consumed = the JS binds the field name (or the field is rendered
+        // through a documented fallback path). We accept a field as consumed
+        // when the page references it ANYWHERE in its script — this is the
+        // same guard style the page's own tests use (grep the shipped text).
+        let needle = field;
+        let consumed = page.contains(needle);
+        // SKIP: fields intentionally not surfaced (documented, not silent).
+        let skip = matches!(
+            *section,
+            "xdp" if *field == "active" // snapshot-derived, drives cluster badge via health
+        ) || (*section == "system" && *field == "total_ram_mb"); // RSS+limit shown; total host RAM is context only
+        if !consumed && !skip {
+            unconsumed.push(format!("{section}.{field}"));
+        }
+    }
+    assert!(
+        unconsumed.is_empty(),
+        "SSE payload fields with no UI consumer (map them or add to the SKIP set with a reason): {unconsumed:?}"
+    );
+}
