@@ -37,24 +37,27 @@ fn every_config_variant_parses_and_validates() {
             .unwrap_or_else(|e| panic!("{name} must be readable: {e}"));
         let config: Config = toml::from_str(&text)
             .unwrap_or_else(|e| panic!("{name} must parse as a full Config: {e}"));
-        // Templates (baseline, prod) intentionally ship unusable credentials
-        // and must be edited by the installer/operator before validate() can
-        // pass — validate() rejecting them is the designed fail-closed
-        // behavior (F-52, RS-AUD-009). Pin the guard each template must trip
-        // so a structural/range defect in a template still fails this gate
-        // (a content-marker heuristic misclassified min/xdp as templates).
-        let template_guard = match name.as_str() {
-            "config.baseline.toml" => Some("well-known default admin key"),
-            "config.prod.toml" => Some("require_auth=true but auth_keys is empty"),
-            _ => None,
-        };
-        match (config.validate(), template_guard) {
-            (Ok(()), None) => {}
-            (Err(e), Some(guard)) if e.to_string().contains(guard) => {}
-            (Err(e), _) => panic!("{name} must pass validate(): {e}"),
-            (Ok(()), Some(_)) => {
-                panic!("{name} is a template and must fail validate() on its credential guard")
+        // Templates intentionally ship unusable credentials and must be edited
+        // by the installer/operator before validate() can pass (F-52,
+        // RS-AUD-009). config.prod.toml is gitignored since dedbce5c, so the
+        // working-tree copy is the operator's own — once its IPC key is filled
+        // in it validates, and only its credential-guard rejection is pinned
+        // (C-20261217-08). config.baseline.toml still ships, so it must fail.
+        match (name.as_str(), config.validate()) {
+            ("config.baseline.toml", Err(e))
+                if e.to_string().contains("well-known default admin key") => {}
+            ("config.baseline.toml", _) => {
+                panic!("config.baseline.toml must fail validate() on its default-admin-key guard")
             }
+            ("config.prod.toml", Ok(())) => {}
+            ("config.prod.toml", Err(e))
+                if e.to_string()
+                    .contains("require_auth=true but auth_keys is empty") => {}
+            ("config.prod.toml", Err(e)) => {
+                panic!("config.prod.toml must pass validate() or fail on its credential guard: {e}")
+            }
+            (_, Ok(())) => {}
+            (_, Err(e)) => panic!("{name} must pass validate(): {e}"),
         }
         checked += 1;
     }
