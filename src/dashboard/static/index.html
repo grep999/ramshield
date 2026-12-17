@@ -478,6 +478,7 @@
 
   const HISTORY_LEN = 80;
   const historyData = { drops: new Float64Array(HISTORY_LEN), ingress: new Float64Array(HISTORY_LEN), head: 0, count: 0 };
+  let chartMax = 1000;
 
   function pushTelemetry(drop, ingress) {
     historyData.drops[historyData.head] = drop;
@@ -504,18 +505,23 @@
     ctx.fillStyle = '#06b6d4'; ctx.fillText('— ingress', w - 86, 14);
     ctx.fillStyle = '#ef4444'; ctx.fillText('— drops', w - 12, 14);
     if (historyData.count < 2) return;
-    let maxVal = 1000;
+    // Peak-hold scale with slow decay (F-10 polish round 2): a per-frame
+    // window max re-scales every sample, so bursty attack traffic makes the
+    // plot pump up and down. The scale jumps instantly when a spike arrives
+    // (spikes stay visible) and decays ~15%/s afterwards, so the window
+    // settles instead of oscillating.
+    let rawMax = 1000;
     const start = (historyData.head - historyData.count + HISTORY_LEN) % HISTORY_LEN;
     // Chat review (deepseek): scan the same chronological indexing the plot
     // uses, so a future refactor of one cannot silently diverge from the other.
-    for (let i = 0; i < historyData.count; i++) { const idx = (start + i) % HISTORY_LEN; if (historyData.drops[idx] > maxVal) maxVal = historyData.drops[idx]; if (historyData.ingress[idx] > maxVal) maxVal = historyData.ingress[idx]; }
-    maxVal *= 1.15;
+    for (let i = 0; i < historyData.count; i++) { const idx = (start + i) % HISTORY_LEN; if (historyData.drops[idx] > rawMax) rawMax = historyData.drops[idx]; if (historyData.ingress[idx] > rawMax) rawMax = historyData.ingress[idx]; }
+    chartMax = Math.max(rawMax, chartMax * 0.985, 1000);
     // Chat review (particle): one denominator for grow AND slide — the plot
     // spans full width from the first two samples instead of drifting in
     // against full-width gridlines.
     const span = Math.max(historyData.count - 1, 1);
     const getX = i => (i / span) * w;
-    const getY = val => h - (val / maxVal) * (h - 20) - 10;
+    const getY = val => h - (val / chartMax) * (h - 20) - 10;
     // Cyan area fill under ingress for depth; the line stays crisp on top.
     ctx.beginPath();
     for (let i = 0; i < historyData.count; i++) { const idx = (start + i) % HISTORY_LEN; const x = getX(i); const y = getY(historyData.ingress[idx]); i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y); }
