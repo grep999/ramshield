@@ -10,9 +10,10 @@ Surfaces where a small change has **global** blast radius: availability, securit
 |--------|------------------|----------------------|---------------------------|
 | **WAL LSN assignment & durability** | `ramwal` / storage WAL write path; enforcement `append_mesh_wal` / commit path | Silent loss of blocks on restart; peers advance past unrecovered state | LSN assigned outside write lock; ACK before fsync; retention deletes past active LSN |
 | **Mesh frame authentication** | `ramshield-mesh` transport: transcript, sign/verify, recipient, kind tag | Impersonation, reflection, kind confusion | Wrong key lookup; recipient not bound; kind not checked against body |
-| **Mesh sequence / epoch / replay** | transport: `recv_seq`, `ack_seq_seen`, replay cache, seq state load/persist | Replay after restart; sequence poisoning; stuck peers | Persist after accept instead of before; epoch rollback accepted; nonce not gated |
+| **Mesh sequence / epoch / replay** | transport: `recv_seq`, `ack_seq_seen`, replay cache, seq state load/persist | Replay after restart; sequence poisoning; stuck peers | Persist after accept instead of before; epoch rollback accepted; nonce not gated; LRU evicts an *unexpired* nonce and reopens the window inside the skew |
 | **Durable application ACK** | transport ACK path + caller `acknowledge_*` | Sender advances cursor; receiver loses state | ACK without durable LSN; recovery proof without durable boundary |
 | **Recovery proof & digest** | transport recovery assembly + `canonical_snapshot` / digest | Bad state accepted as complete; cursor pinned forever; memory budget leak | Digest mismatch ignored; frame budget not refunded; Complete without all frames |
+| **Checkpoint ↔ retention** | storage retention vs `ckpt_lsn` | Active blocks deleted; restart incomplete | Retention by size only; safe_lsn = 0 still deletes |
 
 **Rule:** No drive-by edits. One concern per change. Gate + targeted tests required.
 
@@ -40,7 +41,6 @@ Surfaces where a small change has **global** blast radius: availability, securit
 | **Mesh reader/writer limits** | transport semaphores, per-IP reader map (canonical IP) | Accept DoS; unfair peer starvation | Per-IP count not canonicalized; permit leak on early return |
 | **Incoming queue bound** | transport incoming queue | Memory growth; wedge | Unbounded drain side; drop policy removes wrong frames |
 | **XDP / map capacity behaviour** | map full, LRU, reconcile under churn | Fail-open or fail-closed at wrong layer | Silent map insert failure; reconcile storms without backoff |
-| **Checkpoint ↔ retention** | storage retention vs `ckpt_lsn` | Active blocks deleted; restart incomplete | Retention by size only; safe_lsn = 0 still deletes |
 
 **Rule:** Bounds are security controls. Changing a `MAX_*` or refund path is a security change.
 
@@ -54,6 +54,8 @@ Surfaces where a small change has **global** blast radius: availability, securit
 | **Mesh key material** | bind: signing key, peer verifying keys | Wrong peer trusted; rotation broken | Shared-HMAC path reintroduced; key length not enforced |
 | **Webhook authority parse** | engine upstream webhook | Posts to wrong host/port; SSRF-ish footgun | `rsplit_once(':')` on userinfo/IPv6; bad port → 80 |
 | **BGP RTBH announce path** | bgp rtbh / intel `to_rtbh` | Wrong blackhole / next-hop to upstream | next-hop default wrong for peer; announce without valid intent |
+| **panic=abort process surface** | any `panic!`/`assert!` message path (5 known-deliberate sites) | Daemon dies (panic = abort); silent kill | An assert message path re-locks a held mutex or unwraps across the wire boundary |
+| **Install-script verification** | `scripts/install*.sh` integrity check | Unverified binary shipped | cosign/verify step skipped or exit code swallowed |
 
 **Rule:** Treat as crypto/trust boundary even when “just parsing.”
 
@@ -103,6 +105,22 @@ A break **high** on this graph (auth, LSN, ACK, protected floor) affects everyth
 5. **Structure changes** (moves, renames, “cleanup”) on Tier 0–1 are the same risk class as logic changes.
 
 ---
+
+### R18 enforcement mapping (round-2 chat review, 2026-12-17)
+
+Consensus (particle/deepseek/learner): R18 is prose until each rule names a
+mechanical check. Mapping:
+
+| Rule | Mechanical check |
+|---|---|
+| R1 no multi-concern commits on Tier 0-1 | `local_gate.sh` stage: `git diff --name-only` vs a Tier 0-1 path manifest (checked-in file); >1 manifest area touched → fail |
+| R2 invariant named in review | commit-msg hook/gate grep: Tier 0-1 commits must contain `preserves:` |
+| R3 failing test first | prose (hard to mechanize without CI state) — enforced in chat review |
+| R4 no sleep-margin widening | gate grep: added `sleep(`/`tokio::time::sleep` lines inside test paths touching Tier 0-1 timing tests → fail; prefer clock injection |
+| R5 structure = logic risk | same manifest check as R1 |
+
+Tier-4 caveat (learner): the gate itself has a known hole — CI clippy jobs run
+a newer toolchain than the `rust-toolchain.toml` pin (owner-gated fix pending).
 
 ### Short list to put on a wall
 
