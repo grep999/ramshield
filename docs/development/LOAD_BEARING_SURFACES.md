@@ -160,3 +160,10 @@ Respected in practice — fixes landed under this codex on 2026-12-17:
 
 Each later change to this file bumps this record. Agents re-acknowledge the
 current revision, not the text they first read.
+
+Re-acknowledgement of revision f63957d8 collected 2026-12-17 (dispatched
+per-agent, serial, after the parallel burst tripped the shared API key):
+particle, deepseek, learner, glm53flash — all confirm the codex is respected
+in practice (both Tier 1 fixes verified: one concern, tests-first, invariant
+named). No violation reported. glm53flash independently checked both commits
+before signing.
