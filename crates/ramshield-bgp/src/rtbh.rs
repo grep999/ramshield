@@ -4,7 +4,7 @@ use crate::attributes::encode_community;
 use crate::attributes::{
     PathAttr, PathAttrFlags, PathAttrType, as_path_attr, encode_attrs, encode_next_hop, origin_attr,
 };
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 /// RFC 7999 Blackhole Community
 ///
@@ -50,7 +50,12 @@ impl RtbhCommunity {
 ///   - AS_PATH (local ASN for eBGP, empty for iBGP)
 ///   - COMMUNITIES BLACKHOLE + NO_EXPORT
 ///   - MP_REACH_NLRI: single /32 prefix (SAFI 1, RFC 7999)
-pub fn announce_rtbh(ip: &str, local_asn: u16, peer_asn: u16) -> Result<Vec<u8>> {
+pub fn announce_rtbh(
+    ip: &str,
+    local_asn: u16,
+    peer_asn: u16,
+    next_hop: Ipv4Addr,
+) -> Result<Vec<u8>> {
     let ipaddr: std::net::IpAddr = ip.parse()?;
     let v4 = match ipaddr {
         std::net::IpAddr::V4(v4) => v4,
@@ -69,7 +74,7 @@ pub fn announce_rtbh(ip: &str, local_asn: u16, peer_asn: u16) -> Result<Vec<u8>>
             extended_len: false,
         },
         attr_type: PathAttrType::NextHop,
-        value: encode_next_hop(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+        value: encode_next_hop(IpAddr::V4(next_hop)),
     };
     let communities_attr = PathAttr {
         flags: PathAttrFlags {
@@ -88,7 +93,9 @@ pub fn announce_rtbh(ip: &str, local_asn: u16, peer_asn: u16) -> Result<Vec<u8>>
     // unadvertised SAFI. The withdraw path already uses the legacy Withdrawn
     // Routes field; announce now mirrors it (legacy NLRI field).
     // RS-AUD-018: NEXT_HOP is a mandatory well-known attribute for eBGP
-    // UPDATEs; RTBH announce must carry it (0.0.0.0 per RFC 7999).
+    // UPDATEs; RTBH announce must carry it (RFC 7999 default 0.0.0.0;
+    // configurable via bgp.rtbh_next_hop for upstreams following the
+    // RFC 5635 192.0.2.1 practice).
     let path_attrs = encode_attrs(&[origin, as_path, next_hop, communities_attr])?;
     let mut nlri = Vec::with_capacity(5);
     nlri.push(32u8); // /32 prefix length
@@ -186,7 +193,7 @@ mod tests {
 
     #[test]
     fn announce_and_withdraw_reject_ipv6() {
-        assert!(announce_rtbh("2001:db8::1", 1, 2).is_err());
+        assert!(announce_rtbh("2001:db8::1", 1, 2, std::net::Ipv4Addr::UNSPECIFIED).is_err());
         assert!(withdraw_rtbh("2001:db8::1", 1, 2).is_err());
     }
 
@@ -194,7 +201,8 @@ mod tests {
     fn announce_rtbh_uses_legacy_nlri_field() {
         // B2-14: RTBH is IPv4 unicast (default AFI 1 / SAFI 1) and must NOT
         // be wrapped in MP_REACH_NLRI (send_open advertises only SAFI 133).
-        let buf = announce_rtbh("192.0.2.1", 65001, 65002).unwrap();
+        let buf =
+            announce_rtbh("192.0.2.1", 65001, 65002, std::net::Ipv4Addr::UNSPECIFIED).unwrap();
         assert_eq!(buf[18], 2, "UPDATE type");
         assert_eq!(buf[19..21], (0u16).to_be_bytes(), "withdrawn routes len 0");
         let attr_len = u16::from_be_bytes([buf[21], buf[22]]) as usize;

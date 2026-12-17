@@ -28,6 +28,14 @@ pub struct BgpSection {
     pub keepalive_time: u16,
     /// Announce RTBH for blocked IPv4s. Off = connect + keepalive only.
     pub announce_blocks: bool,
+    /// NEXT_HOP carried in RTBH announces (RFC 7999 default "0.0.0.0";
+    /// upstreams following RFC 5635 practice set "192.0.2.1").
+    #[serde(default = "default_rtbh_next_hop")]
+    pub rtbh_next_hop: String,
+}
+
+fn default_rtbh_next_hop() -> String {
+    "0.0.0.0".to_string()
 }
 
 impl Default for BgpSection {
@@ -42,6 +50,7 @@ impl Default for BgpSection {
             hold_time: 90,
             keepalive_time: 30,
             announce_blocks: true,
+            rtbh_next_hop: default_rtbh_next_hop(),
         }
     }
 }
