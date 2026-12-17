@@ -18,14 +18,11 @@ pub struct BgpConfig {
     pub hold_time: u16,
     /// Keepalive interval in seconds (default hold/3)
     pub keepalive_time: u16,
-    /// Connect retry interval in seconds (default 120)
-    pub connect_retry_time: u16,
+    /// NEXT_HOP carried in RTBH announces. RFC 7999 default 0.0.0.0;
+    /// upstreams following RFC 5635 practice set 192.0.2.1.
+    pub rtbh_next_hop: std::net::Ipv4Addr,
     /// Maximum reconnect attempts (default 10)
     pub max_reconnect_attempts: u8,
-    /// Schmitt trigger engagement threshold (seconds)
-    pub schmitt_engage_secs: u16,
-    /// Schmitt trigger disengage threshold (seconds)
-    pub schmitt_disengage_secs: u16,
     /// EXPERIMENTAL: appends a private 32-byte HMAC tag after every BGP PDU.
     /// This is NOT TCP-MD5 or TCP-AO and will not interoperate with a
     /// standard BGP peer. Leave unset unless both ends run RamShield.
@@ -43,10 +40,7 @@ impl std::fmt::Debug for BgpConfig {
             .field("router_id", &self.router_id)
             .field("hold_time", &self.hold_time)
             .field("keepalive_time", &self.keepalive_time)
-            .field("connect_retry_time", &self.connect_retry_time)
             .field("max_reconnect_attempts", &self.max_reconnect_attempts)
-            .field("schmitt_engage_secs", &self.schmitt_engage_secs)
-            .field("schmitt_disengage_secs", &self.schmitt_disengage_secs)
             .field(
                 "experimental_peer_shared_key",
                 &self
@@ -70,10 +64,8 @@ impl BgpConfig {
             router_id: 0,
             hold_time,
             keepalive_time,
-            connect_retry_time: 120,
+            rtbh_next_hop: std::net::Ipv4Addr::UNSPECIFIED,
             max_reconnect_attempts: 10,
-            schmitt_engage_secs: 5,
-            schmitt_disengage_secs: 15,
             experimental_peer_shared_key: None,
         }
     }
@@ -104,26 +96,10 @@ impl BgpConfig {
                 "keepalive_time must be 0 when hold_time is 0 (RFC 4271)".into(),
             ));
         }
-        // Chat-audit batch 6 (real finding): these three were never checked —
+        // Chat-audit batch 6 (real finding): these were never checked —
         // the old test masked the gap because its base config was itself
         // invalid (router_id 0), so every row failed on router-id alone.
-        if self.connect_retry_time == 0 {
-            return Err(BgpError::Session(
-                "connect_retry_time must be non-zero (a zero timer hammers the peer)".into(),
-            ));
-        }
-        if self.schmitt_engage_secs == 0 {
-            return Err(BgpError::Session(
-                "schmitt_engage_secs must be non-zero".into(),
-            ));
-        }
-        // Hysteresis: disengage happens after a LONGER quiet period than
-        // engage (default 5/15). Disengage < engage would flap the trigger.
-        if self.schmitt_disengage_secs < self.schmitt_engage_secs {
-            return Err(BgpError::Session(
-                "schmitt_disengage_secs must be >= schmitt_engage_secs (hysteresis)".into(),
-            ));
-        }
+        // (connect_retry_time/schmitt_* removed with F-80/F-81: dead fields.)
         // RFC 4271 §4.2: the BGP Identifier is the identity of this local
         // speaker, not a value that can be synthesized from its peer or ASN.
         // It must be explicitly configured for both eBGP and iBGP.
@@ -157,10 +133,7 @@ impl BgpConfig {
             router_id: Option<u32>,
             hold_time: Option<u16>,
             keepalive_time: Option<u16>,
-            connect_retry_time: Option<u16>,
             max_reconnect_attempts: Option<u8>,
-            schmitt_engage_secs: Option<u16>,
-            schmitt_disengage_secs: Option<u16>,
             experimental_peer_shared_key: Option<String>,
         }
 
@@ -179,17 +152,8 @@ impl BgpConfig {
         }
         // Explicit keepalive wins; otherwise derive from the hold time.
         cfg.keepalive_time = toml.keepalive_time.unwrap_or(cfg.hold_time / 3);
-        if let Some(c) = toml.connect_retry_time {
-            cfg.connect_retry_time = c;
-        }
         if let Some(m) = toml.max_reconnect_attempts {
             cfg.max_reconnect_attempts = m;
-        }
-        if let Some(e) = toml.schmitt_engage_secs {
-            cfg.schmitt_engage_secs = e;
-        }
-        if let Some(d) = toml.schmitt_disengage_secs {
-            cfg.schmitt_disengage_secs = d;
         }
         if let Some(k) = toml.experimental_peer_shared_key {
             cfg.experimental_peer_shared_key = Some(hex::decode(k.trim()).map_err(|e| {
@@ -274,31 +238,6 @@ mod tests {
                     ..base.clone()
                 },
                 "must be 0 when hold_time is 0",
-            ),
-            (
-                "zero connect_retry_time",
-                BgpConfig {
-                    connect_retry_time: 0,
-                    ..base.clone()
-                },
-                "connect_retry_time must be non-zero",
-            ),
-            (
-                "zero engage",
-                BgpConfig {
-                    schmitt_engage_secs: 0,
-                    ..base.clone()
-                },
-                "schmitt_engage_secs must be non-zero",
-            ),
-            (
-                "inverted Schmitt thresholds",
-                BgpConfig {
-                    schmitt_engage_secs: 20,
-                    schmitt_disengage_secs: 10,
-                    ..base.clone()
-                },
-                "must be >= schmitt_engage_secs",
             ),
             (
                 "iBGP zero router-id",
@@ -386,14 +325,11 @@ mod tests {
     fn from_toml_parses_optional_runtime_knobs() {
         let cfg = BgpConfig::from_toml(
             "local_asn = 65001\npeer_asn = 65002\npeer_ip = \"10.0.0.1\"\nrouter_id = 3221225985\n\
-             hold_time = 90\nkeepalive_time = 20\nmax_reconnect_attempts = 3\n\
-             schmitt_engage_secs = 7\nschmitt_disengage_secs = 21\n",
+             hold_time = 90\nkeepalive_time = 20\nmax_reconnect_attempts = 3\n",
         )
         .unwrap();
         assert_eq!(cfg.keepalive_time, 20);
         assert_eq!(cfg.max_reconnect_attempts, 3);
-        assert_eq!(cfg.schmitt_engage_secs, 7);
-        assert_eq!(cfg.schmitt_disengage_secs, 21);
     }
 
     #[test]

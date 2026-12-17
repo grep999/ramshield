@@ -13,7 +13,8 @@ pub struct IpcConfig {
     pub write_timeout_ms: Option<u64>,
     #[serde(default = "default_connection_idle_timeout_ms")]
     pub connection_idle_timeout_ms: Option<u64>,
-    /// Max line length in bytes (default 32MB). Frames exceeding this are dropped
+    /// Max line length in bytes (default 1 MiB = 1_048_576, per server.rs
+    /// MAX_LINE_LENGTH). Frames exceeding this are dropped
     /// and the connection is closed. Prevents memory exhaustion from malformed clients.
     #[serde(default)]
     pub max_line_length: Option<usize>,
@@ -22,7 +23,10 @@ pub struct IpcConfig {
     /// (see protocol::auth). Empty = open server (loopback dev default).
     #[serde(default)]
     pub auth_keys: Vec<String>,
-    /// Role assignment per key_id. Keys not listed default to `Telemetry`.
+    /// Role assignment per key_id. Every key in `auth_keys` MUST have an
+    /// explicit entry here — a key with no role entry fails validation and
+    /// the connection is closed (fail-closed, A-02; there is no implicit
+    /// default role).
     /// Valid roles: `Telemetry` (report only), `ReadOnly` (stats/read),
     /// `Operator` (block/unblock), `Admin` (all).
     /// Example: `key_roles = [{ key_id = "k1", role = "Admin" }]`

@@ -41,6 +41,10 @@ fn build_config(section: &BgpSection) -> Result<BgpConfig, String> {
     cfg.peer_port = section.peer_port;
     cfg.router_id = u32::from(router_id);
     cfg.hold_time = section.hold_time;
+    cfg.rtbh_next_hop = section
+        .rtbh_next_hop
+        .parse::<std::net::Ipv4Addr>()
+        .map_err(|e| format!("bgp.rtbh_next_hop '{}': {e}", section.rtbh_next_hop))?;
     cfg.keepalive_time = if section.keepalive_time == 0 {
         section.hold_time / 3
     } else {
@@ -240,8 +244,13 @@ async fn reconcile(
         if announced.contains(ip) {
             continue;
         }
-        let buf = announce_rtbh(&ip.to_string(), cfg.local_asn, cfg.peer_asn)
-            .map_err(|e| e.to_string())?;
+        let buf = announce_rtbh(
+            &ip.to_string(),
+            cfg.local_asn,
+            cfg.peer_asn,
+            cfg.rtbh_next_hop,
+        )
+        .map_err(|e| e.to_string())?;
         session.send_bytes(&buf).await.map_err(|e| e.to_string())?;
         metrics.bgp_announce_total.fetch_add(1, Ordering::Relaxed);
         announced.insert(*ip);
@@ -272,6 +281,7 @@ mod tests {
             hold_time: 90,
             keepalive_time: 30,
             announce_blocks: true,
+            rtbh_next_hop: "0.0.0.0".into(),
         }
     }
 
