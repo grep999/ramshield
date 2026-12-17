@@ -540,6 +540,12 @@ def load_config() -> str:
         dashboard__http_addr=f"127.0.0.1:{DASH_PORT}",
         wal__enabled=False,
         xdp__enabled=False,
+        # Same loopback dev profile the e2e layer uses — the harness speaks
+        # plain JSON; validate() rejects the baseline template credentials.
+        ipc__auth_keys=[],
+        ipc__key_roles=[],
+        ipc__require_auth=False,
+        ipc__require_auth_for_mutations=False,
     )
 
 
