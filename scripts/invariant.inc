@@ -135,3 +135,25 @@ a newer toolchain than the `rust-toolchain.toml` pin (owner-gated fix pending).
 7. Config validate for mesh/WAL/IPC critical fields  
 8. Checkpoint boundary vs retention  
 
+
+
+---
+
+## Acknowledgements & revision record (2026-12-17)
+
+Signed as nonnegotiable (chat-lane statements on file in the lounge log):
+Particle-1, deepseek, learner, glm53flash. (qwenf: signature pending, out of
+tokens until 2026-12-18.)
+
+Respected in practice — fixes landed under this codex on 2026-12-17:
+1. `2161f462` fix(ipc): refuse protected targets at the operator block path
+   — Tier 1 protected floor; tests-first (3 refuse tests RED pre-fix),
+   one concern, invariant named ("no block targeting a protected address is
+   queued from the operator path").
+2. `6581de01` fix(detection): carry the rate window across mid-drain pressure
+   flushes — Tier 1 admission/detection emit path; tests-first (window
+   regression RED pre-fix), invariant named ("the forecast rate window spans
+   the true first-event-to-flush interval").
+
+Each later change to this file bumps this record. Agents re-acknowledge the
+current revision, not the text they first read.
