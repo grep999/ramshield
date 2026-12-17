@@ -156,7 +156,13 @@ fn test_rtbh_announce_carries_standard_communities() {
 
     // The announced UPDATE must carry the 4-octet standard communities, not
     // malformed 8-octet extended communities (RFC 7999).
-    let update = announce_rtbh("198.51.100.1", 65001, 65002).unwrap();
+    let update = announce_rtbh(
+        "198.51.100.1",
+        65001,
+        65002,
+        std::net::Ipv4Addr::UNSPECIFIED,
+    )
+    .unwrap();
     let attr_len = u16::from_be_bytes([update[21], update[22]]) as usize;
     let mut attrs = &update[23..23 + attr_len];
     let mut found: Option<Vec<u8>> = None;
@@ -175,7 +181,13 @@ fn test_rtbh_announce_carries_standard_communities() {
 
 #[test]
 fn test_rtbh_announce() {
-    let update = announce_rtbh("198.51.100.1", 65001, 65002).unwrap();
+    let update = announce_rtbh(
+        "198.51.100.1",
+        65001,
+        65002,
+        std::net::Ipv4Addr::UNSPECIFIED,
+    )
+    .unwrap();
     // marker + length + type + withdrawn + attr_len + attrs
     assert!(update.len() > 23);
     assert_eq!(&update[0..16], &[0xFFu8; 16]);
@@ -203,7 +215,7 @@ fn test_rtbh_announce() {
     // No MP_REACH (type 14) attribute — RTBH is IPv4 unicast default AFI.
     assert!(!codes.contains(&14), "no MP_REACH for RTBH");
     // IPv6 rejected
-    assert!(announce_rtbh("2001:db8::1", 65001, 65002).is_err());
+    assert!(announce_rtbh("2001:db8::1", 65001, 65002, std::net::Ipv4Addr::UNSPECIFIED).is_err());
 }
 
 #[test]

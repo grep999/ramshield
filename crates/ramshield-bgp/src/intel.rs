@@ -72,6 +72,9 @@ pub fn to_flowspec(
 /// Map a decision to an RTBH UPDATE. Returns `Ok(None)` when the decision
 /// is not an authorized RTBH action. An expired or mismatched intent is an
 /// error; the adapter never emits without a valid intent.
+// ponytail: 8 args after adding the RTBH next-hop knob; group into a params
+// struct only when F-09's packet-metadata struct lands.
+#[allow(clippy::too_many_arguments)]
 pub fn to_rtbh(
     field: &Field,
     decision: &Decision,
@@ -79,6 +82,7 @@ pub fn to_rtbh(
     evidence_hash: &str,
     local_asn: u16,
     peer_asn: u16,
+    rtbh_next_hop: std::net::Ipv4Addr,
     now: u64,
 ) -> Result<Option<Vec<u8>>> {
     if intent.is_expired(now) {
@@ -132,5 +136,10 @@ pub fn to_rtbh(
     let IpAddr::V4(v4) = addr else {
         return Err(BgpError::Session("RTBH adapter is IPv4-only".into()));
     };
-    Ok(Some(announce_rtbh(&v4.to_string(), local_asn, peer_asn)?))
+    Ok(Some(announce_rtbh(
+        &v4.to_string(),
+        local_asn,
+        peer_asn,
+        rtbh_next_hop,
+    )?))
 }

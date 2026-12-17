@@ -259,6 +259,9 @@ router_id = ""
 hold_time = 90
 keepalive_time = 30
 announce_blocks = true
+# NEXT_HOP in RTBH announces. Default "0.0.0.0" (RFC 7999). Upstreams that
+# follow RFC 5635 practice expect "192.0.2.1".
+rtbh_next_hop = "0.0.0.0"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # [native_ingest] — AF_PACKET host telemetry
