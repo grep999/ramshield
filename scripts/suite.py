@@ -461,6 +461,10 @@ def layer_xdp(target: str | None = None) -> int:
         return skip("no safe probe target (candidates busy/resolver or unreachable)")
     try:
         urllib.request.urlopen(f"https://{probe}/", timeout=3)
+    except urllib.error.HTTPError:
+        # An HTTP response (any status — 403/505 included) proves the target
+        # is reachable; only transport-level failure means "no internet".
+        pass
     except Exception:
         return skip(f"probe target {probe} unreachable (no internet for ingress generation)")
 
