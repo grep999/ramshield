@@ -154,3 +154,14 @@ All crates include comprehensive test suites:
 - Versioned binaries in `target/`
 - Config backup before major changes
 - Blue-green deployment for XDP (separate build artifact)
+
+## Load-bearing surfaces (2026-12-17)
+
+`docs/development/LOAD_BEARING_SURFACES.md` ranks the code surfaces where a
+small change has global blast radius (Tier 0 trust/durability → Tier 4 process
+fences), with per-surface failure modes, the dependency blast-direction graph,
+and hard patching rules: one concern per change on Tier 0–1, name the preserved
+invariant in review, failing test first on Tier 0–2, never paper over Tier 1
+timing bugs with wider sleeps. Read it before touching the wall list (WAL/LSN/
+durable ACK, mesh transcript/seq/replay/digest, protected floor, XDP apply
+ordering, config validate, checkpoint-vs-retention).
