@@ -47,4 +47,26 @@ for crate in $(echo "$touched_crates" | grep -oE 'crates/[a-z0-9-]+' | sort -u |
     fi
 done
 
+# 7. R18 tier-path enforcement (docs/development/LOAD_BEARING_SURFACES.md):
+#    touched Tier 0-1 surfaces are named loudly, and a COMMIT touching them
+#    must name the preserved invariant (`preserves:` in the message, R2).
+tier_manifest="docs/development/TIER_MANIFEST.txt"
+if [[ -f "$tier_manifest" ]]; then
+    touched_tier=$(comm -12 \
+        <(git diff --name-only HEAD 2>/dev/null; git diff --cached --name-only 2>/dev/null; git diff --name-only HEAD~1 HEAD 2>/dev/null) \
+        <(sort -u "$tier_manifest") | sort -u)
+    if [[ -n "$touched_tier" ]]; then
+        echo "[tier] R18 load-bearing surfaces touched:"
+        echo "$touched_tier" | sed 's/^/       /'
+        head_commit=$(git log -1 --format=%B 2>/dev/null)
+        dirty=$(git status --porcelain 2>/dev/null | wc -l)
+        if [[ "$dirty" -eq 0 && "$head_commit" != *preserves:* ]]; then
+            fail "R18: commit touches Tier 0-1 surfaces without 'preserves: <invariant>' in its message"
+        fi
+        if [[ "$dirty" -ne 0 ]]; then
+            echo "[tier] R2 reminder: the commit for these changes must carry 'preserves: <invariant>'"
+        fi
+    fi
+fi
+
 echo "GATE PASS — tree is shippable"

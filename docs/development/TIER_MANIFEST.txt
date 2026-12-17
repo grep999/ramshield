@@ -1,0 +1,29 @@
+# Tier 0-1 load-bearing path manifest — R18 enforcement (docs/development/LOAD_BEARING_SURFACES.md)
+# One path prefix per line. A commit touching any of these must carry
+# `preserves: <invariant>` in its message (R2), and the gate prints the
+# surfaces it protects. Add a path only via a deliberate docs commit.
+crates/ramwal/src/
+crates/ramshield-storage/src/wal.rs
+crates/ramshield-storage/src/checkpoint_shared.rs
+crates/ramshield-mesh/src/transport.rs
+crates/ramshield-mesh/src/aworset.rs
+crates/ramshield-mesh/src/hlc.rs
+crates/ramshield-protocol/src/auth/
+crates/ramshield-enforcement/src/replay.rs
+crates/ramshield-enforcement/src/service/enforce.rs
+crates/ramshield-enforcement/src/service/apply.rs
+crates/ramshield-types/src/lib.rs
+crates/ramshield-types/src/ip_network.rs
+crates/ramshield-types/src/error.rs
+crates/ramshield-cgnat/src/shm.rs
+crates/ramshield-config/src/validate.rs
+crates/ramshield-detection/src/mitigation.rs
+crates/ramshield-detection/src/subnet_scan.rs
+crates/ramshield-forecasting/src/forecaster.rs
+crates/ramshield-bgp/src/rtbh.rs
+crates/ramshield-bgp/src/session.rs
+src/engine/bgp.rs
+src/engine/upstream.rs
+src/ipc/server/auth.rs
+src/ipc/server/connection.rs
+src/ipc/server/handlers.rs
