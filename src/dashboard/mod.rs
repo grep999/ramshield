@@ -637,7 +637,12 @@ async fn api_stream(
             "detection": {
                 "promotions_total": snapshot.promotions,
                 "cold_skipped_total": snapshot.cold_skipped,
-                "blocks_total": snapshot.blocks_applied,
+                // C-20261217: this KPI read the detection-side counter, which
+                // never sees operator/mesh blocks — the live exercise showed
+                // 5 committed manual blocks with blocks_total stuck at the
+                // detection sum. "Total Block Events" must count every
+                // applied block: use the store-level total.
+                "blocks_total": snapshot.blocked_total,
                 "blocks_detection": state.engine.metrics.blocks_detection.load(std::sync::atomic::Ordering::Relaxed),
                 "capacity_exceeded_total": state.engine.metrics.capacity_exceeded_count.load(std::sync::atomic::Ordering::Relaxed),
                 "capacity_refused_ips_total": state.engine.metrics.capacity_exceeded_ips.load(std::sync::atomic::Ordering::Relaxed),
