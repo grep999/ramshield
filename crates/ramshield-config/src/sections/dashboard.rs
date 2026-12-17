@@ -14,7 +14,7 @@ pub struct DashboardConfig {
     #[serde(default = "default_block_log_size")]
     pub block_log_size: usize,
     /// Argon2 PHC hash of the admin password. When set, every dashboard
-    /// route except /healthz and /login requires a valid session cookie.
+    /// route except /healthz, /livez and /login requires a valid session cookie.
     /// Generate: `echo -n 'pw' | argon2 "$(head -c16 /dev/urandom | xxd -p)" -id -e`
     #[serde(default)]
     pub admin_password_hash: Option<String>,
