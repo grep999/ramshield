@@ -1,8 +1,16 @@
 use super::sanitize_ttl;
 use super::verify_frame_auth;
 use super::{parse_replay_cap_override, replay_global_cap};
+use crate::config::Config;
+use crate::engine::Engine;
+use crate::ipc::server::handlers::RequestContext;
+use crate::storage::Store;
+use ramshield_metrics::Metrics;
 use ramshield_protocol::auth::{self, ReplayStore};
+use ramshield_types::ConnectionEvent;
 use ramshield_types::{EnforceAction, EnforceCommand, IpNetwork};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -464,4 +472,126 @@ fn http_request_to_ipc_port_is_rejected_not_panicked() {
     let garbage = vec![0x00u8; 8192];
     let err = verify_frame_auth(&[], &garbage, &replay).expect_err("NUL garbage must be rejected");
     assert_eq!(err, "frame is not valid JSON");
+}
+
+// C-20261217 finding (live exercise): the protected floor guarded detection/
+// forecaster and enforcement, but the operator IPC path queued a manual block
+// on the configured upstream.protected_prefix and it committed (blocked=True,
+// reason=manual). Fail fast at the IPC layer with the same predicate
+// enforcement applies, plus upstream.protected_prefix coverage.
+macro_rules! protected_ctx {
+    ($engine:expr, $body:expr) => {{
+        let (enforcement_tx, _rx) = mpsc::channel::<EnforceCommand>(8);
+        let (event_tx, _event_rx) = crossbeam_channel::unbounded::<ConnectionEvent>();
+        let store = Store::new(16);
+        let dropped_events = Arc::new(AtomicU64::new(0));
+        let ctx = RequestContext {
+            engine: $engine,
+            event_tx: &event_tx,
+            store: &store,
+            enforcement_tx: &enforcement_tx,
+            dropped_events: &dropped_events,
+            actor: "test".to_string(),
+        };
+        $body(&ctx)
+    }};
+}
+
+fn protected_engine(
+    protected_prefix: Option<&str>,
+    protected_ips: &[&str],
+) -> std::sync::Arc<Engine> {
+    let mut cfg = Config::default();
+    cfg.upstream.protected_prefix = protected_prefix.map(str::to_string);
+    cfg.engine.protected_ips = protected_ips.iter().map(|s| s.parse().unwrap()).collect();
+    Arc::new(Engine::new(
+        cfg,
+        Arc::new(Store::new(16)),
+        Arc::new(Metrics::new()),
+    ))
+}
+
+#[test]
+fn block_ip_on_upstream_protected_prefix_is_refused() {
+    use crate::ipc::server::handlers::handle_block_ip;
+    use ramshield_protocol::{Request, Response};
+    let engine = protected_engine(Some("203.0.113.10/32"), &[]);
+    let req = Request::BlockIp {
+        ip: "203.0.113.10".to_string(),
+        reason: "manual".to_string(),
+        ttl_secs: Some(60),
+    };
+    protected_ctx!(
+        &engine,
+        |ctx: &RequestContext<'_>| match handle_block_ip(req, ctx) {
+            Response::Error { code, message } => {
+                assert_eq!(code, 403, "protected target must refuse with 403");
+                assert!(message.contains("protected"), "got: {message}");
+            }
+            other => panic!("expected Error for a protected-prefix block, got {other:?}"),
+        }
+    )
+}
+
+#[test]
+fn block_cidr_covering_upstream_protected_prefix_is_refused() {
+    use crate::ipc::server::handlers::handle_block_cidr;
+    use ramshield_protocol::{Request, Response};
+    let engine = protected_engine(Some("203.0.113.10/32"), &[]);
+    let req = Request::BlockCidr {
+        cidr: "203.0.113.0/24".to_string(),
+        reason: "manual".to_string(),
+        ttl_secs: Some(60),
+    };
+    protected_ctx!(
+        &engine,
+        |ctx: &RequestContext<'_>| match handle_block_cidr(req, ctx) {
+            Response::Error { code, message } => {
+                assert_eq!(code, 403, "covering CIDR must refuse with 403");
+                assert!(message.contains("protected"), "got: {message}");
+            }
+            other => panic!("expected Error for covering CIDR, got {other:?}"),
+        }
+    )
+}
+
+#[test]
+fn block_ip_on_config_protected_ip_is_refused() {
+    use crate::ipc::server::handlers::handle_block_ip;
+    use ramshield_protocol::{Request, Response};
+    let engine = protected_engine(None, &["198.51.100.7"]);
+    let req = Request::BlockIp {
+        ip: "198.51.100.7".to_string(),
+        reason: "manual".to_string(),
+        ttl_secs: Some(60),
+    };
+    protected_ctx!(
+        &engine,
+        |ctx: &RequestContext<'_>| match handle_block_ip(req, ctx) {
+            Response::Error { code, message } => {
+                assert_eq!(code, 403, "configured protected host must refuse with 403");
+                assert!(message.contains("protected"), "got: {message}");
+            }
+            other => panic!("expected Error for protected host, got {other:?}"),
+        }
+    )
+}
+
+#[test]
+fn ordinary_block_ip_still_queues() {
+    use crate::ipc::server::handlers::handle_block_ip;
+    use ramshield_protocol::{Request, Response};
+    let engine = protected_engine(None, &[]);
+    let req = Request::BlockIp {
+        ip: "198.51.120.1".to_string(),
+        reason: "manual".to_string(),
+        ttl_secs: Some(60),
+    };
+    protected_ctx!(
+        &engine,
+        |ctx: &RequestContext<'_>| match handle_block_ip(req, ctx) {
+            Response::Ok { message, .. } => assert!(message.contains("queued"), "got: {message}"),
+            other => panic!("ordinary block must still queue, got {other:?}"),
+        }
+    )
 }

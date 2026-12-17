@@ -279,6 +279,9 @@ pub(crate) fn handle_block_ip(req: Request, ctx: &RequestContext<'_>) -> Respons
                 }
             };
 
+            if let Some(rejection) = protected_block_rejection(ip_addr, None, ctx) {
+                return rejection;
+            }
             let reason_display = if reason.is_empty() {
                 "manual_block".to_string()
             } else {
@@ -326,7 +329,75 @@ pub(crate) fn handle_block_ip(req: Request, ctx: &RequestContext<'_>) -> Respons
     }
 }
 
-fn handle_block_cidr(req: Request, ctx: &RequestContext<'_>) -> Response {
+/// C-20261217: the operator IPC path queued blocks the enforcement layer would
+/// later reject (or, for `upstream.protected_prefix`, blocks nothing rejects).
+/// Fail fast here with the same predicate the enforcement live gate applies
+/// (loopback/boot floor/configured protected hosts — F-01/F-04), plus the
+/// configured upstream protected prefix: a network this node must never
+/// blackhole. Returns the 403 response when the target is protected.
+fn protected_block_rejection(
+    ip: std::net::IpAddr,
+    cidr: Option<IpNetwork>,
+    ctx: &RequestContext<'_>,
+) -> Option<Response> {
+    use ramshield_types::{canonical_ip, cidr_covers_protected};
+    let cfg = ctx.engine.config.load();
+    let protected_ips = &cfg.engine.protected_ips;
+    if let Some(network) = cidr {
+        let covers = cidr_covers_protected(&network)
+            || protected_ips
+                .iter()
+                .any(|p| network.contains(canonical_ip(*p)));
+        if covers {
+            return Some(Response::Error {
+                code: 403,
+                message: "CIDR covers a protected address".to_string(),
+            });
+        }
+        // ponytail: overlap via base/broadcast containment covers every
+        // practical config; add full range intersection if exotic prefixes
+        // (e.g. non-canonical /31 splits) ever matter in review.
+        if let Ok(prefix) = cfg
+            .upstream
+            .protected_prefix
+            .as_deref()
+            .unwrap_or("")
+            .parse::<IpNetwork>()
+            && (network.contains(canonical_ip(prefix.addr()))
+                || prefix.contains(canonical_ip(network.addr())))
+        {
+            return Some(Response::Error {
+                code: 403,
+                message: "CIDR covers the upstream protected prefix".to_string(),
+            });
+        }
+        return None;
+    }
+    // IP path: loopback/boot floor/configured protected hosts (enforcement's
+    // own predicate — one source of truth), then the upstream prefix.
+    if ramshield_enforcement::is_protected_block_target(ip, protected_ips) {
+        return Some(Response::Error {
+            code: 403,
+            message: "protected address is not blockable".to_string(),
+        });
+    }
+    if let Ok(prefix) = cfg
+        .upstream
+        .protected_prefix
+        .as_deref()
+        .unwrap_or("")
+        .parse::<IpNetwork>()
+        && prefix.contains(canonical_ip(ip))
+    {
+        return Some(Response::Error {
+            code: 403,
+            message: "address is inside the upstream protected prefix".to_string(),
+        });
+    }
+    None
+}
+
+pub(crate) fn handle_block_cidr(req: Request, ctx: &RequestContext<'_>) -> Response {
     let RequestContext {
         enforcement_tx,
         actor,
@@ -359,6 +430,9 @@ fn handle_block_cidr(req: Request, ctx: &RequestContext<'_>) -> Response {
                     };
                 }
             };
+            if let Some(rejection) = protected_block_rejection(network.addr(), Some(network), ctx) {
+                return rejection;
+            }
             let cmd = EnforceCommand {
                 decision_id: Uuid::new_v4(),
                 policy_version: 1,
