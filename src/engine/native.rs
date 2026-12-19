@@ -1093,6 +1093,18 @@ fn process_packet(
         // supply the real client identity separately.
         return;
     }
+    // F-011: reserve a SYN share of the per-worker budget. The documented
+    // contract (NativeIngestConfig::max_events_per_sec) is "SYN packets are
+    // always admitted until this cap is reached; ordinary packets are
+    // sampled". A single uniform counter let ordinary flood traffic consume
+    // the whole budget and starve SYN observations — the wrong failure mode.
+    // Ordinary traffic now stops at max_eps - max_eps/4; SYN uses the rest.
+    let syn_reserve = max_eps / 4;
+    let admit_cap = if syn {
+        max_eps
+    } else {
+        max_eps.saturating_sub(syn_reserve)
+    };
     // RS-REV-001: budget packs (epoch_secs << 32) | count in one atomic.
     // A new second resets the count via the same CAS that increments it —
     // no separate epoch/store(0) interleaving (the old lost-increment race).
@@ -1104,7 +1116,7 @@ fn process_packet(
             // epoch (that reset admitted more than max_eps per window).
             let (epoch, count) = advance_epoch(epoch, count, second);
             let next = count.checked_add(1)?;
-            if next <= max_eps {
+            if next <= admit_cap {
                 Some((epoch << 32) | next)
             } else {
                 None
@@ -2348,6 +2360,52 @@ mod tests {
             (frame.len() as u64) < ev.bytes,
             "test must exercise a truncated capture"
         );
+    }
+
+    /// F-011: ordinary traffic must not consume the SYN share of the budget.
+    /// max_eps = 8 -> ordinary cap 6, SYN reserve 2: six ordinary events are
+    /// admitted, the seventh ordinary is dropped, and two SYN events still
+    /// get through; a ninth total is dropped.
+    /// Mutation: restore the single uniform `next <= max_eps` gate and the
+    /// SYN admissions after six ordinary packets fail.
+    #[test]
+    fn syn_budget_is_reserved_when_ordinary_traffic_fills_its_share() {
+        let metrics = Metrics::new();
+        let (tx, rx) = crossbeam_channel::bounded(16);
+        let budget = Arc::new(AtomicU64::new(0));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let epoch_base = std::time::Instant::now();
+        let emissions = AtomicU64::new(0);
+        let mut ordinary = sample_frame();
+        ordinary[14 + 33] = 0x10; // ACK only: not SYN
+        let syn = sample_frame();
+
+        let send = |frame: &[u8]| {
+            process_packet(
+                0,
+                frame,
+                frame.len() as u64,
+                8,
+                &[],
+                &tx,
+                &budget,
+                &epoch,
+                epoch_base,
+                &metrics,
+                &emissions,
+            );
+        };
+        for _ in 0..6 {
+            send(&ordinary);
+        }
+        assert_eq!(rx.len(), 6, "ordinary traffic fills only its 6/8 share");
+        send(&ordinary);
+        assert_eq!(rx.len(), 6, "the 7th ordinary packet is dropped");
+        send(&syn);
+        send(&syn);
+        assert_eq!(rx.len(), 8, "the reserved SYN share is still admitted");
+        send(&syn);
+        assert_eq!(rx.len(), 8, "the overall cap still holds at max_eps");
     }
 
     /// The success path must not move either counter: a delivered event is
