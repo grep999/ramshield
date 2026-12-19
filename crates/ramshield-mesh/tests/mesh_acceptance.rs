@@ -295,6 +295,7 @@ async fn authenticated_block_crosses_real_tcp_transport() {
         created_at_ms,
         expires_at_ms: created_at_ms + 60_000,
         tier: 2,
+        attestation: None,
     };
 
     // The sender waits for the receiver's authenticated application ACK, so

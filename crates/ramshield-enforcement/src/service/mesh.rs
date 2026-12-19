@@ -105,6 +105,8 @@ impl EnforcementService {
                 node_id: delta.dot.node_id,
                 incarnation: delta.dot.incarnation,
                 counter: delta.dot.counter,
+                removed_by: delta.removed_by,
+                attestation: delta.attestation.clone(),
             };
             let lsn = wal
                 .append(&mutation.to_wal_entry(ts_ns))
@@ -263,6 +265,8 @@ impl EnforcementService {
                             created_at_ms,
                             expires_at_ms,
                             tier,
+                            removed_by,
+                            signature,
                             ..
                         } = entry
                         {
@@ -303,6 +307,8 @@ impl EnforcementService {
                                 created_at_ms,
                                 expires_at_ms,
                                 tier,
+                                removed_by,
+                                attestation: signature,
                             });
                         }
                     }
@@ -526,6 +532,7 @@ impl EnforcementService {
                                     created_at_ms: mutation.created_at_ms,
                                     expires_at_ms: mutation.expires_at_ms.unwrap_or(u64::MAX),
                                     tier: mutation.tier,
+                                    attestation: mutation.attestation.clone(),
                                 };
                                 let peer_node_id = delta.dot.node_id;
                                 let ip = delta.ip;
@@ -542,6 +549,8 @@ impl EnforcementService {
                                         incarnation,
                                         counter: mutation.origin_counter,
                                     },
+                                    removed_by: mutation.removed_by,
+                                    attestation: mutation.attestation.clone(),
                                 };
                                 let peer_node_id = delta.dot.node_id;
                                 let ip = delta.ip;
@@ -662,6 +671,7 @@ impl EnforcementService {
                     created_at_ms: delta.created_at_ms,
                     expires_at_ms: (delta.expires_at_ms != u64::MAX).then_some(delta.expires_at_ms),
                     tier: delta.tier,
+                    attestation: delta.attestation.clone(),
                 },
             )
             .await
@@ -737,6 +747,8 @@ impl EnforcementService {
                     node_id: delta.dot.node_id,
                     incarnation: delta.dot.incarnation,
                     counter: delta.dot.counter,
+                    removed_by: delta.removed_by,
+                    attestation: delta.attestation.clone(),
                 },
             )
             .await
@@ -983,6 +995,8 @@ mod wal_batch_integration_tests {
                     .as_millis() as u64,
                 expires_at_ms: None,
                 tier: 2,
+                removed_by: 0,
+                attestation: None,
             }],
         };
         let sender_task = {
@@ -1076,6 +1090,7 @@ mod wal_batch_integration_tests {
                         created_at_ms: 1,
                         expires_at_ms: None,
                         tier: 2,
+                        attestation: None,
                     }
                     .to_wal_entry(1),
                 )

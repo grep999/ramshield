@@ -593,6 +593,8 @@ mod tests {
         mesh.merge_unblock_delta(&ramshield_mesh::aworset::ClusterUnblockDelta {
             ip,
             dot: first.dot,
+            removed_by: 7,
+            attestation: None,
         });
         let mesh_state = mesh.export_snapshot();
 

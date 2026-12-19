@@ -166,6 +166,8 @@ fn wal_batch_with_incarnation(
             created_at_ms: created,
             expires_at_ms: Some(created.saturating_add(60_000)),
             tier: 2,
+            removed_by: 0,
+            attestation: None,
         }],
     }
 }
@@ -184,12 +186,15 @@ fn apply_mutation(state: &AworsetBlocklist, mutation: &ReplicatedMeshMutation) {
                 created_at_ms: mutation.created_at_ms,
                 expires_at_ms: mutation.expires_at_ms.unwrap_or(u64::MAX),
                 tier: mutation.tier,
+                attestation: None,
             });
         }
         MeshMutationKind::Unblock => {
             state.merge_unblock_delta(&ClusterUnblockDelta {
                 ip: mutation.ip,
                 dot,
+                removed_by: 0,
+                attestation: None,
             });
         }
     }
@@ -447,6 +452,7 @@ async fn recovery_gap_requires_receiver_proof_before_cursor_release() {
         created_at_ms: now_ms(),
         expires_at_ms: u64::MAX,
         tier: 2,
+        attestation: None,
     });
     let sender = MeshHandle::bind(
         1,

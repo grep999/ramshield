@@ -35,6 +35,10 @@ pub struct MeshMutationEvent {
     pub created_at_ms: u64,
     pub expires_at_ms: Option<u64>,
     pub tier: u8,
+    /// F-023: the node that performed an Unblock removal.
+    pub removed_by: u32,
+    /// F-023: detached origin attestation (None for legacy/local records).
+    pub signature: Option<String>,
 }
 
 /// Origin dot carried by a mesh WAL record.
@@ -88,7 +92,11 @@ pub enum WalEntry {
         created_at_ms: u64,
         expires_at_ms: Option<u64>,
         tier: u8,
-        /// Optional detached signature; verification policy is enforced by the mesh layer.
+        /// F-023: the node that performed an Unblock removal (0 = legacy).
+        #[serde(default)]
+        removed_by: u32,
+        /// F-023: detached origin attestation; verification policy is enforced by the mesh layer.
+        #[serde(default)]
         signature: Option<String>,
         ts_ns: u64,
     },
@@ -700,6 +708,7 @@ mod tests {
             created_at_ms: 1_800_000_000_000,
             expires_at_ms: Some(1_800_000_060_000),
             tier: 3,
+            removed_by: 0,
             signature: None,
             ts_ns: 1_800_000_000_000_000_000,
         };

@@ -179,6 +179,10 @@ pub struct ClusterBlockDelta {
     pub created_at_ms: u64,
     pub expires_at_ms: u64,
     pub tier: u8,
+    /// F-023: detached Ed25519 attestation by the authoring node. Unattested
+    /// FOREIGN-origin operations are rejected on the wire (fail closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<String>,
 }
 
 /// Observed-remove tombstone propagated to peers. A peer must discard any
@@ -187,6 +191,15 @@ pub struct ClusterBlockDelta {
 pub struct ClusterUnblockDelta {
     pub ip: IpAddr,
     pub dot: ClusterDot,
+    /// F-023: the node that PERFORMED the removal (may differ from the
+    /// removed dot's author, which is `dot.node_id`).
+    #[serde(default)]
+    pub removed_by: u32,
+    /// F-023: detached attestation by `removed_by` over (domain, "unblock",
+    /// removed_by, ip, dot). Unattested foreign removals are rejected on the
+    /// wire (fail closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<String>,
 }
 
 /// IP-keyed blocklist CRDT: operation dots per (ip, node), ordered by the
@@ -221,6 +234,15 @@ pub struct AworsetBlocklist {
     /// Snapshot export takes the exclusive side; mutations hold the shared side.
     /// This freezes the CRDT maps for the duration of a fixed recovery capture.
     snapshot_barrier: RwLock<()>,
+    /// F-023: per-key author attestations for ACTIVE dots, kept alongside the
+    /// dot so a snapshot relay re-attaches the origin proof.
+    entry_attest: DashMap<BlockKey, String>,
+    /// F-023: per-key (removed_by, attestation) for tombstones.
+    tomb_attest: DashMap<BlockKey, (u32, String)>,
+    /// F-023: this node's Ed25519 signing key, when configured. Dots created
+    /// here are attested at creation. OnceLock so a shared Arc can be seeded
+    /// after construction (identity is fixed for the process).
+    signing: std::sync::OnceLock<ed25519_dalek::SigningKey>,
 }
 
 impl AworsetBlocklist {
@@ -237,7 +259,18 @@ impl AworsetBlocklist {
             next_dot_counter: AtomicU64::new(1),
             mutation_lock: Mutex::new(()),
             snapshot_barrier: RwLock::new(()),
+            entry_attest: DashMap::new(),
+            tomb_attest: DashMap::new(),
+            signing: std::sync::OnceLock::new(),
         }
+    }
+
+    /// F-023: enable per-operation attestations for dots this node authors.
+    /// Idempotent (`OnceLock`): the process identity never changes.
+    pub fn set_signing_seed(&self, seed: [u8; 32]) {
+        let _ = self
+            .signing
+            .set(ed25519_dalek::SigningKey::from_bytes(&seed));
     }
 
     /// Prepare a local ban without publishing it into the CRDT.
@@ -267,7 +300,7 @@ impl AworsetBlocklist {
             created_at_ms.saturating_add(ttl_ms)
         };
 
-        ClusterBlockDelta {
+        let mut delta = ClusterBlockDelta {
             ip,
             dot: ClusterDot {
                 node_id: self.node_id,
@@ -277,7 +310,13 @@ impl AworsetBlocklist {
             created_at_ms,
             expires_at_ms,
             tier,
+            attestation: None,
+        };
+        // F-023: attest at creation so any relay of this dot can prove origin.
+        if let Some(signing) = self.signing.get() {
+            delta.attestation = Some(crate::attest::sign_block(signing, &delta));
         }
+        delta
     }
 
     /// Record a local ban immediately. WAL-first callers should use
@@ -294,13 +333,23 @@ impl AworsetBlocklist {
         self.entries
             .iter()
             .filter(|entry| entry.key().0 == ip)
-            .map(|entry| ClusterUnblockDelta {
-                ip,
-                dot: ClusterDot {
-                    node_id: entry.key().1,
-                    incarnation: entry.key().2,
-                    counter: entry.value().0,
-                },
+            .map(|entry| {
+                let mut delta = ClusterUnblockDelta {
+                    ip,
+                    dot: ClusterDot {
+                        node_id: entry.key().1,
+                        incarnation: entry.key().2,
+                        counter: entry.value().0,
+                    },
+                    removed_by: self.node_id,
+                    attestation: None,
+                };
+                // F-023: the REMOVER signs its own removal, not the dot author.
+                if let Some(signing) = self.signing.get() {
+                    delta.attestation =
+                        Some(crate::attest::sign_unblock(signing, self.node_id, &delta));
+                }
+                delta
             })
             .collect()
     }
@@ -467,6 +516,11 @@ impl AworsetBlocklist {
                     delta.tier,
                 )
             });
+        if inserted && let Some(attestation) = &delta.attestation {
+            // F-023: keep the author proof alongside the dot so snapshots
+            // relay it to third parties.
+            self.entry_attest.insert(key, attestation.clone());
+        }
 
         inserted
     }
@@ -508,6 +562,7 @@ impl AworsetBlocklist {
                 created_at_ms: entry.value().1,
                 expires_at_ms: entry.value().2,
                 tier: entry.value().3,
+                attestation: self.entry_attest.get(entry.key()).map(|a| a.clone()),
             })
             .collect();
         let mut unblocks: Vec<_> = self
@@ -520,6 +575,8 @@ impl AworsetBlocklist {
                     incarnation: entry.key().2,
                     counter: entry.value().counter,
                 },
+                removed_by: self.tomb_attest.get(entry.key()).map(|t| t.0).unwrap_or(0),
+                attestation: self.tomb_attest.get(entry.key()).map(|t| t.1.clone()),
             })
             .collect();
         let mut tombstone_epochs: Vec<_> = self
@@ -713,6 +770,7 @@ impl AworsetBlocklist {
         let created_at_epochs = self.ack_baseline();
         for (key, counter) in expired {
             self.entries.remove(&key);
+            self.entry_attest.remove(&key);
             self.tombstones
                 .entry(key)
                 .and_modify(|existing| existing.counter = existing.counter.max(counter))
@@ -800,6 +858,11 @@ impl AworsetBlocklist {
                 removal_lsn: removal_lsn.unwrap_or(0),
                 created_at_epochs,
             });
+        // F-023: keep the removal proof alongside the tombstone for relays.
+        if let Some(attestation) = &delta.attestation {
+            self.tomb_attest
+                .insert(key, (delta.removed_by, attestation.clone()));
+        }
         // ponytail: avoid let-chains; drop the DashMap guard before remove.
         if self
             .entries
@@ -1054,7 +1117,12 @@ mod tests {
                 (i & 0xff) as u8,
             ]);
             let ban = mesh.record_ban(ip, 60_000_000, 1);
-            assert!(mesh.merge_unblock_delta(&ClusterUnblockDelta { ip, dot: ban.dot }));
+            assert!(mesh.merge_unblock_delta(&ClusterUnblockDelta {
+                ip,
+                dot: ban.dot,
+                removed_by: 0,
+                attestation: None,
+            }));
             if i == 0 {
                 tombstoned_ip = Some(ip);
             }
@@ -1078,7 +1146,12 @@ mod tests {
         let first = source.record_ban(ip, 60_000, 1);
         let concurrent = peer.record_ban(ip, 60_000, 2);
         assert!(source.merge_delta(&concurrent));
-        let tombstone = ClusterUnblockDelta { ip, dot: first.dot };
+        let tombstone = ClusterUnblockDelta {
+            ip,
+            dot: first.dot,
+            removed_by: 0,
+            attestation: None,
+        };
         assert!(source.merge_unblock_delta(&tombstone));
         assert!(source.is_blocked(&ip, now_ms()));
 
@@ -1221,10 +1294,16 @@ mod tests {
             created_at_ms: now,
             expires_at_ms: now.saturating_add(60_000),
             tier: 1,
+            attestation: None,
         };
         assert!(!mesh.merge_delta(&block));
 
-        let unblock = ClusterUnblockDelta { ip, dot: block.dot };
+        let unblock = ClusterUnblockDelta {
+            ip,
+            dot: block.dot,
+            removed_by: 0,
+            attestation: None,
+        };
         assert!(!mesh.merge_unblock_delta(&unblock));
     }
 
@@ -1300,6 +1379,7 @@ mod tests {
             created_at_ms: 1_000,
             expires_at_ms,
             tier,
+            attestation: None,
         };
         let a = mk(2_000, 1);
         let b = mk(9_999, 2); // same identity, divergent expiry + tier
@@ -1395,7 +1475,12 @@ mod tests {
         let mesh = Arc::new(AworsetBlocklist::new(1));
         let ip = IpAddr::from([198, 51, 100, 40]);
         let ban = mesh.record_ban(ip, 60_000, 1);
-        let unblock = ClusterUnblockDelta { ip, dot: ban.dot };
+        let unblock = ClusterUnblockDelta {
+            ip,
+            dot: ban.dot,
+            removed_by: 0,
+            attestation: None,
+        };
 
         // Main thread holds the mutation lock; the worker must block on it.
         let lock = mesh.mutation_lock.lock().unwrap();
@@ -1702,6 +1787,7 @@ mod tests {
             created_at_ms: 0,
             expires_at_ms: u64::MAX,
             tier: 0,
+            attestation: None,
         });
         mesh.peer_acknowledged(2, 100);
         mesh.merge_unblock_delta(&ClusterUnblockDelta {
@@ -1711,6 +1797,8 @@ mod tests {
                 incarnation,
                 counter: 2,
             },
+            removed_by: 0,
+            attestation: None,
         });
 
         let restarted = AworsetBlocklist::new(7);
@@ -2453,7 +2541,12 @@ mod gc_lsn_tests {
         mesh.set_expected_peers([2]);
         let ip: IpAddr = "198.51.100.9".parse().unwrap();
         let ban = mesh.record_ban(ip, 60_000, 1);
-        let unblock = ClusterUnblockDelta { ip, dot: ban.dot };
+        let unblock = ClusterUnblockDelta {
+            ip,
+            dot: ban.dot,
+            removed_by: 0,
+            attestation: None,
+        };
         mesh.merge_unblock_delta_at(&unblock, 200);
         // Peer 2 acked an epoch but only up to LSN 10; removal is at 200.
         mesh.peer_acknowledged(2, 10);
@@ -2489,6 +2582,8 @@ mod gc_lsn_tests {
                 incarnation: inc,
                 counter: 1,
             },
+            removed_by: 0,
+            attestation: None,
         };
         assert!(!mesh.merge_unblock_delta(&new_unblock));
         // Monotonic update to an existing tombstone still admitted.
@@ -2500,6 +2595,8 @@ mod gc_lsn_tests {
                 incarnation: inc,
                 counter: 2,
             },
+            removed_by: 0,
+            attestation: None,
         };
         assert!(mesh.merge_unblock_delta(&upd));
     }

@@ -31,12 +31,18 @@ pub(crate) enum PendingMeshMutation {
         created_at_ms: u64,
         expires_at_ms: Option<u64>,
         tier: u8,
+        /// F-023: origin author attestation, journaled so WAL replication
+        /// can prove authorship downstream.
+        attestation: Option<String>,
     },
     Unblock {
         ip: std::net::IpAddr,
         node_id: u32,
         incarnation: uuid::Uuid,
         counter: u64,
+        /// F-023: the node that performed the removal.
+        removed_by: u32,
+        attestation: Option<String>,
     },
 }
 
@@ -56,6 +62,7 @@ impl PendingMeshMutation {
                 created_at_ms,
                 expires_at_ms,
                 tier,
+                attestation,
             } => WalEntry::MeshMutation {
                 schema_version: 1,
                 origin_node_id: *node_id,
@@ -66,7 +73,8 @@ impl PendingMeshMutation {
                 created_at_ms: *created_at_ms,
                 expires_at_ms: *expires_at_ms,
                 tier: *tier,
-                signature: None,
+                removed_by: 0,
+                signature: attestation.clone(),
                 ts_ns,
             },
             Self::Unblock {
@@ -74,6 +82,8 @@ impl PendingMeshMutation {
                 node_id,
                 incarnation,
                 counter,
+                removed_by,
+                attestation,
             } => WalEntry::MeshMutation {
                 schema_version: 1,
                 origin_node_id: *node_id,
@@ -84,7 +94,8 @@ impl PendingMeshMutation {
                 created_at_ms: ts_ns / 1_000_000,
                 expires_at_ms: None,
                 tier: 0,
-                signature: None,
+                removed_by: *removed_by,
+                signature: attestation.clone(),
                 ts_ns,
             },
         }
@@ -741,6 +752,7 @@ impl EnforcementService {
                         created_at_ms: pending_ban_delta.created_at_ms,
                         expires_at_ms: Some(pending_ban_delta.expires_at_ms),
                         tier: pending_ban_delta.tier,
+                        attestation: pending_ban_delta.attestation.clone(),
                     };
                     // append_mesh_wal appends AND syncs before returning.
                     wal_lsn = self.append_mesh_wal(&mesh_mutation)?;
@@ -788,6 +800,8 @@ impl EnforcementService {
                             node_id: delta.dot.node_id,
                             incarnation: delta.dot.incarnation,
                             counter: delta.dot.counter,
+                            removed_by: delta.removed_by,
+                            attestation: delta.attestation.clone(),
                         })
                         .collect();
                     if mutations.is_empty() {
@@ -846,6 +860,7 @@ impl EnforcementService {
                     created_at_ms,
                     expires_at_ms,
                     tier,
+                    attestation,
                 } => {
                     let merge_success =
                         mesh.merge_delta(&ramshield_mesh::aworset::ClusterBlockDelta {
@@ -858,6 +873,7 @@ impl EnforcementService {
                             created_at_ms: *created_at_ms,
                             expires_at_ms: expires_at_ms.unwrap_or(u64::MAX),
                             tier: *tier,
+                            attestation: attestation.clone(),
                         });
                     if !merge_success {
                         return Ok(EnforceResult {
@@ -875,6 +891,8 @@ impl EnforcementService {
                     node_id,
                     incarnation,
                     counter,
+                    removed_by,
+                    attestation,
                 } => {
                     let merge_success =
                         mesh.merge_unblock_delta(&ramshield_mesh::aworset::ClusterUnblockDelta {
@@ -884,6 +902,8 @@ impl EnforcementService {
                                 incarnation: *incarnation,
                                 counter: *counter,
                             },
+                            removed_by: *removed_by,
+                            attestation: attestation.clone(),
                         });
                     if !merge_success {
                         return Ok(EnforceResult {

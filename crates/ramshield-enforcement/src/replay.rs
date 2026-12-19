@@ -386,6 +386,8 @@ fn replay_mesh_state(
                 created_at_ms,
                 expires_at_ms,
                 tier,
+                removed_by,
+                signature,
                 ..
             } => vec![ramshield_storage::wal::MeshMutationEvent {
                 schema_version,
@@ -397,6 +399,8 @@ fn replay_mesh_state(
                 created_at_ms,
                 expires_at_ms,
                 tier,
+                removed_by,
+                signature,
             }],
             WalEntry::MeshUnblockBatch {
                 schema_version,
@@ -415,6 +419,8 @@ fn replay_mesh_state(
                     created_at_ms: 0,
                     expires_at_ms: None,
                     tier: 0,
+                    removed_by: 0,
+                    signature: None,
                 })
                 .collect(),
             _ => continue,
@@ -430,6 +436,8 @@ fn replay_mesh_state(
                 created_at_ms,
                 expires_at_ms,
                 tier,
+                removed_by: _,
+                signature: _,
             } = event;
             if schema_version != 1 || origin_node_id == 0 || origin_counter == 0 {
                 anyhow::bail!(
@@ -615,6 +623,7 @@ mod mesh_wal_replay_tests {
             created_at_ms: 1_800_000_000_000,
             expires_at_ms: None,
             tier: 2,
+            removed_by: 0,
             signature: None,
             ts_ns: 1_800_000_000_000_000_000,
         }

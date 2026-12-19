@@ -79,6 +79,14 @@ pub struct ReplicatedMeshMutation {
     pub created_at_ms: u64,
     pub expires_at_ms: Option<u64>,
     pub tier: u8,
+    /// F-023: the node that performed an Unblock removal (the block dot's
+    /// origin is origin_node_id). Legacy records read as 0.
+    #[serde(default)]
+    pub removed_by: u32,
+    /// F-023: the origin/removal author's detached attestation. Unattested
+    /// foreign-origin mutations are rejected on the wire (fail closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -925,6 +933,132 @@ impl MeshHandle {
 
     /// Reserve one reader slot for `ip`. Excess connections are dropped
     /// before they can hold a global reader permit or start a task.
+    /// F-023: verify that every operation in a message is either authored by
+    /// the authenticated envelope sender or carries a valid author attestation.
+    /// See `deltas_attested` for the per-delta rules; WalBatch mutations are
+    /// checked per mutation keyed by origin / removed_by.
+    fn origins_attested(&self, sender_node_id: u32, message: &MeshMessage) -> bool {
+        match message {
+            MeshMessage::Block(d) => {
+                self.deltas_attested(sender_node_id, std::slice::from_ref(d), &[])
+            }
+            MeshMessage::Unblock(d) => {
+                self.deltas_attested(sender_node_id, &[], std::slice::from_ref(d))
+            }
+            MeshMessage::Sync { blocks, unblocks } => {
+                self.deltas_attested(sender_node_id, blocks, unblocks)
+            }
+            MeshMessage::WalBatch { mutations, .. } => {
+                let mutation_ok = |m: &ReplicatedMeshMutation| -> bool {
+                    let Ok(incarnation) = uuid::Uuid::parse_str(&m.origin_incarnation) else {
+                        return false;
+                    };
+                    let dot = crate::aworset::ClusterDot {
+                        node_id: m.origin_node_id,
+                        incarnation,
+                        counter: m.origin_counter,
+                    };
+                    match m.action {
+                        MeshMutationKind::Block => {
+                            if m.origin_node_id == sender_node_id {
+                                return true;
+                            }
+                            let Some(vk) = self.vk_of(m.origin_node_id) else {
+                                return false;
+                            };
+                            let delta = ClusterBlockDelta {
+                                ip: m.ip,
+                                dot,
+                                created_at_ms: m.created_at_ms,
+                                expires_at_ms: m.expires_at_ms.unwrap_or(u64::MAX),
+                                tier: m.tier,
+                                attestation: m.attestation.clone(),
+                            };
+                            crate::attest::verify_block(
+                                &vk,
+                                &delta,
+                                delta.attestation.as_deref().unwrap_or_default(),
+                            )
+                        }
+                        MeshMutationKind::Unblock => {
+                            if m.removed_by == sender_node_id {
+                                return true;
+                            }
+                            let Some(vk) = self.vk_of(m.removed_by) else {
+                                return false;
+                            };
+                            let delta = ClusterUnblockDelta {
+                                ip: m.ip,
+                                dot,
+                                removed_by: m.removed_by,
+                                attestation: m.attestation.clone(),
+                            };
+                            crate::attest::verify_unblock(
+                                &vk,
+                                m.removed_by,
+                                &delta,
+                                delta.attestation.as_deref().unwrap_or_default(),
+                            )
+                        }
+                    }
+                };
+                mutations.iter().all(mutation_ok)
+            }
+        }
+    }
+
+    /// F-023: verifying key for a node id — this node's own key or a
+    /// configured peer's; `None` for any unknown node (cannot attest).
+    fn vk_of(&self, id: u32) -> Option<VerifyingKey> {
+        if id == self.node_id {
+            Some(self.signing.verifying_key())
+        } else {
+            self.trusted_keys.get(&id).cloned()
+        }
+    }
+
+    /// F-023: every foreign-origin delta must carry its author's attestation;
+    /// sender-authored deltas are authenticated by the envelope.
+    fn deltas_attested(
+        &self,
+        sender_node_id: u32,
+        blocks: &[ClusterBlockDelta],
+        unblocks: &[ClusterUnblockDelta],
+    ) -> bool {
+        let block_ok = |delta: &ClusterBlockDelta| -> bool {
+            if delta.dot.node_id == sender_node_id {
+                return true;
+            }
+            let Some(vk) = self.vk_of(delta.dot.node_id) else {
+                return false;
+            };
+            crate::attest::verify_block(
+                &vk,
+                delta,
+                delta.attestation.as_deref().unwrap_or_default(),
+            )
+        };
+        let unblock_ok = |delta: &ClusterUnblockDelta| -> bool {
+            // F-023: an Unblock is authored by its REMOVER. If the remover is
+            // the envelope sender, the frame signature binds it. Any other
+            // claimed remover (a relayed third-party removal, or the attacker
+            // claiming THIS node removed) must carry that remover's attestation.
+            if delta.removed_by == sender_node_id {
+                return true;
+            }
+            let Some(vk) = self.vk_of(delta.removed_by) else {
+                return false;
+            };
+            crate::attest::verify_unblock(
+                &vk,
+                delta.removed_by,
+                delta,
+                delta.attestation.as_deref().unwrap_or_default(),
+            )
+        };
+        blocks.iter().all(block_ok) && unblocks.iter().all(unblock_ok)
+    }
+
     fn try_reserve_reader(&self, ip: IpAddr) -> bool {
         let mut ips = self.reader_ips.lock().unwrap_or_else(|e| e.into_inner());
         // Fold IPv4-mapped IPv6 into its v4 address so a dual-stack peer
@@ -1856,18 +1990,25 @@ impl MeshHandle {
             );
             return;
         }
-        if !direct_origin_matches(&env.body, env.node_id) {
+        // F-023: a configured peer must not be able to relay an operation
+        // claiming a different author's dot. Every FOREIGN-origin operation
+        // carries the author's Ed25519 attestation, verified against the
+        // author's configured key; operations authored by the envelope sender
+        // are authenticated by the frame signature itself.
+        let attested = match &env.body {
+            WireMessage::Standard(m) => self.origins_attested(env.node_id, m),
+            WireMessage::Recovery(RecoveryWireMessage::Frame {
+                blocks, unblocks, ..
+            }) => self.deltas_attested(env.node_id, blocks, unblocks),
+            _ => true,
+        };
+        if !attested {
             warn!(
                 node_id = env.node_id,
-                "mesh CRDT operation origin does not match the authenticated envelope sender"
+                "mesh frame rejected: foreign-origin operation unattested or unverified"
             );
             return;
         }
-        // F-023: a configured peer must not be able to relay an operation
-        // claiming a different author's dot. `direct_origin_matches` binds
-        // single-operation messages; WAL batches are already bound by
-        // source_node_id above, and Sync/recovery snapshots legitimately hold
-        // multiple origins (their provenance is the digest/proof).
         if !valid_wire_message(&env.body, now_ms()) {
             warn!(
                 node_id = env.node_id,
@@ -2427,19 +2568,6 @@ fn valid_wire_message(message: &WireMessage, now_ms: u64) -> bool {
     }
 }
 
-/// F-023: single-operation messages carry exactly one authoring dot; it must
-/// be the authenticated envelope sender, or a relay can forge another node's
-/// operation. Multi-origin snapshots (`Sync`, recovery) are intentionally
-/// exempt — their provenance is the digest/proof, not the transport sender.
-fn direct_origin_matches(body: &WireMessage, sender_node_id: u32) -> bool {
-    match body {
-        WireMessage::Standard(MeshMessage::Block(d)) => d.dot.node_id == sender_node_id,
-        WireMessage::Standard(MeshMessage::Unblock(d)) => d.dot.node_id == sender_node_id,
-        // WalBatch binds source_node_id to the envelope before we get here.
-        _ => true,
-    }
-}
-
 fn valid_message(message: &MeshMessage, now_ms: u64) -> bool {
     let latest_creation = now_ms.saturating_add(MAX_CLOCK_SKEW_MS);
     let valid_block = |d: &ClusterBlockDelta| {
@@ -2586,7 +2714,7 @@ fn canonical_snapshot_digest(snapshot: &AworsetSnapshot) -> std::io::Result<Stri
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     let encoded = serde_json::to_vec(&canonical).map_err(std::io::Error::other)?;
     let mut digest = Sha256::new();
-    digest.update(b"ramshield/mesh-recovery-snapshot/v1\0");
+    digest.update(b"ramshield/mesh-recovery-snapshot/v2\0");
     digest.update((encoded.len() as u64).to_be_bytes());
     digest.update(encoded);
     Ok(hex::encode(digest.finalize()))
@@ -2917,6 +3045,7 @@ mod frame_tests {
                 created_at_ms: 1_700_000_000_000,
                 expires_at_ms: u64::MAX,
                 tier: 1,
+                attestation: None,
             }],
             unblocks: vec![ClusterUnblockDelta {
                 ip: std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 2)),
@@ -2925,6 +3054,8 @@ mod frame_tests {
                     incarnation: uuid::Uuid::from_u128(0x5678),
                     counter: 3,
                 },
+                removed_by: 0,
+                attestation: None,
             }],
             ..Default::default()
         };
@@ -2940,11 +3071,12 @@ mod frame_tests {
         let digest2 = super::canonical_snapshot_digest(&canonical2).expect("digest 2");
         assert_eq!(digest, digest2, "digest must be deterministic");
         assert_eq!(digest.len(), 64, "sha256 hex length");
-        // Pinned vector: computed on 972368af-lineage code. If this fails, a
-        // serializer or digest change shifted the wire contract — do NOT
-        // update the constant without a migration note for pinned cursors.
+        // Pinned vector: recomputed for F-023 (removed_by field added to
+        // ClusterUnblockDelta; digest domain bumped to ...-snapshot/v2).
+        // If this fails, a serializer or digest change shifted the wire
+        // contract — do NOT update the constant without a migration note.
         assert_eq!(
-            digest, "a0677d5391b43b1a8c2e35dce5ccb0fa16dd0df46a0c3a431ab157d09ade5583",
+            digest, "eb54b6a430aa5195f90a38c744ae247b5e4c07c1625eca29b1688d30e4df2851",
             "golden digest vector drifted"
         );
     }
@@ -2954,10 +3086,9 @@ mod frame_tests {
         MAX_READERS_PER_IP, MAX_SYNC_FRAME_ENTRIES, MeshHandle, MeshMessage, MeshMutationKind,
         MeshPeer, PeerSendOutcome, ReceivedMeshMessage, ReceivedRecovery, RecoveryAssembly,
         RecoveryProof, RecoveryWireMessage, ReplicatedMeshMutation, TombstoneAck, WireMessage,
-        canonical_tombstone_acks, chunk_sync, direct_origin_matches, frame_transcript, kind_tag,
-        next_nonce, now_ms, push_frame_bytes, read_bounded_frame, read_bounded_frame_with_timeout,
-        sign, valid_message, valid_tombstone_acks, validate_bind_args, verify, with_timeout,
-        write_ack_with_timeout,
+        canonical_tombstone_acks, chunk_sync, frame_transcript, kind_tag, next_nonce, now_ms,
+        push_frame_bytes, read_bounded_frame, read_bounded_frame_with_timeout, sign, valid_message,
+        valid_tombstone_acks, validate_bind_args, verify, with_timeout, write_ack_with_timeout,
     };
     use crate::aworset::{
         AworsetBlocklist, ClusterBlockDelta, ClusterDot, ClusterUnblockDelta, PeerEpoch,
@@ -2996,6 +3127,10 @@ mod frame_tests {
         for _ in 0..8 {
             let addrs = reserve_ports(2).await;
             let (addr_a, addr_b) = (addrs[0], addrs[1]);
+            // F-023: attested states — the blocklists sign their ops with the
+            // same Ed25519 seeds the transport uses.
+            state_a.set_signing_seed(node_keys(TAG_A).0.try_into().expect("seed"));
+            state_b.set_signing_seed(node_keys(TAG_B).0.try_into().expect("seed"));
             let a = MeshHandle::bind(
                 1,
                 state_a.clone(),
@@ -3338,6 +3473,8 @@ mod frame_tests {
                     created_at_ms: now_ms(),
                     expires_at_ms: None,
                     tier: 2,
+                    removed_by: 0,
+                    attestation: None,
                 }],
             };
             let sender = {
@@ -3608,6 +3745,7 @@ mod frame_tests {
             created_at_ms: u64::MAX,
             expires_at_ms: u64::MAX,
             tier: 1,
+            attestation: None,
         };
         assert!(!valid_message(&MeshMessage::Block(delta), 1_000));
     }
@@ -3626,10 +3764,16 @@ mod frame_tests {
             created_at_ms: now,
             expires_at_ms: now.saturating_add(60_000),
             tier: 1,
+            attestation: None,
         };
         assert!(!valid_message(&MeshMessage::Block(block.clone()), now));
         assert!(!valid_message(
-            &MeshMessage::Unblock(ClusterUnblockDelta { ip, dot: block.dot }),
+            &MeshMessage::Unblock(ClusterUnblockDelta {
+                ip,
+                dot: block.dot,
+                removed_by: 0,
+                attestation: None,
+            }),
             now
         ));
     }
@@ -3647,6 +3791,7 @@ mod frame_tests {
                 created_at_ms: 0,
                 expires_at_ms: u64::MAX,
                 tier: 1,
+                attestation: None,
             })
             .collect();
         assert!(!valid_message(
@@ -3671,6 +3816,7 @@ mod frame_tests {
                 created_at_ms: u64::MAX,
                 expires_at_ms: u64::MAX,
                 tier: 3,
+                attestation: None,
             })
             .collect();
         let unblocks: Vec<_> = (300..570u128)
@@ -3681,6 +3827,8 @@ mod frame_tests {
                     incarnation: uuid::Uuid::new_v4(),
                     counter: ip as u64,
                 },
+                removed_by: 0,
+                attestation: None,
             })
             .collect();
 
@@ -3700,41 +3848,6 @@ mod frame_tests {
         assert_eq!(unblock_count, 270);
     }
 
-    /// F-023: a single-operation message authored by node 7 must not be
-    /// accepted from authenticated sender 8 (relay forging origin).
-    /// Mutation: return `true` unconditionally and the first assertion fails.
-    #[test]
-    fn direct_origin_must_match_authenticated_sender() {
-        let block = ClusterBlockDelta {
-            ip: IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 9)),
-            dot: ClusterDot {
-                node_id: 7,
-                incarnation: uuid::Uuid::new_v4(),
-                counter: 1,
-            },
-            created_at_ms: 1,
-            expires_at_ms: u64::MAX,
-            tier: 1,
-        };
-        let body = WireMessage::Standard(MeshMessage::Block(block.clone()));
-        assert!(
-            !direct_origin_matches(&body, 8),
-            "relayed origin must be rejected"
-        );
-        assert!(direct_origin_matches(&body, 7), "own operation accepted");
-        let unblock = WireMessage::Standard(MeshMessage::Unblock(ClusterUnblockDelta {
-            ip: block.ip,
-            dot: block.dot,
-        }));
-        assert!(!direct_origin_matches(&unblock, 8));
-        // Multi-origin snapshots are exempt: Sync from any sender is fine.
-        let sync = WireMessage::Standard(MeshMessage::Sync {
-            blocks: vec![block],
-            unblocks: Vec::new(),
-        });
-        assert!(direct_origin_matches(&sync, 8));
-    }
-
     #[test]
     fn maximum_sync_chunk_fits_authenticated_wire_frame() {
         let blocks: Vec<_> = (0..MAX_SYNC_FRAME_ENTRIES)
@@ -3748,6 +3861,7 @@ mod frame_tests {
                 created_at_ms: u64::MAX,
                 expires_at_ms: u64::MAX,
                 tier: u8::MAX,
+                attestation: None,
             })
             .collect();
         let message = MeshMessage::Sync {
@@ -3884,6 +3998,10 @@ mod frame_tests {
         runtime.block_on(async {
             let sender_state = Arc::new(AworsetBlocklist::new(1));
             let receiver_state = Arc::new(AworsetBlocklist::new(2));
+            // F-023: seed BEFORE creating ops so the unblock tombstone is
+            // attested by its remover (bind_pair seeds idempotently later).
+            sender_state.set_signing_seed(node_keys(TAG_A).0.try_into().expect("seed"));
+            receiver_state.set_signing_seed(node_keys(TAG_B).0.try_into().expect("seed"));
             let ip = IpAddr::V6(Ipv6Addr::from(0xfeedbeefu128));
             sender_state.record_ban(ip, 60_000, 2);
             // F-037: an unblock creates tombstone metadata and a peer
@@ -4174,10 +4292,13 @@ mod frame_tests {
             created_at_ms: 1_000,
             expires_at_ms: u64::MAX,
             tier: 1,
+            attestation: None,
         };
         let unblock = ClusterUnblockDelta {
             ip: IpAddr::V6(Ipv6Addr::from(1u128)),
             dot,
+            removed_by: 0,
+            attestation: None,
         };
         let mut with_metadata = AworsetSnapshot {
             blocks: vec![block.clone()],
@@ -4696,6 +4817,7 @@ mod recovery_cap_tests {
                 created_at_ms: 0,
                 expires_at_ms: u64::MAX,
                 tier: 0,
+                attestation: None,
             })
             .collect();
         let per_snapshot = snapshot_bytes(&snapshot);
@@ -4806,6 +4928,7 @@ mod f55_security_tests {
             created_at_ms,
             expires_at_ms: created_at_ms + 60_000,
             tier: 1,
+            attestation: None,
         }
     }
 
@@ -4912,6 +5035,84 @@ mod f55_security_tests {
                 c.drain().await.len(),
                 1,
                 "a correctly signed frame must reach the receive queue"
+            );
+            c.shutdown();
+        });
+    }
+
+    /// F-023: a relay cannot smuggle an operation authored by another node
+    /// without that author's attestation. Node A sends a Sync containing a
+    /// delta authored by node B: unattested => rejected; attested by B's key
+    /// => accepted; attested with a wrong key => rejected.
+    #[test]
+    fn foreign_origin_requires_author_attestation() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let (peer_a, peer_b, priv_a, priv_b) = peer_config();
+            let signing_b = priv_b.clone();
+            let unattested = valid_block_delta(); // authored by node 2, no attestation
+            let (c, addr) = receiver_for(vec![peer_a.clone(), peer_b.clone()]).await;
+            let envelope = signed_envelope(
+                &priv_a,
+                1,
+                3,
+                1,
+                None,
+                WireMessage::Standard(MeshMessage::Sync {
+                    blocks: vec![unattested.clone()],
+                    unblocks: Vec::new(),
+                }),
+            );
+            send_raw(addr, &envelope).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                c.drain().await.is_empty(),
+                "unattested foreign-origin delta must be rejected"
+            );
+
+            // Attested by the real author (node 2): accepted.
+            let mut attested = unattested.clone();
+            attested.attestation = Some(crate::attest::sign_block(&signing_b, &attested));
+            let envelope = signed_envelope(
+                &priv_a,
+                1,
+                3,
+                2,
+                None,
+                WireMessage::Standard(MeshMessage::Sync {
+                    blocks: vec![attested.clone()],
+                    unblocks: Vec::new(),
+                }),
+            );
+            send_raw(addr, &envelope).await;
+            assert_eq!(
+                c.drain().await.len(),
+                1,
+                "valid author attestation must be accepted"
+            );
+
+            // Attested with the SENDER's key instead of the author's: rejected.
+            let mut forged = unattested.clone();
+            forged.attestation = Some(crate::attest::sign_block(&priv_a, &forged));
+            let envelope = signed_envelope(
+                &priv_a,
+                1,
+                3,
+                3,
+                None,
+                WireMessage::Standard(MeshMessage::Sync {
+                    blocks: vec![forged],
+                    unblocks: Vec::new(),
+                }),
+            );
+            send_raw(addr, &envelope).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                c.drain().await.is_empty(),
+                "attestation under the relay's key must not vouch for the author"
             );
             c.shutdown();
         });

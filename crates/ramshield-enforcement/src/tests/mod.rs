@@ -1769,6 +1769,7 @@ async fn multi_dot_unblock_is_a_single_wal_record() {
             created_at_ms: 0,
             expires_at_ms: u64::MAX,
             tier: 0,
+            attestation: None,
         });
     }
 

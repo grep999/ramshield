@@ -95,6 +95,8 @@ fn restore_mesh_crdt_from_wal(
                 created_at_ms,
                 expires_at_ms,
                 tier,
+                removed_by,
+                signature,
                 ..
             } => vec![MeshMutationEvent {
                 schema_version,
@@ -106,6 +108,8 @@ fn restore_mesh_crdt_from_wal(
                 created_at_ms,
                 expires_at_ms,
                 tier,
+                removed_by,
+                signature,
             }],
             WalEntry::MeshUnblockBatch {
                 schema_version,
@@ -124,6 +128,8 @@ fn restore_mesh_crdt_from_wal(
                     created_at_ms: 0,
                     expires_at_ms: None,
                     tier: 0,
+                    removed_by: 0,
+                    signature: None,
                 })
                 .collect(),
             _ => continue,
@@ -139,6 +145,8 @@ fn restore_mesh_crdt_from_wal(
                 created_at_ms,
                 expires_at_ms,
                 tier,
+                removed_by,
+                signature,
             } = event;
             if schema_version != 1 || origin_node_id == 0 || origin_counter == 0 {
                 return Err(std::io::Error::other(format!(
@@ -174,10 +182,16 @@ fn restore_mesh_crdt_from_wal(
                         created_at_ms,
                         expires_at_ms: expires_at_ms.unwrap_or(u64::MAX),
                         tier,
+                        attestation: signature,
                     });
                 }
                 MeshMutationAction::Unblock => {
-                    mesh.merge_unblock_delta(&ClusterUnblockDelta { ip, dot });
+                    mesh.merge_unblock_delta(&ClusterUnblockDelta {
+                        ip,
+                        dot,
+                        removed_by,
+                        attestation: signature,
+                    });
                 }
             }
             restored += 1;
@@ -351,7 +365,20 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
     };
     #[cfg(feature = "mesh")]
     let mesh_blocklist = if cfg_snapshot.mesh.enabled {
-        Some(Arc::new(AworsetBlocklist::new(cfg_snapshot.mesh.node_id)))
+        let list = AworsetBlocklist::new(cfg_snapshot.mesh.node_id);
+        // F-023: author attestations are signed with the same Ed25519 identity
+        // the transport uses (64 hex chars = 32-byte seed).
+        let seed: [u8; 32] = hex::decode(cfg_snapshot.mesh.auth_key.trim())
+            .ok()
+            .and_then(|k| <[u8; 32]>::try_from(k).ok())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "mesh.auth_key must be 64 hex chars (Ed25519 seed) when mesh is enabled",
+                )
+            })?;
+        list.set_signing_seed(seed);
+        Some(Arc::new(list))
     } else {
         None
     };
@@ -1172,6 +1199,7 @@ mod recovery_boundary_tests {
             created_at_ms: 1000,
             expires_at_ms: None,
             tier: 0,
+            removed_by: 0,
             signature: None,
             ts_ns: 1000,
         })
@@ -1188,6 +1216,7 @@ mod recovery_boundary_tests {
             created_at_ms: 1100,
             expires_at_ms: None,
             tier: 0,
+            removed_by: 0,
             signature: None,
             ts_ns: 1100,
         })
@@ -1277,6 +1306,7 @@ mod recovery_boundary_tests {
             created_at_ms: 100,
             expires_at_ms: None,
             tier: 0,
+            removed_by: 0,
             signature: None,
             ts_ns: 100,
         })
