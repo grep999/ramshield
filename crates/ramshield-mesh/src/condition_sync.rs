@@ -3,8 +3,17 @@
 //! This module implements the per-peer scheduling policy used by the mesh
 //! transport. The transport owns one planner per configured peer and invokes
 //! `condition`, `take_due`, and `complete` around bounded snapshot/send work.
-//! The scheduler is integrated, but its convergence guarantees remain a
-//! prototype until network-fault and concurrent-pagination acceptance tests pass.
+//! Acceptance coverage (F-026, crates/ramshield-mesh/tests/):
+//! - network-fault: duplicate convergence over real TCP
+//!   (`three_node_duplicate_converges_over_real_tcp`), dropped frame + resend
+//!   (`dropped_frame_converges_after_resend_over_real_tcp`), crash-before-ACK
+//!   restart and recovery-proof gating (tests/mesh_fault_injection.rs);
+//! - concurrent pagination: `concurrent_mutation_while_paginating_snapshot_converges`.
+//! Still UNPROVEN and still a release-gate gap: prolonged partition with
+//! reconnect, peer restart mid-recovery, and simultaneous bidirectional
+//! recovery. Until those tests exist, treat mesh convergence as experimental.
+//! (F-026: "prototype" here means those named scenarios are untested, not that
+//! the scheduler is unintegrated.)
 //!
 //! The policy reduces needless full-state syncs while retaining a periodic
 //! repair ceiling. Delta delivery is still separate from convergence: a socket

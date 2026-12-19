@@ -118,6 +118,27 @@ fn merge_frame(state: &Arc<AworsetBlocklist>, frame: &ReceivedMeshMessage) {
     }
 }
 
+/// Merge raw wire messages (as returned by `wait_for_one_acked`) into a state.
+fn merge_message(state: &Arc<AworsetBlocklist>, message: &MeshMessage) {
+    match message {
+        MeshMessage::Block(delta) => {
+            state.merge_delta(delta);
+        }
+        MeshMessage::Unblock(delta) => {
+            state.merge_unblock_delta(delta);
+        }
+        MeshMessage::Sync { blocks, unblocks } => {
+            for delta in blocks {
+                state.merge_delta(delta);
+            }
+            for delta in unblocks {
+                state.merge_unblock_delta(delta);
+            }
+        }
+        MeshMessage::WalBatch { .. } => {}
+    }
+}
+
 async fn drain_and_ack(handle: &MeshHandle, state: &Arc<AworsetBlocklist>) -> usize {
     let mut count = 0;
     for frame in handle.drain_with_ack().await {
@@ -196,11 +217,13 @@ async fn three_node_duplicate_converges_over_real_tcp() {
     let report = broadcast.await.expect("broadcast task must not panic");
     assert_eq!(report.written_count(), 2);
 
-    let duplicate_sender = handles[1].clone();
+    // F-023: a peer may not relay another node's dot — the duplicate is
+    // resent by the AUTHOR (node 1) and every receiver must dedupe it.
+    let duplicate_sender = handles[0].clone();
     let duplicate_delta = delta.clone();
     let drain_one = {
-        let handle = handles[0].clone();
-        let state = states[0].clone();
+        let handle = handles[1].clone();
+        let state = states[1].clone();
         tokio::spawn(async move {
             drain_for(&handle, &state, Duration::from_millis(200)).await;
         })
@@ -353,5 +376,160 @@ async fn invalid_signature_frame_never_enters_receive_queue() {
         receiver.drain().await.is_empty(),
         "unauthenticated frame must not enter the receive queue"
     );
+    receiver.shutdown();
+}
+
+/// F-026 acceptance: a frame written while the peer is DOWN is a dropped
+/// frame — the broadcast reports the failure, and the same operation resent
+/// after the peer comes back converges over real TCP.
+#[tokio::test]
+async fn dropped_frame_converges_after_resend_over_real_tcp() {
+    let (receiver_addr, sender_addr) = free_addrs().await;
+    let sender_state = Arc::new(AworsetBlocklist::new(1));
+    let sender = MeshHandle::bind(
+        1,
+        sender_state.clone(),
+        sender_addr,
+        vec![MeshPeer::new(2, receiver_addr, node_keys(NODE_TAGS[1]).1)],
+        node_keys(NODE_TAGS[0]).0,
+    )
+    .await
+    .expect("bind sender");
+
+    let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 121));
+    let delta = sender_state.record_ban(ip, 60_000, 2);
+
+    // Receiver not listening yet: the write is dropped (reported, not hidden).
+    let lost = sender.broadcast(MeshMessage::Block(delta.clone())).await;
+    assert_eq!(
+        lost.written_count(),
+        0,
+        "delivery to a down peer must be reported as not written: {lost:?}"
+    );
+
+    // Bring the receiver up and resend the same operation.
+    let receiver_state = Arc::new(AworsetBlocklist::new(2));
+    let receiver = MeshHandle::bind(
+        2,
+        receiver_state.clone(),
+        receiver_addr,
+        vec![MeshPeer::new(1, sender_addr, node_keys(NODE_TAGS[0]).1)],
+        node_keys(NODE_TAGS[1]).0,
+    )
+    .await
+    .expect("bind receiver");
+
+    let broadcast = {
+        let sender = sender.clone();
+        let delta = delta.clone();
+        tokio::spawn(async move { sender.broadcast(MeshMessage::Block(delta)).await })
+    };
+    let received = wait_for_one_acked(&receiver).await;
+    let report = broadcast.await.expect("broadcast task must not panic");
+    assert_eq!(report.written_count(), 1);
+    for frame in &received {
+        merge_message(&receiver_state, frame);
+    }
+    assert!(receiver_state.is_blocked(&ip, now_ms()));
+    sender.shutdown();
+    receiver.shutdown();
+}
+
+/// F-026 acceptance: a mutation occurring WHILE a snapshot is paginated must
+/// converge — pages carry the pre-existing state, and the live broadcast
+/// carries the concurrent mutation, in either arrival order.
+#[tokio::test]
+async fn concurrent_mutation_while_paginating_snapshot_converges() {
+    let (receiver_addr, sender_addr) = free_addrs().await;
+    let sender_state = Arc::new(AworsetBlocklist::new(1));
+    let receiver_state = Arc::new(AworsetBlocklist::new(2));
+    let receiver = MeshHandle::bind(
+        2,
+        receiver_state.clone(),
+        receiver_addr,
+        vec![MeshPeer::new(1, sender_addr, node_keys(NODE_TAGS[0]).1)],
+        node_keys(NODE_TAGS[1]).0,
+    )
+    .await
+    .expect("bind receiver");
+    let sender = MeshHandle::bind(
+        1,
+        sender_state.clone(),
+        sender_addr,
+        vec![MeshPeer::new(2, receiver_addr, node_keys(NODE_TAGS[1]).1)],
+        node_keys(NODE_TAGS[0]).0,
+    )
+    .await
+    .expect("bind sender");
+
+    let mut ips = Vec::new();
+    for octet in 1..=5u8 {
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 130 + octet));
+        sender_state.record_ban(ip, 60_000, 2);
+        ips.push(ip);
+    }
+    let snapshot_blocks: Vec<_> = sender_state.export_snapshot().blocks.into_iter().collect();
+    assert_eq!(snapshot_blocks.len(), 5);
+    let page1 = snapshot_blocks[..2].to_vec();
+    let page2 = snapshot_blocks[2..].to_vec();
+
+    let deliver = |sender: &MeshHandle,
+                   receiver: &MeshHandle,
+                   receiver_state: &Arc<AworsetBlocklist>,
+                   message: MeshMessage| {
+        let sender = sender.clone();
+        let receiver = receiver.clone();
+        let receiver_state = receiver_state.clone();
+        async move {
+            let task = tokio::spawn(async move { sender.broadcast(message).await });
+            let frames = wait_for_one_acked(&receiver).await;
+            let report = task.await.expect("broadcast task must not panic");
+            assert_eq!(report.written_count(), 1, "{report:?}");
+            for frame in &frames {
+                merge_message(&receiver_state, frame);
+            }
+        }
+    };
+
+    // Page 1 of the snapshot.
+    deliver(
+        &sender,
+        &receiver,
+        &receiver_state,
+        MeshMessage::Sync {
+            blocks: page1,
+            unblocks: Vec::new(),
+        },
+    )
+    .await;
+    // Concurrent mutation lands between page 1 and page 2.
+    let concurrent = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 199));
+    let live_delta = sender_state.record_ban(concurrent, 60_000, 2);
+    deliver(
+        &sender,
+        &receiver,
+        &receiver_state,
+        MeshMessage::Block(live_delta),
+    )
+    .await;
+    // Page 2 completes the snapshot.
+    deliver(
+        &sender,
+        &receiver,
+        &receiver_state,
+        MeshMessage::Sync {
+            blocks: page2,
+            unblocks: Vec::new(),
+        },
+    )
+    .await;
+
+    for ip in ips.iter().chain(std::iter::once(&concurrent)) {
+        assert!(
+            receiver_state.is_blocked(ip, now_ms()),
+            "converged state must include {ip}"
+        );
+    }
+    sender.shutdown();
     receiver.shutdown();
 }
