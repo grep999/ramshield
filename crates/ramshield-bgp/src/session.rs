@@ -40,6 +40,15 @@ pub struct BgpSession {
     write_timeout: Duration,
     /// Optional HMAC key for peer authentication
     hmac_key: Option<Vec<u8>>,
+    /// F-027: receive bytes survive a cancelled `read_message()`. The session
+    /// loop polls the read inside `select!`; a keepalive tick or shutdown can
+    /// drop that future mid-PDU, and Tokio `read_exact` consumed bytes are lost
+    /// when the future is cancelled. `read_buf` into this owned buffer is
+    /// cancellation-safe: bytes appended by a completed poll stay here.
+    rx_buf: Vec<u8>,
+    /// Total bytes of the frame being assembled (header + body + optional
+    /// HMAC tag), fixed once the 19-byte header is complete.
+    rx_need: Option<usize>,
     /// Whether the peer advertised MP-BGP SAFI 133 (RFC 4760 §5).
     peer_flowspec: bool,
 }
@@ -62,6 +71,8 @@ impl BgpSession {
             write_timeout: WRITE_TIMEOUT,
             hmac_key: None,
             peer_flowspec: false,
+            rx_buf: Vec::with_capacity(4096),
+            rx_need: None,
         }
     }
 
@@ -112,6 +123,10 @@ impl BgpSession {
             .map_err(|_| BgpError::Session("connect timeout".into()))?
             .map_err(BgpError::Io)?;
         stream.set_nodelay(true).map_err(BgpError::Io)?;
+        // F-027: a new connection starts a new byte stream; never parse
+        // leftovers from a dead peer's partially read PDU.
+        self.rx_buf.clear();
+        self.rx_need = None;
         self.stream = Some(stream);
         self.connected = true;
         Ok(())
@@ -356,48 +371,64 @@ impl BgpSession {
         };
         // Remaining time against `deadline`; `None` means unbounded.
         let remaining = || remaining_until(deadline);
-        // F-32: one bounded (≤4096) buffer per PDU, off the packet hot path.
-        let mut raw_buf = Vec::with_capacity(4096);
-        let mut header_buf = [0u8; 19];
-        let stream = self
-            .stream
+        // F-027: cancellation-safe incremental reader. Bytes live in
+        // self.rx_buf; read_buf() only appends on a completed poll, so a
+        // future dropped mid-PDU (keepalive tick / shutdown wins the select!)
+        // loses nothing and the next call resumes exactly where it left off.
+        let has_hmac = self.hmac_key.is_some();
+        let Self {
+            stream,
+            rx_buf,
+            rx_need,
+            hmac_key,
+            ..
+        } = self;
+        let stream = stream
             .as_mut()
             .ok_or(BgpError::Session("not connected".into()))?;
-        read_exact_bounded(stream, &mut header_buf, remaining()).await?;
-        raw_buf.extend_from_slice(&header_buf);
-
-        // Header verified in isolation; the full PDU must now be present.
-        let hdr = crate::messages::BgpHeader::verify(&header_buf)?;
-
-        let body_len = hdr.length as usize - 19;
-        if body_len > 0 {
-            let mut body = vec![0u8; body_len];
-            read_exact_bounded(stream, &mut body, remaining()).await?;
-            raw_buf.extend_from_slice(&body);
+        loop {
+            if rx_need.is_none() && rx_buf.len() >= 19 {
+                // Header verified in isolation; the full PDU must be present.
+                let hdr = crate::messages::BgpHeader::verify(&rx_buf[..19])?;
+                let total = hdr.length as usize + if has_hmac { 32 } else { 0 };
+                *rx_need = Some(total);
+            }
+            let want = rx_need.unwrap_or(19);
+            if rx_buf.len() >= want {
+                break;
+            }
+            rx_buf.reserve(want - rx_buf.len());
+            let n = match remaining() {
+                Some(dur) => tokio::time::timeout(dur, stream.read_buf(rx_buf))
+                    .await
+                    .map_err(|_| BgpError::Session("read timeout".into()))?
+                    .map_err(BgpError::Io)?,
+                None => stream.read_buf(rx_buf).await.map_err(BgpError::Io)?,
+            };
+            if n == 0 {
+                return Err(BgpError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "peer closed the connection",
+                )));
+            }
         }
-        // Reject a truncated PDU: every byte the header announced must be
-        // present before HMAC verification (RFC 4271 §6).
-        if raw_buf.len() != hdr.length as usize {
-            return Err(BgpError::TooShort {
-                expected: hdr.length as usize,
-                got: raw_buf.len(),
-            });
+        let need = rx_need.ok_or(BgpError::Session("frame header incomplete".into()))?;
+        let hdr = crate::messages::BgpHeader::verify(&rx_buf[..19])?;
+        let msg_len = hdr.length as usize;
+        // Every byte the header announced is present; the HMAC tag covers
+        // exactly the message bytes that follow it.
+        if let Some(key) = hmac_key.as_ref() {
+            crate::verify_hmac(&rx_buf[..msg_len], key, &rx_buf[msg_len..need])?;
         }
-
-        if let Some(key) = self.hmac_key.as_ref() {
-            let mut tag = [0u8; 32];
-            read_exact_bounded(stream, &mut tag, remaining()).await?;
-            crate::verify_hmac(&raw_buf, key, &tag)?;
-        }
-
-        crate::messages::BgpMessage::from_parts(
-            hdr,
-            if body_len > 0 {
-                Some(raw_buf[19..].to_vec())
-            } else {
-                None
-            },
-        )
+        let body = if msg_len > 19 {
+            Some(rx_buf[19..msg_len].to_vec())
+        } else {
+            None
+        };
+        let msg = crate::messages::BgpMessage::from_parts(hdr, body)?;
+        rx_buf.drain(..need);
+        *rx_need = None;
+        Ok(msg)
     }
 
     /// Validate a received OPEN message against configured peer identity.
@@ -782,28 +813,6 @@ fn remaining_at(
     deadline.map(|d| d.saturating_duration_since(now))
 }
 
-/// RS-AUD-019: read exactly `buf`, bounded only when a timeout is supplied.
-/// A negotiated hold time of zero means the hold timer is disabled, so the
-/// read must be unbounded (the session loop's `select!` keeps it cancellable).
-async fn read_exact_bounded<S: tokio::io::AsyncRead + Unpin>(
-    stream: &mut S,
-    buf: &mut [u8],
-    timeout_dur: Option<Duration>,
-) -> Result<()> {
-    match timeout_dur {
-        Some(d) => tokio::time::timeout(d, stream.read_exact(buf))
-            .await
-            .map_err(|_| BgpError::Session("read timeout".into()))?
-            .map_err(BgpError::Io)
-            .map(|_| ()),
-        None => stream
-            .read_exact(buf)
-            .await
-            .map_err(BgpError::Io)
-            .map(|_| ()),
-    }
-}
-
 #[cfg(test)]
 mod read_timeout_tests {
     use super::*;
@@ -837,17 +846,39 @@ mod read_timeout_tests {
         );
     }
 
+    /// F-027: the session loop's `select!` cancels `read_message()` whenever
+    /// the keepalive ticker or shutdown wins. Bytes consumed before the
+    /// cancellation must survive — `read_exact` discarded them, so the next
+    /// read started at the wrong offset and the session desynced.
+    /// Mutation: read into a local buffer again and the second read errors.
     #[tokio::test]
-    async fn unbounded_read_completes_and_bounded_read_times_out() {
+    async fn partial_pdu_survives_cancelled_read() {
         use tokio::io::AsyncWriteExt;
-        let (mut client, mut server) = tokio::io::duplex(64);
-        let mut buf = [0u8; 4];
-        server.write_all(&[1, 2, 3, 4]).await.unwrap();
-        read_exact_bounded(&mut client, &mut buf, None)
+        use tokio::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        let (server_side, _) = listener.accept().await.unwrap();
+        let mut session = BgpSession::new(65000, 65001, "127.0.0.1".parse().unwrap(), addr.port());
+        session.stream = Some(server_side);
+
+        // KEEPALIVE: 16 x 0xFF, length 19, type 4.
+        let mut pdu = vec![0xFFu8; 16];
+        pdu.extend_from_slice(&19u16.to_be_bytes());
+        pdu.push(4);
+        // Half a header, then cancel the read by timing it out.
+        peer.write_all(&pdu[..10]).await.unwrap();
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(30), session.read_message()).await;
+        assert!(cancelled.is_err(), "read must still be pending mid-header");
+
+        // Remaining header bytes arrive AFTER the cancellation; the resume
+        // must complete the same PDU instead of desyncing.
+        peer.write_all(&pdu[10..]).await.unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(1), session.read_message())
             .await
-            .unwrap();
-        assert_eq!(buf, [1, 2, 3, 4]);
-        let r = read_exact_bounded(&mut client, &mut buf, Some(Duration::from_millis(20))).await;
-        assert!(r.is_err(), "bounded read with no data must time out");
+            .expect("resumed read must not hang or desync")
+            .expect("complete KEEPALIVE parses");
+        assert!(matches!(msg, crate::messages::BgpMessage::Keepalive));
     }
 }

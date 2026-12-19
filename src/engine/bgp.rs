@@ -200,6 +200,9 @@ async fn session_loop(
         // (RFC 4271 §4.2/§6.2) instead of substituting a 90 s read timeout.
         // Only `read_message` borrows the session inside the select; the handlers
         // touch no session state, so the mutable borrows never overlap.
+        // F-027: the ticker/shutdown arm CAN cancel `read_message` mid-PDU —
+        // safe since the reader keeps its bytes in `BgpSession::rx_buf`
+        // (incremental `read_buf`, not `read_exact`).
         let mut stop = false;
         tokio::select! {
             biased;
