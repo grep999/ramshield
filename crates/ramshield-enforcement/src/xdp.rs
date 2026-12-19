@@ -287,13 +287,14 @@ pub(crate) struct ReconcilePlan {
     pub missing: Vec<BlocklistKey>,
 }
 
-/// Reconcile fits the blocklist map only when the expected set fits it and,
-/// at exactly capacity, no expected key is missing (every missing key would
-/// force an LRU eviction of a live block and churn forever). A full map with
-/// nothing missing reconciles cleanly: the plan deletes stale keys and
-/// inserts nothing.
-fn reconcile_capacity_shortfall(expected: usize, missing: usize, capacity: usize) -> bool {
-    expected > capacity || (expected == capacity && missing > 0)
+/// Reconcile can fit the blocklist map whenever the expected set fits it at
+/// all: the plan DELETES stale keys before it inserts missing ones, so a full
+/// map with S stale slots frees exactly the S slots its missing keys need
+/// (`missing <= stale` whenever `expected <= capacity`). Only an expected set
+/// larger than the map is unreconcilable — it would force LRU eviction of
+/// live blocks and churn forever.
+fn reconcile_capacity_shortfall(expected: usize, capacity: usize) -> bool {
+    expected > capacity
 }
 
 /// Enumerate the map once and compute the reconcile plan.
@@ -878,11 +879,10 @@ impl XdpApplier for AyaXdpApplier {
                     &expected,
                 )
                 .map_err(MapError::from)?;
-                // Exactly-full is valid when every expected key is already
-                // resident (the plan is empty: no insert, no LRU eviction).
-                // Only a missing key at full capacity forces an eviction of a
-                // live block — refuse that instead of churning forever.
-                if reconcile_capacity_shortfall(expected.len(), plan.missing.len(), capacity) {
+                // Exactly-full is fine: stale deletions (executed before the
+                // inserts below) free the slots the missing keys need. Only an
+                // expected set larger than the map cannot fit.
+                if reconcile_capacity_shortfall(expected.len(), capacity) {
                     return Err(MapError::from(std::io::Error::other(format!(
                         "{name} capacity exceeded: {} blocked IPs, {} missing at {capacity} map slots — kernel projection incomplete",
                         expected.len(),
@@ -1380,31 +1380,24 @@ mod tests {
         );
     }
 
-    /// F-002: reconcile must accept a blocklist the kernel map holds EXACTLY
-    /// full when every expected key is already resident (no insert, no LRU
-    /// eviction), and refuse only a missing key at that size.
-    ///
-    /// The old guard was `expected.len() >= capacity`: it rejected the
-    /// already-resident full map and returned "capacity exceeded" when the
-    /// capacity was not in fact exceeded. Mutation: flip the helper back to
-    /// `expected >= capacity` and the first assertion fails.
+    /// F-002 (+ review): stale keys are DELETED before missing inserts, so a
+    /// full map has room for exactly the stale slots it is missing; the guard
+    /// must refuse only an expected set that exceeds capacity.
+    /// Mutation: reinstate `expected == capacity && missing > 0` (or the older
+    /// `expected >= capacity`) and the equal-capacity assertion fails.
     #[test]
-    fn reconcile_capacity_shortfall_allows_exact_full_resident_map() {
+    fn reconcile_capacity_shortfall_only_rejects_oversized_expectation() {
         assert!(
-            !reconcile_capacity_shortfall(4, 0, 4),
-            "exact-capacity map with nothing missing must reconcile"
+            !reconcile_capacity_shortfall(4, 4),
+            "exact-capacity expectation reconciles: stale deletes free the missing slots"
         );
         assert!(
-            reconcile_capacity_shortfall(4, 1, 4),
-            "a missing key at exact capacity would evict a live block"
+            !reconcile_capacity_shortfall(3, 4),
+            "below capacity always fits"
         );
         assert!(
-            reconcile_capacity_shortfall(5, 0, 4),
+            reconcile_capacity_shortfall(5, 4),
             "an expected set larger than the map can never fit"
-        );
-        assert!(
-            !reconcile_capacity_shortfall(3, 1, 4),
-            "a missing key below capacity inserts without eviction"
         );
     }
 

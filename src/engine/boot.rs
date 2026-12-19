@@ -816,12 +816,18 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
             "native ingest start failed: {e}"
         )));
     }
-    if cfg_snapshot.synproxy.enabled
-        && let Err(e) =
+    if cfg_snapshot.synproxy.enabled {
+        if let Err(e) =
             crate::engine::synproxy::install(&cfg_snapshot.synproxy, &cfg_snapshot.xdp.interface)
-    {
-        engine.shutdown.store(true, Ordering::Release);
-        return Err(std::io::Error::other(format!("synproxy setup failed: {e}")));
+        {
+            engine.shutdown.store(true, Ordering::Release);
+            return Err(std::io::Error::other(format!("synproxy setup failed: {e}")));
+        }
+    } else if let Err(e) = crate::engine::synproxy::uninstall() {
+        // F-024: a table left behind by an ungraceful exit from an earlier
+        // (enabled) run must not outlive a config that disables SYNPROXY.
+        // uninstall() only deletes RamShield's own `ramshield_synproxy` table.
+        tracing::warn!(error = %e, "stale synproxy table removal failed; old rules may still filter traffic");
     }
     let detection_started = detection
         .clone()

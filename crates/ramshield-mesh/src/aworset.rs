@@ -381,9 +381,16 @@ impl AworsetBlocklist {
         // update to an existing (ip, node, incarnation) key does not grow the
         // snapshot, so it must be admitted at capacity (record_ban() uses this
         // path too).
-        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_RECOVERY_ENTRIES {
+        // F-028: a NEW entry grows the combined entries+tombstones snapshot
+        // even when a tombstone already exists for the same key (the
+        // tombstone stays as the causal high-water mark), so the combined
+        // count is the gate — not entries.len() alone.
+        if !self.entries.contains_key(&key)
+            && self.entries.len() + self.tombstones.len() >= MAX_RECOVERY_ENTRIES
+        {
             tracing::warn!(
                 entries = self.entries.len(),
+                tombstones = self.tombstones.len(),
                 max_entries = MAX_RECOVERY_ENTRIES,
                 "mesh blocklist at recovery capacity; refusing new dot"
             );
@@ -1026,6 +1033,41 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64
+    }
+
+    /// F-028: re-blocking a tombstoned key with a higher counter grows the
+    /// combined entries+tombstones snapshot, so it must pass the combined
+    /// recovery-capacity gate.
+    /// Mutation: gate entries.len() alone (skipping the combined check when a
+    /// tombstone exists for the key) and the re-block is wrongly admitted.
+    #[test]
+    fn tombstoned_key_reblock_cannot_exceed_combined_recovery_capacity() {
+        let mesh = AworsetBlocklist::new(7);
+        let mut tombstoned_ip = None;
+        // Fill MAX-1 tombstones (one live entry at MAX combined would block the
+        // next unblock, so the last entry stays live below).
+        for i in 0..(MAX_RECOVERY_ENTRIES - 1) {
+            let ip = IpAddr::from([
+                10,
+                ((i >> 16) & 0xff) as u8,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8,
+            ]);
+            let ban = mesh.record_ban(ip, 60_000_000, 1);
+            assert!(mesh.merge_unblock_delta(&ClusterUnblockDelta { ip, dot: ban.dot }));
+            if i == 0 {
+                tombstoned_ip = Some(ip);
+            }
+        }
+        // One live entry brings the combined count to exactly MAX.
+        let live = IpAddr::from([192, 0, 2, 1]);
+        assert!(mesh.merge_delta(&mesh.prepare_ban(live, 60_000_000, 1)));
+        let ip = tombstoned_ip.expect("first ip tombstoned");
+        let reblock = mesh.prepare_ban(ip, 60_000_000, 2);
+        assert!(
+            !mesh.merge_delta(&reblock),
+            "a re-block of a tombstoned key must not push the combined snapshot past capacity"
+        );
     }
 
     #[test]

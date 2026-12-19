@@ -939,12 +939,16 @@ impl MeshHandle {
 
     fn release_reader(&self, ip: IpAddr) {
         let mut ips = self.reader_ips.lock().unwrap_or_else(|e| e.into_inner());
+        // F-021: canonicalize like try_reserve_reader does. Releasing the raw
+        // IPv4-mapped IPv6 address missed the canonical bucket and leaked the
+        // reservation forever.
+        let ip = ramshield_types::canonical_ip(ip);
         let empty = match ips.get_mut(&ip) {
-            Some(count) => {
+            Some(count) if *count > 0 => {
                 *count -= 1;
                 *count == 0
             }
-            None => false,
+            Some(_) | None => false,
         };
         if empty {
             ips.remove(&ip);
@@ -1567,12 +1571,15 @@ impl MeshHandle {
             file.sync_all()?;
         }
         std::fs::rename(&tmp, path)?;
-        // ponytail: nested if reads clearer than a tuple-let here.
-        #[allow(clippy::collapsible_if)]
+        // F-022: the directory fsync is what makes the rename crash-durable;
+        // swallowing its failure broke the documented contract (errors
+        // propagate so the caller refuses a durable ACK).
+        Self::sync_parent_dir(path)
+    }
+
+    fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
-            if let Ok(handle) = std::fs::File::open(dir) {
-                let _ = handle.sync_all();
-            }
+            std::fs::File::open(dir)?.sync_all()?;
         }
         Ok(())
     }
@@ -1693,20 +1700,26 @@ impl MeshHandle {
         // from this peer, so replayed or reordered ACKs cannot satisfy a new
         // request even if some other binding were ever weakened.
         {
-            let mut seen = self
-                .ack_seq_seen
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            Self::enforce_ack_sequence(&mut seen, peer_node_id, ack.seq)?;
-            // Write-through the ACK gate together with the receive slots (one
-            // file, one fsync) so a restart cannot wind the ACK gate back.
+            // F-007: one lock order everywhere — recv_seq THEN ack_seq_seen,
+            // the same nesting the incoming-frame path takes. With persistence
+            // on, BOTH guards are held across enforce + persist so the
+            // durable (recv, ack) pair is atomic: releasing recv_seq before
+            // persisting let a concurrent ingest's newer snapshot be
+            // overwritten by this path's older one (replay-window wind-back).
             if let Some(path) = &self.seq_state_path {
-                let updated = seen.clone();
-                let recv = self
+                let seqs = self
                     .recv_seq
                     .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone();
+                    .unwrap_or_else(|error| error.into_inner());
+                let mut seen = self
+                    .ack_seq_seen
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                Self::enforce_ack_sequence(&mut seen, peer_node_id, ack.seq)?;
+                // Write-through the ACK gate together with the receive slots
+                // (one file, one fsync) so a restart cannot wind it back.
+                let updated = seen.clone();
+                let recv = seqs.clone();
                 if let Err(error) = Self::persist_seq_state(path, &recv, &updated) {
                     warn!(
                         path = %path.display(),
@@ -1714,6 +1727,12 @@ impl MeshHandle {
                         "mesh ACK-gate persist failed; primary replay binding remains the echoed nonce"
                     );
                 }
+            } else {
+                let mut seen = self
+                    .ack_seq_seen
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                Self::enforce_ack_sequence(&mut seen, peer_node_id, ack.seq)?;
             }
         }
         if !ack.accepted {
@@ -4251,6 +4270,72 @@ mod frame_tests {
             assert!(h.try_reserve_reader(ip), "released slot is reusable");
             h.shutdown();
         });
+    }
+
+    /// F-021: release must canonicalize the same way reservation does, or a
+    /// dual-stack peer leaks its per-IP slot forever.
+    /// Mutation: drop the `canonical_ip` in release_reader and the slot
+    /// bucket survives the release -> assertion fails.
+    #[test]
+    fn reader_release_matches_canonical_reservation_key() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let mut bound = None;
+            for _ in 0..8 {
+                let candidate = reserve_ports(1).await.remove(0);
+                match MeshHandle::bind(
+                    1,
+                    Arc::new(AworsetBlocklist::new(1)),
+                    candidate,
+                    Vec::new(),
+                    node_keys(TAG_A).0,
+                )
+                .await
+                {
+                    Ok(handle) => {
+                        bound = Some(handle);
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+                    Err(error) => panic!("bind: {error}"),
+                }
+            }
+            let h = bound.expect("bind mesh handle");
+            let v4: IpAddr = "127.0.0.1".parse().expect("v4 ip");
+            let mapped: IpAddr = "::ffff:7f00:1".parse().expect("mapped v6 ip");
+            assert!(
+                h.try_reserve_reader(v4),
+                "reservation uses the canonical v4 bucket"
+            );
+            h.release_reader(mapped);
+            assert!(
+                h.reader_ips
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty(),
+                "release via the IPv4-mapped form must clear the reservation"
+            );
+            h.shutdown();
+        });
+    }
+
+    /// F-022: an unopenable parent directory must surface as an error — the
+    /// directory fsync is what makes the rename crash-durable.
+    /// Mutation: ignore open/sync errors again and expect_err fails.
+    #[test]
+    fn sync_parent_dir_surfaces_unopenable_directory() {
+        let err = MeshHandle::sync_parent_dir(std::path::Path::new(
+            "/nonexistent-ramshield-dir-xyz/state.json",
+        ))
+        .expect_err("an unopenable parent directory must be an error");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        let tmp = std::env::temp_dir().join(format!("ramshield-sync-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("temp dir");
+        MeshHandle::sync_parent_dir(&tmp.join("state.json")).expect("real dir syncs");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -782,6 +782,18 @@ impl Discovery {
         );
         let bytes = serde_json::to_vec(&state)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        // F-016: never publish a file the loader will refuse (single shared
+        // budget, checked before the atomic rename).
+        if bytes.len() as u64 > MAX_PERSISTED_STATE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "discovery state {} bytes exceeds the {} byte persist limit",
+                    bytes.len(),
+                    MAX_PERSISTED_STATE_BYTES
+                ),
+            ));
+        }
         let mut tmp = self.path.clone();
         let ext = self
             .path
