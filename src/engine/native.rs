@@ -1099,7 +1099,14 @@ fn process_packet(
     // sampled". A single uniform counter let ordinary flood traffic consume
     // the whole budget and starve SYN observations — the wrong failure mode.
     // Ordinary traffic now stops at max_eps - max_eps/4; SYN uses the rest.
-    let syn_reserve = max_eps / 4;
+    // F-011 (review): max_eps < 4 rounds the reserve to zero and ordinary
+    // traffic could take the whole budget again — always reserve at least one
+    // slot for SYN when the budget is positive.
+    let syn_reserve = if max_eps == 0 {
+        0
+    } else {
+        (max_eps / 4).max(1)
+    };
     let admit_cap = if syn {
         max_eps
     } else {
@@ -2406,6 +2413,48 @@ mod tests {
         assert_eq!(rx.len(), 8, "the reserved SYN share is still admitted");
         send(&syn);
         assert_eq!(rx.len(), 8, "the overall cap still holds at max_eps");
+    }
+
+    /// F-011 (review): small budgets must not round the SYN share to zero.
+    /// max_eps = 2 -> reserve 1, so one ordinary packet is admitted, the
+    /// second is dropped, and a SYN still gets through.
+    /// Mutation: restore `max_eps / 4` and the SYN admission fails.
+    #[test]
+    fn syn_reserve_never_rounds_to_zero_for_small_budgets() {
+        let metrics = Metrics::new();
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let budget = Arc::new(AtomicU64::new(0));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let epoch_base = std::time::Instant::now();
+        let emissions = AtomicU64::new(0);
+        let mut ordinary = sample_frame();
+        ordinary[14 + 33] = 0x10; // ACK only: not SYN
+        let syn = sample_frame();
+        let send = |frame: &[u8]| {
+            process_packet(
+                0,
+                frame,
+                frame.len() as u64,
+                2,
+                &[],
+                &tx,
+                &budget,
+                &epoch,
+                epoch_base,
+                &metrics,
+                &emissions,
+            );
+        };
+        send(&ordinary);
+        assert_eq!(rx.len(), 1, "ordinary uses the single unreserved slot");
+        send(&ordinary);
+        assert_eq!(rx.len(), 1, "second ordinary packet is dropped");
+        send(&syn);
+        assert_eq!(
+            rx.len(),
+            2,
+            "the reserved SYN slot is admitted at max_eps=2"
+        );
     }
 
     /// The success path must not move either counter: a delivered event is

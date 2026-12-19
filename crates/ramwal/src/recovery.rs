@@ -23,13 +23,20 @@ pub(crate) struct SegmentReport {
 /// is permitted to produce; memory is bounded by retention, not by this count.
 const MAX_RECOVERY_RECORDS: usize = 25_000_000;
 
-/// F-005: aggregate decoded-payload memory budget for one recovery scan.
-/// The record-count ceiling alone let `retention_max_bytes = 0` (unlimited)
-/// retain an unbounded number of payloads; this caps the aggregate so a
-/// restart either completes or fails closed — never OOMs mid-incident.
-/// ponytail: a hard byte budget, not streaming; stream records to the
+/// F-005: aggregate recovery MEMORY budget for one scan — payload bytes PLUS
+/// the per-record struct/index overhead accounted at admission. The count
+/// ceiling alone let `retention_max_bytes = 0` (unlimited) retain unbounded
+/// memory; this caps it so a restart either completes or fails closed.
+/// ponytail: linear estimate (size_of::<RecoveredRecord>() per entry + payload
+/// capacity), not allocator-exact, not streaming; stream records to the
 /// consumer if recovery memory ever becomes the real constraint.
-const MAX_RECOVERY_DECODED_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_RECOVERY_MEMORY_BYTES: usize = 1024 * 1024 * 1024;
+
+/// F-005: what one retained record is charged against the budget: the struct
+/// itself (LSN + Vec header) plus the payload allocation.
+fn record_budget_cost(payload_len: usize) -> Option<usize> {
+    std::mem::size_of::<RecoveredRecord>().checked_add(payload_len)
+}
 
 /// Outcome of a full recovery scan — what happened, not where to write.
 pub struct RecoveryReport {
@@ -221,16 +228,15 @@ pub(crate) fn scan_segment<R: Read + Seek>(
                 "WAL recovery exceeds {MAX_RECOVERY_RECORDS} records — failing closed to avoid silent truncation"
             )));
         }
-        // F-005: fail closed on the aggregate decoded-memory budget before
-        // the payload is retained, not after the segment is appended.
-        let new_total =
-            decoded_bytes
-                .checked_add(decoded.len())
-                .ok_or(Error::RecoveryBudgetExceeded {
-                    records: out.len(),
-                    bytes: *decoded_bytes,
-                })?;
-        if new_total > MAX_RECOVERY_DECODED_BYTES {
+        // F-005 (review): account the RecoveredRecord struct overhead as
+        // well as the payload bytes, before the payload is retained.
+        let new_total = record_budget_cost(decoded.len())
+            .and_then(|cost| decoded_bytes.checked_add(cost))
+            .ok_or(Error::RecoveryBudgetExceeded {
+                records: out.len(),
+                bytes: *decoded_bytes,
+            })?;
+        if new_total > MAX_RECOVERY_MEMORY_BYTES {
             return Err(Error::RecoveryBudgetExceeded {
                 records: out.len(),
                 bytes: new_total,
@@ -665,12 +671,13 @@ mod tests {
         }
     }
 
-    /// F-005: the aggregate decoded-memory budget fails closed BEFORE the
+    /// F-005: the aggregate recovery-MEMORY budget (struct overhead + payload)
+    /// fails closed BEFORE the
     /// payload is retained. Presetting the running total at the budget makes
     /// the very first record exceed it — the scan must error, not push.
     /// Mutation: drop the budget check and this returns Ok with one record.
     #[test]
-    fn aggregate_decoded_budget_fails_closed_before_retaining() {
+    fn aggregate_memory_budget_fails_closed_across_segments() {
         let path = tmp_path("budget");
         {
             let mut f = std::fs::File::create(&path).unwrap();
@@ -685,8 +692,10 @@ mod tests {
         let mut f = std::fs::File::open(&path).unwrap();
         let mut prev = None;
         let mut out = Vec::new();
-        let mut decoded = MAX_RECOVERY_DECODED_BYTES;
-        let res = scan_segment(&mut f, 1, &mut prev, &mut out, &mut decoded);
+        // Preset at the budget: the very first record (struct overhead +
+        // payload) exceeds it and nothing is retained.
+        let mut used = MAX_RECOVERY_MEMORY_BYTES;
+        let res = scan_segment(&mut f, 1, &mut prev, &mut out, &mut used);
         assert!(
             matches!(res, Err(Error::RecoveryBudgetExceeded { .. })),
             "aggregate budget overrun must fail closed, got {res:?}"
@@ -694,6 +703,27 @@ mod tests {
         assert!(
             out.is_empty(),
             "the over-budget payload must not be retained"
+        );
+
+        // F-005 review: the counter accumulates ACROSS segments. Start one
+        // record below the budget: segment A fills it exactly, segment B
+        // (second scan sharing the counter) must fail closed.
+        let mut out = Vec::new();
+        let mut prev = None;
+        let cost = record_budget_cost(5).expect("record cost");
+        let mut used = MAX_RECOVERY_MEMORY_BYTES - cost;
+        let mut f = std::fs::File::open(&path).unwrap();
+        scan_segment(&mut f, 1, &mut prev, &mut out, &mut used).expect("exactly-fits record");
+        assert_eq!(out.len(), 1);
+        assert_eq!(used, MAX_RECOVERY_MEMORY_BYTES);
+        let mut f = std::fs::File::open(&path).unwrap();
+        // Fresh LSN cursor: this fixture reuses the same bytes for "segment 2";
+        // only the shared budget counter is under test here.
+        prev = None;
+        let res = scan_segment(&mut f, 2, &mut prev, &mut out, &mut used);
+        assert!(
+            matches!(res, Err(Error::RecoveryBudgetExceeded { .. })),
+            "budget crossing across segments must fail closed, got {res:?}"
         );
         let _ = std::fs::remove_file(&path);
     }

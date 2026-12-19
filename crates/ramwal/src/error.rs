@@ -279,7 +279,7 @@ impl fmt::Display for Error {
             Self::RecoveryBudgetExceeded { records, bytes } => {
                 write!(
                     f,
-                    "recovery budget exceeded: {records} records, {bytes} decoded bytes — reduce retention_max_bytes or checkpoint"
+                    "recovery memory budget exceeded: {records} records, {bytes} budgeted bytes — reduce retention_max_bytes or checkpoint"
                 )
             }
 

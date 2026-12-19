@@ -912,6 +912,15 @@ impl EnforcementService {
                     // reconcile/replay owns projection repair — instead of
                     // telling the caller the durable command had no effect.
                     if Self::post_durable_storage_error(&e) {
+                        // F-013 (review): the repair path must be observable
+                        // from the daemon log, not only from the IPC response.
+                        tracing::warn!(
+                            ip = %cmd.ip,
+                            decision_id = %cmd.decision_id,
+                            wal_lsn = ?wal_lsn,
+                            error = %e,
+                            "block committed to WAL but store projection failed; reconcile/replay will repair"
+                        );
                         let result = EnforceResult {
                             decision_id: cmd.decision_id,
                             committed: true,

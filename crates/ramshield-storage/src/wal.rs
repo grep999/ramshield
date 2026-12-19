@@ -157,7 +157,7 @@ fn map_error(error: RamWalError) -> RsError {
         RamWalError::InvalidConfiguration(msg) => RsError::Io(std::io::Error::other(msg)),
         RamWalError::RecoveryBudgetExceeded { records, bytes } => {
             RsError::Io(std::io::Error::other(format!(
-                "WAL recovery budget exceeded: {records} records, {bytes} decoded bytes"
+                "WAL recovery memory budget exceeded: {records} records, {bytes} budgeted bytes"
             )))
         }
         RamWalError::LsnExhausted => RsError::Io(std::io::Error::other("LSN sequence exhausted")),

@@ -360,7 +360,16 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
                 Err(_) => (false, false),
             }
         }
-        17 => (false, true),
+        17 => {
+            // F-009 (review): the declared payload must cover the UDP header —
+            // total_len == ihl means there is no UDP header, and absent
+            // header bytes must not be charged to the UDP budget.
+            // Non-initial fragments never reach this arm.
+            if !fits(l3_off + ihl, 8) {
+                return (false, false);
+            }
+            (false, true)
+        }
         _ => (false, false),
     }
 }
