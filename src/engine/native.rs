@@ -2196,6 +2196,23 @@ mod tests {
         assert!(!parsed.4, "not an overlay identity");
     }
 
+    /// F-010 (review): IPv6 plain UDP with a malformed UDP length is still
+    /// classified (proto 17) — the length bound belongs to the tunnel arms.
+    #[test]
+    fn plain_udp_v6_with_bad_length_is_still_detected() {
+        let mut pkt = v6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        pkt[6] = 17;
+        pkt[4..6].copy_from_slice(&8u16.to_be_bytes()); // payload = one UDP header
+        pkt.extend_from_slice(&1234u16.to_be_bytes()); // sport
+        pkt.extend_from_slice(&443u16.to_be_bytes()); // dport: not a tunnel
+        pkt.extend_from_slice(&0u16.to_be_bytes()); // udp_len: malformed
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        let frame = eth(0x86dd, &pkt);
+        let parsed = parse_l3(&frame).expect("plain IPv6 UDP must not vanish");
+        assert_eq!(parsed.1, 17);
+        assert!(!parsed.4);
+    }
+
     /// A synthetic Ethernet+IPv4+TCP frame the native producer accepts.
     fn sample_frame() -> Vec<u8> {
         let mut ip = vec![0u8; 40];

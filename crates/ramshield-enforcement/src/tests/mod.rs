@@ -2162,3 +2162,102 @@ async fn crdt_merge_failure_reports_committed_true() {
         result.wal_lsn.unwrap_or(0)
     );
 }
+
+/// F-013 (review): queue lifecycle tests for the pending block-projection
+/// retry path: commit on retry, deadline preservation, expired skip, and
+/// the CIDR-vs-IP unblock domain split.
+mod pending_projection_tests {
+    use super::*;
+
+    fn ip() -> IpAddr {
+        "203.0.113.77".parse().unwrap()
+    }
+
+    fn pending(ttl_seconds: u64, deadline: Option<Instant>) -> PendingBlockProjection {
+        let mut cmd = block_cmd(ip(), ttl_seconds);
+        cmd.ttl_seconds = ttl_seconds;
+        PendingBlockProjection { cmd, deadline }
+    }
+
+    /// Retry commits a queued block into the Store, clears the queue and
+    /// marks the XDP projection stale so reconcile re-arms the kernel.
+    #[test]
+    fn pending_repair_commits_and_marks_projection_stale() {
+        let mut s = svc(Box::new(RecordingApplier::new()));
+        // mark_xdp_projection_stale only latches when the projection is active.
+        s.metrics
+            .xdp_projection_active
+            .store(true, Ordering::Release);
+        s.metrics.xdp_projection_stale.store(0, Ordering::Relaxed);
+        s.pending_block_projection
+            .push(pending(60, Some(Instant::now() + Duration::from_secs(60))));
+        s.retry_pending_block_projection();
+        assert!(
+            s.pending_block_projection.is_empty(),
+            "queue drained on success"
+        );
+        assert!(
+            s.blocked_ips.contains(&ip()),
+            "block projected into the service set"
+        );
+        assert!(
+            s.metrics.xdp_projection_stale.load(Ordering::Relaxed) != 0,
+            "XDP reconcile must be signalled to re-arm the kernel"
+        );
+    }
+
+    /// The repair uses the REMAINING time to the original deadline, never a
+    /// fresh full TTL.
+    /// Mutation: apply the old `cmd.ttl_seconds` unchanged and bucket lands
+    /// ~60s out instead of ~2s.
+    #[test]
+    fn pending_repair_preserves_original_deadline() {
+        let mut s = svc(Box::new(RecordingApplier::new()));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        s.pending_block_projection.push(pending(60, Some(deadline)));
+        s.retry_pending_block_projection();
+        let (bucket, _) = s.expirations.get(&ip()).expect("expiry scheduled");
+        let now_elapsed = s.epoch.elapsed().as_secs();
+        assert!(
+            *bucket <= now_elapsed + 4,
+            "repaired block must expire near the ORIGINAL deadline, bucket={bucket} now={now_elapsed}"
+        );
+    }
+
+    /// An already-expired pending block is dropped, never resurrected.
+    #[test]
+    fn expired_pending_block_is_not_resurrected() {
+        let mut s = svc(Box::new(RecordingApplier::new()));
+        s.pending_block_projection
+            .push(pending(60, Some(Instant::now() - Duration::from_secs(1))));
+        s.retry_pending_block_projection();
+        assert!(s.pending_block_projection.is_empty());
+        assert!(
+            !s.blocked_ips.contains(&ip()),
+            "expired block must not be re-applied"
+        );
+    }
+
+    /// CIDR unblock must NOT cancel an explicit-IP pending repair sharing
+    /// cmd.ip; an explicit-IP unblock of the same address MUST.
+    #[tokio::test]
+    async fn cidr_unblock_does_not_cancel_explicit_ip_pending_repair() {
+        let mut s = svc(Box::new(RecordingApplier::new()));
+        s.pending_block_projection
+            .push(pending(60, Some(Instant::now() + Duration::from_secs(60))));
+        let mut cidr_unblock = unblock_cmd(ip());
+        cidr_unblock.cidr = Some("203.0.113.0/24".parse().unwrap());
+        s.enforce(cidr_unblock).await.expect("cidr unblock");
+        assert!(
+            !s.pending_block_projection.is_empty(),
+            "a CIDR unblock is a different domain and must not drain the IP repair queue"
+        );
+        s.enforce(unblock_cmd(ip()))
+            .await
+            .expect("explicit unblock");
+        assert!(
+            s.pending_block_projection.is_empty(),
+            "explicit-IP unblock must cancel the pending repair"
+        );
+    }
+}

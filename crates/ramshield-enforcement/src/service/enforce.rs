@@ -923,10 +923,28 @@ impl EnforcementService {
                         );
                         // F-013 (review): queue the command so the tick loop
                         // retries the Store projection instead of waiting for
-                        // a restart replay. Bounded; overflow stays WAL-only.
+                        // a restart replay. The ORIGINAL expiry is captured now
+                        // so a late repair cannot extend the block's TTL.
                         const PENDING_PROJECTION_CAP: usize = 4096;
                         if self.pending_block_projection.len() < PENDING_PROJECTION_CAP {
-                            self.pending_block_projection.push(cmd.clone());
+                            let deadline = if cmd.ttl_seconds > 0 {
+                                Some(Instant::now() + Duration::from_secs(cmd.ttl_seconds))
+                            } else {
+                                None
+                            };
+                            self.pending_block_projection.push(PendingBlockProjection {
+                                cmd: cmd.clone(),
+                                deadline,
+                            });
+                        } else {
+                            // Observable overflow: the block is WAL-durable but
+                            // has NO live repair until restart replay.
+                            tracing::error!(
+                                ip = %cmd.ip,
+                                decision_id = %cmd.decision_id,
+                                cap = PENDING_PROJECTION_CAP,
+                                "pending block-projection queue FULL; this durable block has no live repair until WAL replay"
+                            );
                         }
                         let result = EnforceResult {
                             decision_id: cmd.decision_id,
@@ -973,9 +991,13 @@ impl EnforcementService {
                 Ok(result)
             }
             EnforceAction::Unblock => {
-                // F-013 (review): an operator unblock must not be resurrected
-                // by a queued projection retry for the same IP.
-                self.pending_block_projection.retain(|c| c.ip != cmd.ip);
+                // F-013 (review): an explicit-IP operator unblock must not be
+                // resurrected by a queued projection retry for the same IP.
+                // A CIDR unblock is a DIFFERENT detention domain and must not
+                // cancel an explicit-IP repair that merely shares cmd.ip.
+                if cmd.cidr.is_none() {
+                    self.pending_block_projection.retain(|p| p.cmd.ip != cmd.ip);
+                }
                 // Domain split: a CIDR unblock is a prefix release and MUST NOT
                 // clear IpRecord/blocked_ips/drops/IP-TTL/mesh state for
                 // cmd.ip. Only the explicit-IP path touches IP state.
@@ -1116,17 +1138,28 @@ impl EnforcementService {
         }
         let pending = std::mem::take(&mut self.pending_block_projection);
         let now_ns = ramshield_types::unix_now_ns();
-        for cmd in pending {
-            match self.commit_block_state(&cmd, now_ns) {
+        let now = Instant::now();
+        for mut item in pending {
+            // F-013 (review): preserve the ORIGINAL deadline. A repair never
+            // extends a block's TTL, and an already-expired block is not
+            // resurrected into the Store/XDP.
+            if let Some(deadline) = item.deadline {
+                if deadline <= now {
+                    continue;
+                }
+                item.cmd.ttl_seconds = deadline.saturating_duration_since(now).as_secs().max(1);
+            }
+            match self.commit_block_state(&item.cmd, now_ns) {
                 Ok(()) => {
                     tracing::warn!(
-                        ip = %cmd.ip,
-                        decision_id = %cmd.decision_id,
+                        ip = %item.cmd.ip,
+                        decision_id = %item.cmd.decision_id,
+                        remaining_ttl_secs = item.cmd.ttl_seconds,
                         "queued block projection repaired; XDP reconcile will re-arm"
                     );
                     self.metrics.mark_xdp_projection_stale();
                 }
-                Err(_) => self.pending_block_projection.push(cmd),
+                Err(_) => self.pending_block_projection.push(item),
             }
         }
     }

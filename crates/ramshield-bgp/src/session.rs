@@ -863,6 +863,41 @@ mod read_timeout_tests {
         );
     }
 
+    /// F-027 (review): a malformed header must NOT poison the persistent
+    /// rx_buf — the next read must parse a fresh valid frame instead of
+    /// re-verifying the same bad bytes forever.
+    /// Mutation: keep the bad 19 bytes on verify error and the second read
+    /// errors again (or blocks on a buffer that never clears).
+    #[tokio::test]
+    async fn malformed_header_does_not_poison_rx_buf() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        let (server_side, _) = listener.accept().await.unwrap();
+        let mut session = BgpSession::new(65000, 65001, "127.0.0.1".parse().unwrap(), addr.port());
+        session.stream = Some(server_side);
+
+        // 19 garbage bytes: bad marker => BgpHeader::verify fails.
+        peer.write_all(&[0x00u8; 19]).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), session.read_message())
+            .await
+            .expect("must not hang");
+        assert!(first.is_err(), "malformed header must be rejected");
+
+        // A fresh valid KEEPALIVE after the failure must parse cleanly.
+        let mut pdu = vec![0xFFu8; 16];
+        pdu.extend_from_slice(&19u16.to_be_bytes());
+        pdu.push(4);
+        peer.write_all(&pdu).await.unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(1), session.read_message())
+            .await
+            .expect("resumed read must not hang")
+            .expect("fresh frame parses after a rejected header");
+        assert!(matches!(msg, crate::messages::BgpMessage::Keepalive));
+    }
+
     /// F-027: the session loop's `select!` cancels `read_message()` whenever
     /// the keepalive ticker or shutdown wins. Bytes consumed before the
     /// cancellation must survive — `read_exact` discarded them, so the next

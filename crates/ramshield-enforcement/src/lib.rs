@@ -136,14 +136,23 @@ pub struct EnforcementService {
     /// projection failed on the preflight/commit race (capacity). Retried on
     /// every tick; success marks the XDP projection stale so the regular
     /// reconcile re-arms the kernel map from the now-populated Store. Bounded
-    /// (see PENDING_PROJECTION_CAP) — overflow stays WAL-recovery-only.
-    pending_block_projection: Vec<EnforceCommand>,
+    /// (see PENDING_PROJECTION_CAP) — overflow stays WAL-recovery-only and is
+    /// reported with an error-level log.
+    pending_block_projection: Vec<PendingBlockProjection>,
     /// Checkpoint coordination: barrier + absolute-deadline mirror. None =
     /// engine never attached one (standalone use, tests).
     checkpoint_shared: Option<Arc<CheckpointShared>>,
     /// B-7: enforcement tick period (ms), config-driven
     /// (`engine.enforcement_tick_ms`). 250 ms default.
     tick_ms: u64,
+}
+
+/// F-013: a Block whose WAL record is durable but whose Store projection
+/// failed. `deadline` is the block's ORIGINAL expiry (None = permanent) so a
+/// retry never extends a TTL and an already-expired block is not resurrected.
+pub(crate) struct PendingBlockProjection {
+    pub cmd: EnforceCommand,
+    pub deadline: Option<Instant>,
 }
 
 impl EnforcementService {
