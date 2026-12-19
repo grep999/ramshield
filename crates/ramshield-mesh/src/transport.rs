@@ -1856,6 +1856,18 @@ impl MeshHandle {
             );
             return;
         }
+        if !direct_origin_matches(&env.body, env.node_id) {
+            warn!(
+                node_id = env.node_id,
+                "mesh CRDT operation origin does not match the authenticated envelope sender"
+            );
+            return;
+        }
+        // F-023: a configured peer must not be able to relay an operation
+        // claiming a different author's dot. `direct_origin_matches` binds
+        // single-operation messages; WAL batches are already bound by
+        // source_node_id above, and Sync/recovery snapshots legitimately hold
+        // multiple origins (their provenance is the digest/proof).
         if !valid_wire_message(&env.body, now_ms()) {
             warn!(
                 node_id = env.node_id,
@@ -2415,6 +2427,19 @@ fn valid_wire_message(message: &WireMessage, now_ms: u64) -> bool {
     }
 }
 
+/// F-023: single-operation messages carry exactly one authoring dot; it must
+/// be the authenticated envelope sender, or a relay can forge another node's
+/// operation. Multi-origin snapshots (`Sync`, recovery) are intentionally
+/// exempt — their provenance is the digest/proof, not the transport sender.
+fn direct_origin_matches(body: &WireMessage, sender_node_id: u32) -> bool {
+    match body {
+        WireMessage::Standard(MeshMessage::Block(d)) => d.dot.node_id == sender_node_id,
+        WireMessage::Standard(MeshMessage::Unblock(d)) => d.dot.node_id == sender_node_id,
+        // WalBatch binds source_node_id to the envelope before we get here.
+        _ => true,
+    }
+}
+
 fn valid_message(message: &MeshMessage, now_ms: u64) -> bool {
     let latest_creation = now_ms.saturating_add(MAX_CLOCK_SKEW_MS);
     let valid_block = |d: &ClusterBlockDelta| {
@@ -2929,9 +2954,10 @@ mod frame_tests {
         MAX_READERS_PER_IP, MAX_SYNC_FRAME_ENTRIES, MeshHandle, MeshMessage, MeshMutationKind,
         MeshPeer, PeerSendOutcome, ReceivedMeshMessage, ReceivedRecovery, RecoveryAssembly,
         RecoveryProof, RecoveryWireMessage, ReplicatedMeshMutation, TombstoneAck, WireMessage,
-        canonical_tombstone_acks, chunk_sync, frame_transcript, kind_tag, next_nonce, now_ms,
-        push_frame_bytes, read_bounded_frame, read_bounded_frame_with_timeout, sign, valid_message,
-        valid_tombstone_acks, validate_bind_args, verify, with_timeout, write_ack_with_timeout,
+        canonical_tombstone_acks, chunk_sync, direct_origin_matches, frame_transcript, kind_tag,
+        next_nonce, now_ms, push_frame_bytes, read_bounded_frame, read_bounded_frame_with_timeout,
+        sign, valid_message, valid_tombstone_acks, validate_bind_args, verify, with_timeout,
+        write_ack_with_timeout,
     };
     use crate::aworset::{
         AworsetBlocklist, ClusterBlockDelta, ClusterDot, ClusterUnblockDelta, PeerEpoch,
@@ -3672,6 +3698,41 @@ mod frame_tests {
         }
         assert_eq!(block_count, 300);
         assert_eq!(unblock_count, 270);
+    }
+
+    /// F-023: a single-operation message authored by node 7 must not be
+    /// accepted from authenticated sender 8 (relay forging origin).
+    /// Mutation: return `true` unconditionally and the first assertion fails.
+    #[test]
+    fn direct_origin_must_match_authenticated_sender() {
+        let block = ClusterBlockDelta {
+            ip: IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 9)),
+            dot: ClusterDot {
+                node_id: 7,
+                incarnation: uuid::Uuid::new_v4(),
+                counter: 1,
+            },
+            created_at_ms: 1,
+            expires_at_ms: u64::MAX,
+            tier: 1,
+        };
+        let body = WireMessage::Standard(MeshMessage::Block(block.clone()));
+        assert!(
+            !direct_origin_matches(&body, 8),
+            "relayed origin must be rejected"
+        );
+        assert!(direct_origin_matches(&body, 7), "own operation accepted");
+        let unblock = WireMessage::Standard(MeshMessage::Unblock(ClusterUnblockDelta {
+            ip: block.ip,
+            dot: block.dot,
+        }));
+        assert!(!direct_origin_matches(&unblock, 8));
+        // Multi-origin snapshots are exempt: Sync from any sender is fine.
+        let sync = WireMessage::Standard(MeshMessage::Sync {
+            blocks: vec![block],
+            unblocks: Vec::new(),
+        });
+        assert!(direct_origin_matches(&sync, 8));
     }
 
     #[test]
@@ -5814,7 +5875,13 @@ mod f55_security_tests {
                             None,
                             // Distinct IP per lane so "both lanes converge" is
                             // observable — a shared IP would collapse the set.
-                            WireMessage::Standard(MeshMessage::Block(lane_delta([192, 0, 2, 10]))),
+                            // F-023: the dot's author is the authenticated
+                            // sender (node 1), not the shared helper's default.
+                            WireMessage::Standard(MeshMessage::Block({
+                                let mut d = lane_delta([192, 0, 2, 10]);
+                                d.dot.node_id = 1;
+                                d
+                            })),
                         );
                         send_raw(addr, &envelope).await;
                     }
