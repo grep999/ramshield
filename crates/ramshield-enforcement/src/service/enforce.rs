@@ -312,6 +312,13 @@ impl EnforcementService {
         Ok(Some(lsn))
     }
 
+    /// F-013: commit_block_state errors possible ONLY after the WAL record is
+    /// durable (capacity admission race). Those must surface as committed-but-
+    /// not-applied, not as a failed command.
+    fn post_durable_storage_error(e: &EnforcementError) -> bool {
+        matches!(e, EnforcementError::Storage(_))
+    }
+
     fn commit_block_state(
         &mut self,
         cmd: &EnforceCommand,
@@ -896,7 +903,30 @@ impl EnforcementService {
         let now_ns = ramshield_types::unix_now_ns();
         match cmd.action {
             EnforceAction::Block => {
-                self.commit_block_state(&cmd, now_ns)?;
+                if let Err(e) = self.commit_block_state(&cmd, now_ns) {
+                    // F-013: the WAL record is already durable; a Storage
+                    // refusal here is the preflight-vs-commit race (a
+                    // concurrent detection insert consumed the remaining
+                    // budget between the coarse check and the commit). Report
+                    // committed-but-not-applied like the CRDT arms above —
+                    // reconcile/replay owns projection repair — instead of
+                    // telling the caller the durable command had no effect.
+                    if Self::post_durable_storage_error(&e) {
+                        let result = EnforceResult {
+                            decision_id: cmd.decision_id,
+                            committed: true,
+                            applied: false,
+                            wal_lsn,
+                            xdp_applied: false,
+                            error: Some(format!(
+                                "store projection failed after durable WAL append: {e}"
+                            )),
+                        };
+                        self.remember_result(&result);
+                        return Ok(result);
+                    }
+                    return Err(e);
+                }
 
                 drop(_ckpt_guard);
                 // Step 3: dataplane (barrier released — XDP stays outside).
@@ -1059,7 +1089,20 @@ impl EnforcementService {
 
 #[cfg(all(test, feature = "xdp"))]
 mod rsq01_projection_tests {
-    use super::ip_projection_evicted;
+    use super::{EnforcementError, EnforcementService, ip_projection_evicted};
+
+    /// F-013: post-durable storage errors (capacity admission race) are
+    /// reported committed-not-applied; pre-durable validation errors still
+    /// fail the command.
+    #[test]
+    fn post_durable_storage_error_classifies_storage_only() {
+        assert!(EnforcementService::post_durable_storage_error(
+            &EnforcementError::Storage("capacity".into())
+        ));
+        assert!(!EnforcementService::post_durable_storage_error(
+            &EnforcementError::InvalidCommand("bad".into())
+        ));
+    }
 
     /// RSQ-01 regression: the LRU-eviction staleness gate keys on the IP map's
     /// own ceiling and never fires for CIDR installs — not on the CIDR trie size,
