@@ -27,7 +27,17 @@ pub struct BgpSection {
     /// Keepalive seconds (`30` default; `0` derives `hold/3` in the session).
     pub keepalive_time: u16,
     /// Announce RTBH for blocked IPv4s. Off = connect + keepalive only.
+    /// F-008: RTBH tells the upstream to discard traffic DESTINED to the
+    /// announced /32 — a different policy than RamShield's source-IP blocks.
+    /// It therefore never runs without the per-prefix authorization below.
     pub announce_blocks: bool,
+    /// F-008: announce a blocked IPv4 ONLY when it falls inside one of these
+    /// operator-authorized prefixes. Empty = announce nothing (opt-in).
+    #[serde(default)]
+    pub announce_prefixes: Vec<String>,
+    /// F-008: upper bound on simultaneous announcements (default 1024).
+    #[serde(default = "default_max_rtbh_announcements")]
+    pub max_rtbh_announcements: usize,
     /// NEXT_HOP carried in RTBH announces (RFC 7999 default "0.0.0.0";
     /// upstreams following RFC 5635 practice set "192.0.2.1").
     #[serde(default = "default_rtbh_next_hop")]
@@ -36,6 +46,10 @@ pub struct BgpSection {
 
 fn default_rtbh_next_hop() -> String {
     "0.0.0.0".to_string()
+}
+
+fn default_max_rtbh_announcements() -> usize {
+    1024
 }
 
 impl Default for BgpSection {
@@ -49,7 +63,9 @@ impl Default for BgpSection {
             router_id: String::new(),
             hold_time: 90,
             keepalive_time: 30,
-            announce_blocks: true,
+            announce_blocks: false,
+            announce_prefixes: Vec::new(),
+            max_rtbh_announcements: 1024,
             rtbh_next_hop: default_rtbh_next_hop(),
         }
     }

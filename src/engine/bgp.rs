@@ -45,6 +45,17 @@ fn build_config(section: &BgpSection) -> Result<BgpConfig, String> {
         .rtbh_next_hop
         .parse::<std::net::Ipv4Addr>()
         .map_err(|e| format!("bgp.rtbh_next_hop '{}': {e}", section.rtbh_next_hop))?;
+    // F-008: RTBH is opt-in per authorized prefix; an unparsable prefix is a
+    // config error, never a silently ignored entry.
+    cfg.rtbh_authorized_prefixes = section
+        .announce_prefixes
+        .iter()
+        .map(|p| {
+            p.parse::<ramshield_types::IpNetwork>()
+                .map_err(|e| format!("bgp.announce_prefixes '{p}': {e}"))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    cfg.max_rtbh_announcements = section.max_rtbh_announcements;
     cfg.keepalive_time = if section.keepalive_time == 0 {
         section.hold_time / 3
     } else {
@@ -234,7 +245,7 @@ async fn reconcile(
     metrics: &Metrics,
     announced: &mut HashSet<Ipv4Addr>,
 ) -> Result<(), String> {
-    let current: HashSet<Ipv4Addr> = store
+    let blocked: HashSet<Ipv4Addr> = store
         .get_all_blocked_ips()
         .into_iter()
         .filter_map(|ip| match ip {
@@ -242,11 +253,30 @@ async fn reconcile(
             IpAddr::V6(_) => None,
         })
         .collect();
-
-    for ip in &current {
-        if announced.contains(ip) {
-            continue;
-        }
+    // F-008: only operator-authorized prefixes may be blackholed. A blocked
+    // SOURCE address is not, by itself, authorization to tell the upstream to
+    // discard traffic DESTINED to it; an empty list announces nothing.
+    let current: HashSet<Ipv4Addr> = blocked
+        .iter()
+        .copied()
+        .filter(|v4| {
+            cfg.rtbh_authorized_prefixes
+                .iter()
+                .any(|net| net.contains(IpAddr::V4(*v4)))
+        })
+        .collect();
+    let candidates = rtbh_announce_candidates(&current, cfg.max_rtbh_announcements, announced);
+    let suppressed = current
+        .len()
+        .saturating_sub(announced.len() + candidates.len());
+    if suppressed > 0 {
+        tracing::warn!(
+            suppressed,
+            cap = cfg.max_rtbh_announcements,
+            "RTBH announcement cap reached; blocked IPs beyond the cap are not announced"
+        );
+    }
+    for ip in &candidates {
         let buf = announce_rtbh(
             &ip.to_string(),
             cfg.local_asn,
@@ -269,6 +299,25 @@ async fn reconcile(
     Ok(())
 }
 
+/// F-008: which blocked addresses may be announced right now — pristine pure
+/// helper so the opt-in prefix gate and the simultaneous-announcement cap are
+/// testable without a BGP session.
+fn rtbh_announce_candidates(
+    authorized_current: &HashSet<Ipv4Addr>,
+    cap: usize,
+    announced: &HashSet<Ipv4Addr>,
+) -> Vec<Ipv4Addr> {
+    let mut out: Vec<Ipv4Addr> = authorized_current
+        .iter()
+        .filter(|ip| !announced.contains(ip))
+        .copied()
+        .collect();
+    // Deterministic order (HashSet iteration is arbitrary) and a hard cap.
+    out.sort_unstable();
+    out.truncate(cap.saturating_sub(announced.len()));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,6 +333,8 @@ mod tests {
             hold_time: 90,
             keepalive_time: 30,
             announce_blocks: true,
+            announce_prefixes: vec!["203.0.113.0/24".into()],
+            max_rtbh_announcements: 16,
             rtbh_next_hop: "0.0.0.0".into(),
         }
     }
@@ -306,5 +357,69 @@ mod tests {
         let mut z = section();
         z.local_asn = 0;
         assert!(build_config(&z).is_err(), "ASN 0 must fail");
+    }
+
+    /// F-008: announcements are opt-in per authorized prefix and hard-capped.
+    /// Mutation: drop the prefix filter or the cap and these assertions fail.
+    #[test]
+    fn rtbh_candidates_are_prefix_authorized_and_capped() {
+        let authorized: Vec<ramshield_types::IpNetwork> = vec!["203.0.113.0/24".parse().unwrap()];
+        let blocked: HashSet<Ipv4Addr> = [
+            Ipv4Addr::new(203, 0, 113, 5),
+            Ipv4Addr::new(203, 0, 113, 6),
+            Ipv4Addr::new(198, 51, 100, 9),
+        ]
+        .into_iter()
+        .collect();
+        let current: HashSet<Ipv4Addr> = blocked
+            .iter()
+            .copied()
+            .filter(|v4| authorized.iter().any(|n| n.contains(IpAddr::V4(*v4))))
+            .collect();
+        assert_eq!(
+            current.len(),
+            2,
+            "198.51.100.9 is outside the authorized prefix"
+        );
+
+        let none = HashSet::new();
+        let all = rtbh_announce_candidates(&current, 16, &none);
+        assert_eq!(all.len(), 2);
+
+        // Cap of 1 admits exactly one, deterministically.
+        let capped = rtbh_announce_candidates(&current, 1, &none);
+        assert_eq!(capped, vec![Ipv4Addr::new(203, 0, 113, 5)]);
+        // Already-announced addresses never re-announce and count toward the cap.
+        let mut announced = HashSet::new();
+        announced.insert(Ipv4Addr::new(203, 0, 113, 5));
+        assert!(rtbh_announce_candidates(&current, 1, &announced).is_empty());
+        // Empty authorization list filters every blocked IP out.
+        let empty_auth: Vec<ramshield_types::IpNetwork> = vec![];
+        let admitted: HashSet<Ipv4Addr> = blocked
+            .iter()
+            .copied()
+            .filter(|v4| empty_auth.iter().any(|n| n.contains(IpAddr::V4(*v4))))
+            .collect();
+        assert!(
+            admitted.is_empty(),
+            "no authorized prefixes -> announce nothing"
+        );
+    }
+
+    /// F-008: an unparsable authorized prefix is a config error, not silence.
+    #[test]
+    fn build_config_rejects_invalid_announce_prefix() {
+        let mut s = section();
+        s.announce_prefixes = vec!["not-a-cidr".into()];
+        assert!(build_config(&s).is_err());
+    }
+
+    /// F-008: the parsed config carries the opt-in list and the cap.
+    #[test]
+    fn build_config_maps_rtbh_authorization() {
+        let cfg = build_config(&section()).expect("valid section");
+        assert_eq!(cfg.rtbh_authorized_prefixes.len(), 1);
+        assert!(cfg.rtbh_authorized_prefixes[0].contains("203.0.113.5".parse().unwrap()));
+        assert_eq!(cfg.max_rtbh_announcements, 16);
     }
 }

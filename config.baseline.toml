@@ -258,7 +258,13 @@ peer_port = 179
 router_id = ""
 hold_time = 90
 keepalive_time = 30
-announce_blocks = true
+# F-008: RTBH announces a DESTINATION blackhole upstream — a different policy
+# than RamShield's source-IP blocks. Each announced /32 must fall inside one
+# of these operator-authorized prefixes; empty list = announce nothing.
+announce_blocks = false
+announce_prefixes = []
+# Churn guard: at most this many simultaneous /32 announcements.
+max_rtbh_announcements = 1024
 # NEXT_HOP in RTBH announces. Default "0.0.0.0" (RFC 7999). Upstreams that
 # follow RFC 5635 practice expect "192.0.2.1".
 rtbh_next_hop = "0.0.0.0"

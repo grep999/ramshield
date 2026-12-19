@@ -21,6 +21,15 @@ pub struct BgpConfig {
     /// NEXT_HOP carried in RTBH announces. RFC 7999 default 0.0.0.0;
     /// upstreams following RFC 5635 practice set 192.0.2.1.
     pub rtbh_next_hop: std::net::Ipv4Addr,
+    /// F-008: operator-authorized RTBH prefixes. A blocked IPv4 is announced
+    /// only when inside one of them; an EMPTY list announces nothing, so
+    /// destination-blackhole announcements are strictly opt-in per prefix.
+    /// A source-IP block and a destination discard are different policies;
+    /// this list is what separates them.
+    pub rtbh_authorized_prefixes: Vec<ramshield_types::IpNetwork>,
+    /// F-008: upper bound on simultaneous RTBH announcements (churn guard).
+    /// Blocks beyond the cap are not announced (withdrawals still flow).
+    pub max_rtbh_announcements: usize,
     /// Maximum reconnect attempts (default 10)
     pub max_reconnect_attempts: u8,
     /// EXPERIMENTAL: appends a private 32-byte HMAC tag after every BGP PDU.
@@ -65,6 +74,8 @@ impl BgpConfig {
             hold_time,
             keepalive_time,
             rtbh_next_hop: std::net::Ipv4Addr::UNSPECIFIED,
+            rtbh_authorized_prefixes: Vec::new(),
+            max_rtbh_announcements: 1024,
             max_reconnect_attempts: 10,
             experimental_peer_shared_key: None,
         }
