@@ -191,7 +191,11 @@ pub fn install(cfg: &SynproxyConfig, interface: &str) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 pub fn uninstall() -> Result<(), String> {
     if !command_exists("nft") {
-        return Ok(());
+        // R-003: without nft we cannot confirm the owned table is absent;
+        // claiming success here would let a stale ruleset survive a disable.
+        return Err(
+            "nft unavailable; cannot confirm the ramshield_synproxy table is absent".into(),
+        );
     }
     let out = Command::new("nft")
         .args(["delete", "table", "inet", "ramshield_synproxy"])

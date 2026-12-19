@@ -230,6 +230,18 @@ impl WindowLedger {
         };
         let bytes = serde_json::to_vec(&envelope)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        // R-002: same budget the reader enforces, checked before publication —
+        // a writer must never publish a snapshot reopen() refuses.
+        if bytes.len() as u64 > crate::MAX_LEDGER_SNAPSHOT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "window ledger snapshot {} bytes exceeds the {} byte limit",
+                    bytes.len(),
+                    crate::MAX_LEDGER_SNAPSHOT_BYTES
+                ),
+            ));
+        }
         // Unique temp file using nanosecond timestamp to avoid conflicts
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

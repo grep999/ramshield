@@ -1579,6 +1579,13 @@ impl MeshHandle {
 
     fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
+            // R-001: a bare relative filename has an EMPTY parent; open("")
+            // fails even after the rename succeeded. Normalize to ".".
+            let dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            };
             std::fs::File::open(dir)?.sync_all()?;
         }
         Ok(())
@@ -4335,6 +4342,9 @@ mod frame_tests {
         let tmp = std::env::temp_dir().join(format!("ramshield-sync-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).expect("temp dir");
         MeshHandle::sync_parent_dir(&tmp.join("state.json")).expect("real dir syncs");
+        // R-001: a bare relative filename's parent is "" — must sync "." not "".
+        MeshHandle::sync_parent_dir(std::path::Path::new("state.json"))
+            .expect("empty parent normalizes to the current directory");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

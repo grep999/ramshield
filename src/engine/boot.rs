@@ -824,10 +824,28 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
             return Err(std::io::Error::other(format!("synproxy setup failed: {e}")));
         }
     } else if let Err(e) = crate::engine::synproxy::uninstall() {
-        // F-024: a table left behind by an ungraceful exit from an earlier
-        // (enabled) run must not outlive a config that disables SYNPROXY.
-        // uninstall() only deletes RamShield's own `ramshield_synproxy` table.
-        tracing::warn!(error = %e, "stale synproxy table removal failed; old rules may still filter traffic");
+        // F-024 + R-003: a table left behind by an ungraceful exit from an
+        // earlier (enabled) run must not outlive a config that disables
+        // SYNPROXY. An unprivileged daemon (or one without nft) cannot verify
+        // the table at all — degrade loudly instead of refusing to boot, or
+        // every non-root/dev run with SYNPROXY off dies here. A table that
+        // exists but cannot be removed IS fatal.
+        // ponytail: stringly-typed error match; give uninstall() a typed
+        // error before a second caller needs this distinction.
+        let cannot_verify = e.contains("Operation not permitted")
+            || e.contains("must be root")
+            || e.contains("nft unavailable");
+        if cannot_verify {
+            tracing::error!(
+                error = %e,
+                "cannot verify or remove the stale synproxy table; boot continues degraded"
+            );
+        } else {
+            engine.shutdown.store(true, Ordering::Release);
+            return Err(std::io::Error::other(format!(
+                "synproxy disabled but stale-table cleanup failed: {e}; refusing ready state"
+            )));
+        }
     }
     let detection_started = detection
         .clone()
