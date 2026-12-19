@@ -142,6 +142,33 @@ const MAX_EXT_CHAIN: usize = 512;
 
 #[inline(always)]
 fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
+    // F-025: every L4 byte classified here must lie inside the IP datagram's
+    // DECLARED length. Ethernet padding and bytes past the declared payload
+    // stay inside data_end, so a short datagram would otherwise have trailing
+    // bytes read as TCP flags (SYN budget evasion / false classification).
+    let l3_end = if is_v6 {
+        let payload_len = match ptr_at::<u16>(ctx, l3_off + 4) {
+            // SAFETY: ptr_at verified both payload-length bytes are in bounds.
+            Ok(p) => (unsafe { *p }) as usize,
+            Err(_) => return (false, false),
+        };
+        l3_off.saturating_add(40).saturating_add(payload_len)
+    } else {
+        // IPv4 total_len covers the header; a value below the minimum header
+        // is malformed and must not be classified from padding bytes.
+        let total_len = match ptr_at::<u16>(ctx, l3_off + 2) {
+            // SAFETY: ptr_at verified both total-length bytes are in bounds.
+            Ok(p) => (unsafe { *p }) as usize,
+            Err(_) => return (false, false),
+        };
+        if total_len < 20 {
+            return (false, false);
+        }
+        l3_off.saturating_add(total_len)
+    };
+    // Scalar bound: `off + len` must stay within the declared datagram.
+    let fits = |off: usize, len: usize| off.saturating_add(len) <= l3_end;
+
     if is_v6 {
         // Walk the extension-header chain (RFC 8200 §4). Bounded to 8 headers;
         // an unknown next-header or traversal exhaustion is charged to the SYN
@@ -165,18 +192,32 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
             let off = base + off_rel;
             match nh {
                 6 => {
+                    // Declared payload must cover the TCP flags byte.
+                    if !fits(off, 14) {
+                        return (false, false);
+                    }
                     return match ptr_at::<u8>(ctx, off + 13) {
                         // SAFETY: ptr_at verified the TCP flags byte is in bounds.
                         Ok(p) => ((unsafe { *p } & 0x02) != 0, false),
                         Err(_) => (false, false),
                     }
                 }
-                17 => return (false, true),
+                17 => {
+                    // Declared payload must cover the UDP header.
+                    return if fits(off, 8) {
+                        (false, true)
+                    } else {
+                        (false, false)
+                    };
+                }
                 59 => return (false, false),
                 // Fragment header (RFC 8200 §4.5): fixed 8 bytes, and byte+1 is
                 // reserved, not a length. A non-first fragment carries no TCP
                 // header, so its bytes at the flags position are payload.
                 44 => {
+                    if !fits(off, 8) {
+                        return (false, false);
+                    }
                     // Fragment header's own next-header (byte 0) names the
                     // fragmented datagram's protocol even on a non-initial
                     // fragment, so a UDP-only budget cannot be evaded with
@@ -213,6 +254,9 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
                     nh = frag_nh;
                 }
                 0 | 43 | 60 | 135 => {
+                    if !fits(off, 2) {
+                        return (false, false);
+                    }
                     let len = match ptr_at::<u8>(ctx, off + 1) {
                         // SAFETY: ptr_at verified the header-length byte is in bounds.
                         Ok(p) => (unsafe { *p }) as usize,
@@ -222,6 +266,9 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
                         Some(v) if v <= ext_limit => v,
                         _ => return (true, false),
                     };
+                    if !fits(base + off_rel, 1) {
+                        return (false, false);
+                    }
                     nh = match ptr_at::<u8>(ctx, base + off_rel) {
                         // SAFETY: ptr_at verified the next-header byte is in bounds.
                         Ok(p) => unsafe { *p },
@@ -229,6 +276,9 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
                     };
                 }
                 51 => {
+                    if !fits(off, 2) {
+                        return (false, false);
+                    }
                     // AH: the length field is in 32-bit units minus 2 (RFC 4302),
                     // so the header is (len + 2) * 4 bytes, not (len + 1) * 8.
                     let len = match ptr_at::<u8>(ctx, off + 1) {
@@ -240,6 +290,9 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
                         Some(v) if v <= ext_limit => v,
                         _ => return (true, false),
                     };
+                    if !fits(base + off_rel, 1) {
+                        return (false, false);
+                    }
                     nh = match ptr_at::<u8>(ctx, base + off_rel) {
                         // SAFETY: ptr_at verified the next-header byte is in bounds.
                         Ok(p) => unsafe { *p },
@@ -287,7 +340,7 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
         Err(_) => return (false, false),
     };
     let ihl = ((b & 0x0F) as usize) << 2;
-    if !(20..=60).contains(&ihl) {
+    if !(20..=60).contains(&ihl) || !fits(l3_off, ihl) {
         return (false, false);
     }
     let l4proto = match ptr_at::<u8>(ctx, l3_off + 9) {
@@ -296,11 +349,17 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
         Err(_) => return (false, false),
     };
     match l4proto {
-        6 => match ptr_at::<u8>(ctx, l3_off + ihl + 13) {
-            // SAFETY: ptr_at verified the TCP flags byte is in bounds.
-            Ok(p) => ((unsafe { *p } & 0x02) != 0, false),
-            Err(_) => (false, false),
-        },
+        6 => {
+            // Declared payload must cover L4 header + TCP flags byte.
+            if !fits(l3_off + ihl, 14) {
+                return (false, false);
+            }
+            match ptr_at::<u8>(ctx, l3_off + ihl + 13) {
+                // SAFETY: ptr_at verified the TCP flags byte is in bounds.
+                Ok(p) => ((unsafe { *p } & 0x02) != 0, false),
+                Err(_) => (false, false),
+            }
+        }
         17 => (false, true),
         _ => (false, false),
     }
