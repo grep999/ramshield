@@ -1069,18 +1069,25 @@ fn process_packet(
             warn!(fd, rc, %err, "#90: PACKET_STATISTICS getsockopt failed");
         }
     }
-    let (ip, proto, syn, _fragmented, overlay_identity) = match parse_l3(packet) {
+    let (ip, proto, syn, _fragmented, overlay_identity, outer_src) = match parse_l3(packet) {
         Some(v) => v,
         None => {
             metrics.native_parse_rejects.fetch_add(1, Ordering::Relaxed);
             return;
         }
     };
-    if trusted_overlay_cidrs
+    // F-010: an inner (tunneled) identity is only trustworthy when the
+    // OUTER tunnel endpoint is on the configured trusted-overlay list. Any
+    // other sender could otherwise inject an arbitrary inner source identity
+    // (detection poisoning) by claiming it inside an IPIP/GRE/VXLAN header.
+    let outer_trusted = trusted_overlay_cidrs
         .iter()
-        .any(|n| network_contains(n, ip))
-        && !overlay_identity
-    {
+        .any(|n| network_contains(n, outer_src));
+    if overlay_identity && !outer_trusted {
+        metrics.native_parse_rejects.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if !overlay_identity && outer_trusted {
         // A shared cloud/LB/node address is not a safe enforcement identity.
         // Do not feed it into local detection; tenant-aware telemetry must
         // supply the real client identity separately.
@@ -1164,7 +1171,7 @@ fn process_packet(
 }
 
 #[cfg(target_os = "linux")]
-fn parse_l3(frame: &[u8]) -> Option<(std::net::IpAddr, u8, bool, bool, bool)> {
+fn parse_l3(frame: &[u8]) -> Option<(std::net::IpAddr, u8, bool, bool, bool, std::net::IpAddr)> {
     if frame.len() < 14 {
         return None;
     }
@@ -1188,7 +1195,10 @@ fn parse_l3(frame: &[u8]) -> Option<(std::net::IpAddr, u8, bool, bool, bool)> {
 }
 
 #[cfg(target_os = "linux")]
-fn parse_ipv4(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, bool, bool)> {
+fn parse_ipv4(
+    frame: &[u8],
+    off: usize,
+) -> Option<(std::net::IpAddr, u8, bool, bool, bool, std::net::IpAddr)> {
     if frame.len() < off + 20 {
         return None;
     }
@@ -1216,24 +1226,27 @@ fn parse_ipv4(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, b
         frame[off + 14],
         frame[off + 15],
     );
+    // F-010: the outermost source endpoint survives decapsulation so callers
+    // can trust the inner identity only against a trusted tunnel endpoint.
+    let outer = std::net::IpAddr::V4(ip);
     let l4 = off + ihl;
     if fragmented {
-        return Some((std::net::IpAddr::V4(ip), proto, false, true, false));
+        return Some((std::net::IpAddr::V4(ip), proto, false, true, false, outer));
     }
     if !declared {
         // Malformed L3 length: never read transport from captured padding.
-        return Some((std::net::IpAddr::V4(ip), proto, false, false, false));
+        return Some((std::net::IpAddr::V4(ip), proto, false, false, false, outer));
     }
 
     // Native telemetry follows the same common overlay subset as XDP: IP-in-IP,
     // GRE without optional fields, VXLAN and Geneve with bounded option length.
     if proto == 4 && frame.len() >= l4 + 20 {
-        let (ip, next, syn, frag, _) = parse_ipv4(frame, l4)?;
-        return Some((ip, next, syn, frag, true));
+        let (ip, next, syn, frag, _, _) = parse_ipv4(frame, l4)?;
+        return Some((ip, next, syn, frag, true, outer));
     }
     if proto == 41 && frame.len() >= l4 + 40 {
-        let (ip, next, syn, frag, _) = parse_ipv6(frame, l4)?;
-        return Some((ip, next, syn, frag, true));
+        let (ip, next, syn, frag, _, _) = parse_ipv6(frame, l4)?;
+        return Some((ip, next, syn, frag, true, outer));
     }
     if proto == 47 && frame.len() >= l4 + 4 {
         let flags = u16::from_be_bytes([frame[l4], frame[l4 + 1]]);
@@ -1250,16 +1263,23 @@ fn parse_ipv4(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, b
                 inner += 4;
             }
             if inner_proto == 0x0800 {
-                let (ip, next, syn, frag, _) = parse_ipv4(frame, inner)?;
-                return Some((ip, next, syn, frag, true));
+                let (ip, next, syn, frag, _, _) = parse_ipv4(frame, inner)?;
+                return Some((ip, next, syn, frag, true, outer));
             }
-            let (ip, next, syn, frag, _) = parse_ipv6(frame, inner)?;
-            return Some((ip, next, syn, frag, true));
+            let (ip, next, syn, frag, _, _) = parse_ipv6(frame, inner)?;
+            return Some((ip, next, syn, frag, true, outer));
         }
     }
     if proto == 17 && frame.len() >= l4 + 8 {
         let sport = u16::from_be_bytes([frame[l4], frame[l4 + 1]]);
         let dport = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]);
+        // F-010: honor the UDP datagram's own length. Bytes past it are not
+        // part of the datagram and must never be parsed as tunnel payload.
+        let udp_len = u16::from_be_bytes([frame[l4 + 4], frame[l4 + 5]]) as usize;
+        if udp_len < 8 || l4.saturating_add(udp_len) > frame.len() {
+            return None;
+        }
+        let frame = &frame[..l4 + udp_len];
         if sport == 4789 || dport == 4789 {
             if frame.len() < l4 + 16 || frame[l4 + 8] & 0x08 == 0 {
                 return None;
@@ -1268,12 +1288,12 @@ fn parse_ipv4(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, b
             if frame.len() >= inner_eth + 14 {
                 let inner_type = u16::from_be_bytes([frame[inner_eth + 12], frame[inner_eth + 13]]);
                 if inner_type == 0x0800 {
-                    let (ip, next, syn, frag, _) = parse_ipv4(frame, inner_eth + 14)?;
-                    return Some((ip, next, syn, frag, true));
+                    let (ip, next, syn, frag, _, _) = parse_ipv4(frame, inner_eth + 14)?;
+                    return Some((ip, next, syn, frag, true, outer));
                 }
                 if inner_type == 0x86dd {
-                    let (ip, next, syn, frag, _) = parse_ipv6(frame, inner_eth + 14)?;
-                    return Some((ip, next, syn, frag, true));
+                    let (ip, next, syn, frag, _, _) = parse_ipv6(frame, inner_eth + 14)?;
+                    return Some((ip, next, syn, frag, true, outer));
                 }
             }
         } else if sport == 6081 || dport == 6081 {
@@ -1288,12 +1308,12 @@ fn parse_ipv4(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, b
             if frame.len() >= inner_eth + 14 {
                 let inner_type = u16::from_be_bytes([frame[inner_eth + 12], frame[inner_eth + 13]]);
                 if inner_type == 0x0800 {
-                    let (ip, next, syn, frag, _) = parse_ipv4(frame, inner_eth + 14)?;
-                    return Some((ip, next, syn, frag, true));
+                    let (ip, next, syn, frag, _, _) = parse_ipv4(frame, inner_eth + 14)?;
+                    return Some((ip, next, syn, frag, true, outer));
                 }
                 if inner_type == 0x86dd {
-                    let (ip, next, syn, frag, _) = parse_ipv6(frame, inner_eth + 14)?;
-                    return Some((ip, next, syn, frag, true));
+                    let (ip, next, syn, frag, _, _) = parse_ipv6(frame, inner_eth + 14)?;
+                    return Some((ip, next, syn, frag, true, outer));
                 }
             }
         }
@@ -1302,16 +1322,22 @@ fn parse_ipv4(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, b
         && frame.len() >= l4 + 14
         && frame[l4 + 13] & 0x02 != 0
         && frame[l4 + 13] & 0x10 == 0;
-    Some((std::net::IpAddr::V4(ip), proto, syn, false, false))
+    Some((std::net::IpAddr::V4(ip), proto, syn, false, false, outer))
 }
 
 #[cfg(target_os = "linux")]
-fn parse_ipv6(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, bool, bool)> {
+fn parse_ipv6(
+    frame: &[u8],
+    off: usize,
+) -> Option<(std::net::IpAddr, u8, bool, bool, bool, std::net::IpAddr)> {
     if frame.len() < off + 40 {
         return None;
     }
     let mut b = [0u8; 16];
     b.copy_from_slice(&frame[off + 8..off + 24]);
+    // F-010: the outermost source endpoint survives decapsulation so callers
+    // can trust the inner identity only against a trusted tunnel endpoint.
+    let outer = std::net::IpAddr::V6(std::net::Ipv6Addr::from(b));
     // F-020: bound transport parsing by the declared payload length. A zero
     // payload length (jumbo is not negotiated here) yields an empty L4 region.
     let payload_len = u16::from_be_bytes([frame[off + 4], frame[off + 5]]) as usize;
@@ -1365,18 +1391,19 @@ fn parse_ipv6(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, b
                     false,
                     true,
                     false,
+                    outer,
                 ));
             }
             _ => break,
         }
     }
     if !fragmented && next == 41 && frame.len() >= cursor + 40 {
-        let (ip, proto, syn, frag, _) = parse_ipv6(frame, cursor)?;
-        return Some((ip, proto, syn, frag, true));
+        let (ip, proto, syn, frag, _, _) = parse_ipv6(frame, cursor)?;
+        return Some((ip, proto, syn, frag, true, outer));
     }
     if !fragmented && next == 4 && frame.len() >= cursor + 20 {
-        let (ip, proto, syn, frag, _) = parse_ipv4(frame, cursor)?;
-        return Some((ip, proto, syn, frag, true));
+        let (ip, proto, syn, frag, _, _) = parse_ipv4(frame, cursor)?;
+        return Some((ip, proto, syn, frag, true, outer));
     }
     if !fragmented && next == 47 && frame.len() >= cursor + 4 {
         let flags = u16::from_be_bytes([frame[cursor], frame[cursor + 1]]);
@@ -1392,7 +1419,7 @@ fn parse_ipv6(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, b
             if (flags & 0x1000) != 0 {
                 inner += 4;
             }
-            let (ip, proto, syn, frag, _) = if inner_proto == 0x0800 {
+            let (ip, proto, syn, frag, _, _) = if inner_proto == 0x0800 {
                 if frame.len() < inner + 20 {
                     return None;
                 }
@@ -1403,12 +1430,18 @@ fn parse_ipv6(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, b
                 }
                 parse_ipv6(frame, inner)?
             };
-            return Some((ip, proto, syn, frag, true));
+            return Some((ip, proto, syn, frag, true, outer));
         }
     }
     if !fragmented && next == 17 && frame.len() >= cursor + 8 {
         let sport = u16::from_be_bytes([frame[cursor], frame[cursor + 1]]);
         let dport = u16::from_be_bytes([frame[cursor + 2], frame[cursor + 3]]);
+        // F-010: bound tunnel payload parsing by the UDP datagram length.
+        let udp_len = u16::from_be_bytes([frame[cursor + 4], frame[cursor + 5]]) as usize;
+        if udp_len < 8 || cursor.saturating_add(udp_len) > frame.len() {
+            return None;
+        }
+        let frame = &frame[..cursor + udp_len];
         if sport == 4789 || dport == 4789 {
             if frame.len() < cursor + 16 || frame[cursor + 8] & 0x08 == 0 {
                 return None;
@@ -1417,11 +1450,11 @@ fn parse_ipv6(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, b
             if frame.len() >= inner_eth + 14 {
                 let et = u16::from_be_bytes([frame[inner_eth + 12], frame[inner_eth + 13]]);
                 if et == 0x86dd {
-                    let (ip, proto, syn, frag, _) = parse_ipv6(frame, inner_eth + 14)?;
-                    return Some((ip, proto, syn, frag, true));
+                    let (ip, proto, syn, frag, _, _) = parse_ipv6(frame, inner_eth + 14)?;
+                    return Some((ip, proto, syn, frag, true, outer));
                 } else if et == 0x0800 {
-                    let (ip, proto, syn, frag, _) = parse_ipv4(frame, inner_eth + 14)?;
-                    return Some((ip, proto, syn, frag, true));
+                    let (ip, proto, syn, frag, _, _) = parse_ipv4(frame, inner_eth + 14)?;
+                    return Some((ip, proto, syn, frag, true, outer));
                 }
             }
         } else if sport == 6081 || dport == 6081 {
@@ -1433,11 +1466,11 @@ fn parse_ipv6(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, b
             if frame.len() >= inner_eth + 14 {
                 let et = u16::from_be_bytes([frame[inner_eth + 12], frame[inner_eth + 13]]);
                 if et == 0x86dd {
-                    let (ip, proto, syn, frag, _) = parse_ipv6(frame, inner_eth + 14)?;
-                    return Some((ip, proto, syn, frag, true));
+                    let (ip, proto, syn, frag, _, _) = parse_ipv6(frame, inner_eth + 14)?;
+                    return Some((ip, proto, syn, frag, true, outer));
                 } else if et == 0x0800 {
-                    let (ip, proto, syn, frag, _) = parse_ipv4(frame, inner_eth + 14)?;
-                    return Some((ip, proto, syn, frag, true));
+                    let (ip, proto, syn, frag, _, _) = parse_ipv4(frame, inner_eth + 14)?;
+                    return Some((ip, proto, syn, frag, true, outer));
                 }
             }
         }
@@ -1453,6 +1486,7 @@ fn parse_ipv6(frame: &[u8], off: usize) -> Option<(std::net::IpAddr, u8, bool, b
         syn,
         fragmented,
         false,
+        outer,
     ))
 }
 
@@ -1794,7 +1828,7 @@ mod tests {
         ip[32] = 0x50;
         ip[33] = 0x02;
         let frame = eth(0x0800, &ip);
-        let (src, proto, syn, fragmented, overlay) = parse_l3(&frame).unwrap();
+        let (src, proto, syn, fragmented, overlay, _) = parse_l3(&frame).unwrap();
         assert_eq!(src, "198.51.100.7".parse::<std::net::IpAddr>().unwrap());
         assert_eq!(proto, 6);
         assert!(syn);
@@ -1817,7 +1851,7 @@ mod tests {
         ip[32] = 0x50;
         ip[33] = 0x02;
         let frame = eth(0x0800, &ip);
-        let (_, proto, syn, _, _) = parse_l3(&frame).unwrap();
+        let (_, proto, syn, _, _, _) = parse_l3(&frame).unwrap();
         assert_eq!(proto, 6);
         assert!(!syn, "padding after total_len must not set SYN");
     }
@@ -1834,7 +1868,7 @@ mod tests {
         ip[42..44].copy_from_slice(&(443u16).to_be_bytes());
         ip[52] = 0x02;
         let frame = eth(0x86dd, &ip);
-        let (_, proto, syn, _, _) = parse_l3(&frame).unwrap();
+        let (_, proto, syn, _, _, _) = parse_l3(&frame).unwrap();
         assert_eq!(proto, 6);
         assert!(!syn, "bytes beyond payload_len must not set SYN");
     }
@@ -1906,7 +1940,7 @@ mod tests {
         ip[9] = 17;
         ip[12..16].copy_from_slice(&[198, 51, 100, 8]);
         let frame = eth(0x0800, &ip);
-        let (_, _, syn, fragmented, _) = parse_l3(&frame).unwrap();
+        let (_, _, syn, fragmented, _, _) = parse_l3(&frame).unwrap();
         assert!(!syn);
         assert!(fragmented);
     }
@@ -1920,7 +1954,7 @@ mod tests {
         ip[8..24].copy_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
         ip[24..40].copy_from_slice(&std::net::Ipv6Addr::UNSPECIFIED.octets());
         let frame = eth(0x86dd, &ip);
-        let (src, proto, syn, fragmented, overlay) = parse_l3(&frame).unwrap();
+        let (src, proto, syn, fragmented, overlay, _) = parse_l3(&frame).unwrap();
         assert_eq!(src, std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
         assert_eq!(proto, 17);
         assert!(!syn);
@@ -1955,7 +1989,7 @@ mod tests {
         outer[2..4].copy_from_slice(&((20 + 40) as u16).to_be_bytes());
         outer.extend_from_slice(&inner);
         let frame = eth(0x0800, &outer);
-        let (src, _, _, _, overlay) = parse_l3(&frame).unwrap();
+        let (src, _, _, _, overlay, _) = parse_l3(&frame).unwrap();
         assert_eq!(src, std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
         assert!(overlay);
     }
@@ -1969,7 +2003,7 @@ mod tests {
         outer[4..6].copy_from_slice(&(20u16).to_be_bytes());
         outer.extend_from_slice(&inner);
         let frame = eth(0x86dd, &outer);
-        let (src, _, _, _, overlay) = parse_l3(&frame).unwrap();
+        let (src, _, _, _, overlay, _) = parse_l3(&frame).unwrap();
         assert_eq!(src, "198.51.100.9".parse::<std::net::IpAddr>().unwrap());
         assert!(overlay);
     }
@@ -1983,7 +2017,7 @@ mod tests {
         outer.extend_from_slice(&[0, 0, 0x08, 0x00]);
         outer.extend_from_slice(&v4([198, 51, 100, 9]));
         let frame = eth(0x86dd, &outer);
-        let (src, _, _, _, overlay) = parse_l3(&frame).unwrap();
+        let (src, _, _, _, overlay, _) = parse_l3(&frame).unwrap();
         assert_eq!(src, "198.51.100.9".parse::<std::net::IpAddr>().unwrap());
         assert!(overlay);
     }
@@ -1997,9 +2031,114 @@ mod tests {
         outer.extend_from_slice(&[0, 0, 0x86, 0xdd]);
         outer.extend_from_slice(&v6(std::net::Ipv6Addr::LOCALHOST.octets()));
         let frame = eth(0x0800, &outer);
-        let (src, _, _, _, overlay) = parse_l3(&frame).unwrap();
+        let (src, _, _, _, overlay, _) = parse_l3(&frame).unwrap();
         assert_eq!(src, std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
         assert!(overlay);
+    }
+
+    /// F-010: the outermost tunnel endpoint must survive decapsulation — it is
+    /// the identity the trusted-overlay check has to test.
+    /// Mutation: return the inner source as `outer` and this fails.
+    #[test]
+    fn tunnel_result_reports_the_outer_endpoint() {
+        let mut outer = v4([203, 0, 113, 5]);
+        outer[9] = 4;
+        outer[2..4].copy_from_slice(&((20 + 20) as u16).to_be_bytes());
+        outer.extend_from_slice(&v4([198, 51, 100, 9]));
+        let frame = eth(0x0800, &outer);
+        let (src, _, _, _, overlay, outer_src) = parse_l3(&frame).unwrap();
+        assert!(overlay);
+        assert_eq!(src, "198.51.100.9".parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(
+            outer_src,
+            "203.0.113.5".parse::<std::net::IpAddr>().unwrap(),
+            "outer endpoint, not the claimed inner identity"
+        );
+    }
+
+    fn ipip_frame(outer: [u8; 4], inner: [u8; 4]) -> Vec<u8> {
+        let mut pkt = v4(outer);
+        pkt[9] = 4;
+        pkt[2..4].copy_from_slice(&((20 + 20) as u16).to_be_bytes());
+        pkt.extend_from_slice(&v4(inner));
+        eth(0x0800, &pkt)
+    }
+
+    /// F-010: an inner identity from a tunnel endpoint that is NOT on the
+    /// trusted-overlay list must not reach detection — otherwise any sender
+    /// can inject an arbitrary inner source address (detection poisoning).
+    /// Mutation: restore the `&& !overlay_identity` bypass and the untrusted
+    /// case produces an event with the forged inner IP.
+    #[test]
+    fn untrusted_tunnel_endpoint_cannot_poison_inner_identity() {
+        let metrics = Metrics::new();
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        let budget = Arc::new(AtomicU64::new(0));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let epoch_base = std::time::Instant::now();
+        let emissions = AtomicU64::new(0);
+        let trusted = vec!["10.0.0.0/8".parse().expect("cidr")];
+
+        let forged = ipip_frame([203, 0, 113, 5], [198, 51, 100, 9]);
+        process_packet(
+            0,
+            &forged,
+            forged.len() as u64,
+            1000,
+            &trusted,
+            &tx,
+            &budget,
+            &epoch,
+            epoch_base,
+            &metrics,
+            &emissions,
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "untrusted tunnel endpoint must not deliver an inner-identity event"
+        );
+
+        let legit = ipip_frame([10, 1, 2, 3], [198, 51, 100, 9]);
+        process_packet(
+            0,
+            &legit,
+            legit.len() as u64,
+            1000,
+            &trusted,
+            &tx,
+            &budget,
+            &epoch,
+            epoch_base,
+            &metrics,
+            &emissions,
+        );
+        let ev = rx.try_recv().expect("trusted tunnel endpoint delivers");
+        assert_eq!(ev.ip, "198.51.100.9".parse::<std::net::IpAddr>().unwrap());
+    }
+
+    /// F-010: VXLAN/Geneve payload parsing must honour the UDP datagram
+    /// length — a short UDP datagram cannot smuggle inner headers from the
+    /// bytes that follow it.
+    /// Mutation: drop the udp_len check and this parses the appended bytes.
+    #[test]
+    fn vxlan_udp_length_bounds_tunnel_payload() {
+        let mut pkt = v4([203, 0, 113, 5]);
+        pkt[9] = 17;
+        // UDP header: 4789 -> 4789, length 8 (header only, no VXLAN room),
+        // then bytes that LOOK like a VXLAN header + inner ethernet frame.
+        pkt.extend_from_slice(&4789u16.to_be_bytes());
+        pkt.extend_from_slice(&4789u16.to_be_bytes());
+        pkt.extend_from_slice(&8u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&[0x08, 0, 0, 0]); // would-be VXLAN flags
+        pkt.extend_from_slice(&eth(0x0800, &v4([198, 51, 100, 9])));
+        let pkt_len = pkt.len() as u16;
+        pkt[2..4].copy_from_slice(&pkt_len.to_be_bytes());
+        let frame = eth(0x0800, &pkt);
+        assert!(
+            parse_l3(&frame).is_none(),
+            "tunnel payload beyond the declared UDP length must be rejected"
+        );
     }
 
     /// A synthetic Ethernet+IPv4+TCP frame the native producer accepts.
