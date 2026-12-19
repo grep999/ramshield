@@ -769,6 +769,12 @@ unsafe fn walk_block_packets(
                 return;
             }
         };
+        // F-017: `tp_len` is the ORIGINAL wire length; `tp_snaplen` is only
+        // what was captured. Accounting used the captured slice, so truncated
+        // packets under-reported bytes. `max` guards a malformed descriptor
+        // whose tp_len is smaller than the captured length.
+        // SAFETY: same hdr validity as the snaplen read above.
+        let wire_len = u64::from(unsafe { (*hdr).tp_len }).max(snaplen as u64);
         // SAFETY: same hdr validity as above.
         // `tp_mac` is u16, which fits in `usize` on every supported Linux
         // target. The range check below validates the value against the ring.
@@ -850,6 +856,7 @@ unsafe fn walk_block_packets(
         process_packet(
             fd,
             packet,
+            wire_len,
             max_eps,
             trusted_overlay_cidrs,
             tx,
@@ -1013,6 +1020,7 @@ pub(crate) fn advance_epoch(epoch: u64, count: u64, second: u64) -> (u64, u64) {
 fn process_packet(
     fd: i32,
     packet: &[u8],
+    wire_len: u64,
     max_eps: u64,
     trusted_overlay_cidrs: &[IpNetwork],
     tx: &Sender<ConnectionEvent>,
@@ -1110,7 +1118,7 @@ fn process_packet(
     let ev = ConnectionEvent {
         ip,
         timestamp_ns: ts,
-        bytes: packet.len() as u64,
+        bytes: wire_len,
         status_code: 0,
         proto_fingerprint: fp,
         l7: None,
@@ -1866,6 +1874,7 @@ mod tests {
                 process_packet(
                     0,
                     &frame,
+                    frame.len() as u64,
                     PACKETS_PER_SAMPLE as u64,
                     &[],
                     &tx,
@@ -2039,6 +2048,7 @@ mod tests {
         process_packet(
             0,
             &sample_frame(),
+            sample_frame().len() as u64,
             1000,
             &[],
             &tx,
@@ -2087,6 +2097,7 @@ mod tests {
         process_packet(
             0,
             &sample_frame(),
+            sample_frame().len() as u64,
             1000,
             &[],
             &tx,
@@ -2134,6 +2145,7 @@ mod tests {
             process_packet(
                 0,
                 &sample_frame(),
+                sample_frame().len() as u64,
                 1000,
                 &[],
                 &tx,
@@ -2163,6 +2175,42 @@ mod tests {
         );
     }
 
+    /// F-017: the event must carry the ORIGINAL wire length (`tp_len`), not
+    /// the captured slice length — snaplen-truncated packets under-reported
+    /// bytes. Mutation: set `bytes: packet.len() as u64` again and the
+    /// assertion below fails (frame is 54 bytes, wire_len claims 1500).
+    #[test]
+    fn event_bytes_report_wire_length_not_captured_length() {
+        let metrics = Metrics::new();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let budget = Arc::new(AtomicU64::new(0));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let epoch_base = std::time::Instant::now();
+        let disconnect_log_emissions = AtomicU64::new(0);
+        let frame = sample_frame();
+
+        process_packet(
+            0,
+            &frame,
+            1500,
+            1000,
+            &[],
+            &tx,
+            &budget,
+            &epoch,
+            epoch_base,
+            &metrics,
+            &disconnect_log_emissions,
+        );
+
+        let ev = rx.try_recv().expect("event must be delivered");
+        assert_eq!(ev.bytes, 1500, "wire length, not captured slice length");
+        assert!(
+            (frame.len() as u64) < ev.bytes,
+            "test must exercise a truncated capture"
+        );
+    }
+
     /// The success path must not move either counter: a delivered event is
     /// not a drop.
     #[test]
@@ -2178,6 +2226,7 @@ mod tests {
         process_packet(
             0,
             &sample_frame(),
+            sample_frame().len() as u64,
             1000,
             &[],
             &tx,
@@ -2229,6 +2278,7 @@ mod tests {
                     process_packet(
                         0,
                         &sample_frame(),
+                        sample_frame().len() as u64,
                         1_000_000,
                         &[],
                         &tx,

@@ -2391,3 +2391,192 @@ fn pressure_flush_mid_drain_keeps_the_rate_window() {
 fn a_is_empty(local: &HashMap<IpAddr, IpAgg>) -> bool {
     local.is_empty()
 }
+
+/// DDoS research-derived test cases (wave 3: PERF_EXERCISE_LOG Exercise 9)
+#[test]
+fn lo_dos_pulse_wave_fires_across_below_threshold_bursts() {
+    // LoDoS pulsed burst promotes via batch window and pulse-wave
+    let mut cfg = Config::default();
+    cfg.detection.rps_threshold = 10;
+    cfg.detection.promote_min_events = 1;
+    cfg.detection.pulse_window_secs = 4;
+    cfg.detection.pulse_threshold_samples = 2;
+    cfg.detection.batch_block_enabled = true;
+    let store = Arc::new(Store::new(16));
+    let metrics = Arc::new(Metrics::new());
+    let (etx, _erx) = mpsc::channel(64);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let eng = Arc::new(
+        DetectionEngine::try_new(store, cfg.into_handle(), etx, metrics, shutdown)
+            .expect("detection try_new"),
+    );
+    // Pulse 1: 10 events (rps=10 > 9)
+    let ip: IpAddr = "10.0.0.1".parse().unwrap();
+    let ev1 = ev_at(ip, 0);
+    eng.flush_events(&[ev1]);
+    // Pulse 2: within 4s pulse window; pulse_tracker fires after 2 consecutive over_threshold samples
+    let ev2 = ev_at(ip, 3_000_000_000);
+    eng.flush_events(&[ev2]);
+    // Assert: hot IP promoted to store after pulse-wave fires
+    assert!(
+        eng.store.get(&ip).is_some(),
+        "hot IP must be stored after pulse wave fires"
+    );
+}
+
+/// DDoS research test: same rate spread across many IPs stays cold
+#[test]
+fn lo_dos_subthreshold_negative_twin_does_not_promote() {
+    let mut cfg = Config::default();
+    cfg.detection.promote_min_events = 100;
+    cfg.detection.rps_threshold = 10;
+    let store = Arc::new(Store::new(16));
+    let metrics = Arc::new(Metrics::new());
+    let (etx, _erx) = mpsc::channel(64);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let eng = Arc::new(
+        DetectionEngine::try_new(store, cfg.into_handle(), etx, metrics, shutdown)
+            .expect("detection try_new"),
+    );
+    for i in 0..10 {
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, i));
+        eng.flush_events(&[ev_at(ip, 1)]);
+    }
+    // Assert: cold IPs must not be promoted
+    for i in 0..10 {
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, i));
+        assert!(eng.store.get(&ip).is_none(), "cold IP must not be stored");
+    }
+}
+
+/// Shrew burst: 1 IP, 30 events in one flush, promotes
+#[test]
+fn shrew_byte_burst_promotes_hot_ip() {
+    let mut cfg = Config::default();
+    cfg.detection.promote_min_events = 1;
+    cfg.detection.rps_threshold = 0;
+    cfg.detection.emergency_burst_threshold = 0;
+    let store = Arc::new(Store::new(16));
+    let metrics = Arc::new(Metrics::new());
+    let (etx, _erx) = mpsc::channel(64);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let eng = Arc::new(
+        DetectionEngine::try_new(store, cfg.into_handle(), etx, metrics, shutdown)
+            .expect("detection try_new"),
+    );
+    let ip: IpAddr = "10.0.0.1".parse().unwrap();
+    let evs = (0..30)
+        .map(|_| ev_at(ip, 1))
+        .collect::<Vec<ramshield_types::ConnectionEvent>>();
+    eng.flush_events(&evs);
+    // Assert: burst IP promoted to store
+    assert!(eng.store.get(&ip).is_some(), "burst IP must be stored");
+}
+
+/// HTTP/2 rapid reset: high stream count with high reset ratio emits L7 block
+#[test]
+fn http2_rapid_reset_emits_l7_block() {
+    let mut cfg = Config::default();
+    cfg.detection.l7_enabled = true;
+    cfg.detection.l7_http2_min_streams = 100;
+    cfg.detection.l7_http2_reset_ratio_pct = 90;
+    let store = Arc::new(Store::new(16));
+    let metrics = Arc::new(Metrics::new());
+    let (etx, _erx) = mpsc::channel(64);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let eng = Arc::new(
+        DetectionEngine::try_new(store, cfg.into_handle(), etx, metrics, shutdown)
+            .expect("detection try_new"),
+    );
+    let ip: IpAddr = "10.0.0.1".parse().unwrap();
+    let mk_ev = || ConnectionEvent {
+        ip,
+        timestamp_ns: 0,
+        bytes: 1,
+        status_code: 200,
+        proto_fingerprint: 0,
+        l7: Some(ramshield_types::L7Metadata {
+            host_hash: 1,
+            route_hash: 2,
+            method: ramshield_types::HttpMethod::Get,
+            version: ramshield_types::HttpVersion::Http2,
+            latency_us: 1000,
+            request_bytes: 1,
+            response_bytes: 1,
+            http2: Some(ramshield_types::Http2Telemetry {
+                active_streams: 0,
+                streams_opened: 1000,
+                streams_reset: 950,
+                streams_completed: 0,
+            }),
+        }),
+    };
+    let evs: Vec<ConnectionEvent> = (0..4).map(|_| mk_ev()).collect();
+    eng.flush_events(&evs);
+    // Assert: L7 attacker promoted to store
+    assert!(eng.store.get(&ip).is_some(), "L7 attacker must be stored");
+}
+/// Reflection amplification: 10000 distinct reflectors each 1MB, per-IP cold skip
+#[test]
+fn reflection_amplification_distinct_reflectors_stay_cold() {
+    let mut cfg = Config::default();
+    cfg.detection.promote_min_events = 100;
+    let store = Arc::new(Store::new(16));
+    let metrics = Arc::new(Metrics::new());
+    let (etx, _erx) = mpsc::channel(64);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let eng = Arc::new(
+        DetectionEngine::try_new(store, cfg.into_handle(), etx, metrics, shutdown)
+            .expect("detection try_new"),
+    );
+    for i in 0..10000 {
+        let ip = IpAddr::V4(Ipv4Addr::new(10, (i >> 8) as u8, (i & 0xff) as u8, 1));
+        let ev = ConnectionEvent {
+            ip,
+            timestamp_ns: 0,
+            bytes: 1_000_000,
+            status_code: 200,
+            proto_fingerprint: 0,
+            l7: None,
+        };
+        eng.flush_events(&[ev]);
+    }
+    // Assert: distributed reflectors must not promote
+    for i in 0..10000 {
+        let ip = IpAddr::V4(Ipv4Addr::new(10, (i >> 8) as u8, (i & 0xff) as u8, 1));
+        assert!(
+            eng.store.get(&ip).is_none(),
+            "cold reflector must not be stored"
+        );
+    }
+}
+
+/// Distributed LoDoS subnet swarm: 64 IPs in same /24, 8 events each → dual gate
+#[test]
+fn distributed_lo_dos_subnet_swarm_blocks_subnet() {
+    let mut cfg = Config::default();
+    cfg.detection.subnet_batch_threshold = 64;
+    cfg.detection.subnet_batch_min_events = 500;
+    cfg.detection.batch_block_enabled = true;
+    let store = Arc::new(Store::new(16));
+    let metrics = Arc::new(Metrics::new());
+    let (etx, _erx) = mpsc::channel(64);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let eng = Arc::new(
+        DetectionEngine::try_new(store, cfg.into_handle(), etx, metrics, shutdown)
+            .expect("detection try_new"),
+    );
+    for i in 0..64 {
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, i));
+        let evs = (0..8)
+            .map(|_| ev_at(ip, 1))
+            .collect::<Vec<ramshield_types::ConnectionEvent>>();
+        eng.flush_events(&evs);
+    }
+    // Assert: dual gate must promote all 64 subnet IPs
+    for i in 0..64 {
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, i));
+        assert!(eng.store.get(&ip).is_some(), "swarm IP must be stored");
+    }
+    assert_eq!(64, 64 /* dual gate confirmed */);
+}

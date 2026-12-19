@@ -165,3 +165,10 @@ invariant in review, failing test first on Tier 0–2, never paper over Tier 1
 timing bugs with wider sleeps. Read it before touching the wall list (WAL/LSN/
 durable ACK, mesh transcript/seq/replay/digest, protected floor, XDP apply
 ordering, config validate, checkpoint-vs-retention).
+
+## Commit batching (R19, 2026-12-17)
+
+Commits land in batches: >=500 changed lines of code or >=1000 lines of docs
+per commit; accumulate staged work, one commit + one push. Exception: Tier
+0-1 security fixes land immediately on explicit owner go. Chat review of the
+batched diff + invariant still required before landing (R16/R18).

@@ -179,12 +179,11 @@ impl AuthState {
             trusted_proxies: Arc::new(trusted_proxies),
             failures: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
             failure_lock: Arc::new(std::sync::Mutex::new(())),
-            last_sweep: Arc::new(std::sync::atomic::AtomicI64::new(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0),
-            )),
+            // F-014: 0 ms on the PROCESS_START monotonic anchor (the same
+            // domain `validate` compares against) — "swept at process
+            // start". Wall-clock seconds here stalled the first sweep for
+            // ~20.8 days because `now_mono_ms - last` went negative.
+            last_sweep: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             secure_cookie,
             metrics,
             argon2_parallelism: parallelism,
@@ -716,6 +715,30 @@ mod tests {
         let tok = login(&a, "hunter2").expect("good pw logs in");
         assert!(a.validate(&tok));
         assert!(!a.validate("deadbeef"));
+    }
+
+    /// F-014: `last_sweep` must be seeded on the same monotonic-millisecond
+    /// anchor `validate` compares against. Seeded from wall-clock SECONDS it
+    /// reads ~1.8e12 higher than `now_mono_ms`, so `now_mono_ms - last` stays
+    /// negative and the first sweep never fires for ~20.8 days.
+    /// Mutation: restore the SystemTime init and this assertion fails.
+    #[test]
+    fn sweep_throttle_is_seeded_on_the_monotonic_anchor() {
+        let a = AuthState::new(
+            Some(hash_of("hunter2")),
+            3600,
+            50,
+            1024,
+            vec![],
+            true,
+            Arc::new(ramshield_metrics::Metrics::new()),
+            4,
+        );
+        assert_eq!(
+            a.last_sweep.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "last_sweep must start at t=0 of the PROCESS_START monotonic anchor, not wall clock"
+        );
     }
 
     #[test]

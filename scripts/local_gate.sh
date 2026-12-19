@@ -52,9 +52,28 @@ done
 #    must name the preserved invariant (`preserves:` in the message, R2).
 tier_manifest="docs/development/TIER_MANIFEST.txt"
 if [[ -f "$tier_manifest" ]]; then
-    touched_tier=$(comm -12 \
-        <(git diff --name-only HEAD 2>/dev/null; git diff --cached --name-only 2>/dev/null; git diff --name-only HEAD~1 HEAD 2>/dev/null) \
-        <(sort -u "$tier_manifest") | sort -u)
+    # F-001: manifest entries are path PREFIXES (a dir entry ends with `/`),
+    # so `comm -12` exact-line matching never protected their descendants.
+    # Match per entry instead. Also diff the whole branch against its
+    # merge-base, not just the tip, or commits below the tip bypass R18.
+    tier_base=$(git merge-base HEAD origin/master 2>/dev/null || git rev-parse -q --verify 'HEAD~1' 2>/dev/null || true)
+    touched_tier=$(
+        {
+            git diff --name-only HEAD 2>/dev/null
+            git diff --cached --name-only HEAD 2>/dev/null
+            if [[ -n "$tier_base" ]]; then git diff --name-only "$tier_base" HEAD 2>/dev/null; fi
+        } | sort -u | while IFS= read -r f; do
+            [[ -z "$f" ]] && continue
+            while IFS= read -r entry; do
+                [[ -z "$entry" || "$entry" == \#* ]] && continue
+                if [[ "$entry" == */ ]]; then
+                    [[ "$f" == "$entry"* ]] && { printf '%s\n' "$f"; break; }
+                else
+                    [[ "$f" == "$entry" ]] && { printf '%s\n' "$f"; break; }
+                fi
+            done < "$tier_manifest"
+        done | sort -u
+    )
     if [[ -n "$touched_tier" ]]; then
         echo "[tier] R18 load-bearing surfaces touched:"
         echo "$touched_tier" | sed 's/^/       /'

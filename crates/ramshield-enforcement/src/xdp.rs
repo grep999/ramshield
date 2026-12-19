@@ -287,6 +287,15 @@ pub(crate) struct ReconcilePlan {
     pub missing: Vec<BlocklistKey>,
 }
 
+/// Reconcile fits the blocklist map only when the expected set fits it and,
+/// at exactly capacity, no expected key is missing (every missing key would
+/// force an LRU eviction of a live block and churn forever). A full map with
+/// nothing missing reconciles cleanly: the plan deletes stale keys and
+/// inserts nothing.
+fn reconcile_capacity_shortfall(expected: usize, missing: usize, capacity: usize) -> bool {
+    expected > capacity || (expected == capacity && missing > 0)
+}
+
 /// Enumerate the map once and compute the reconcile plan.
 ///
 /// The single walk yields both halves of the plan:
@@ -853,15 +862,6 @@ impl XdpApplier for AyaXdpApplier {
         let now_ns = monotonic_now_ns()?;
         let capacity = blocklist_capacity();
         for (name, expected) in [("BLOCKLIST", v4_keys), ("BLOCKLIST6", v6_keys)] {
-            // `>=` not `>`: at exactly capacity a single LRU eviction cannot be
-            // repaired by the missing-key insert below (it would evict another
-            // live key and churn forever). Surface the shortfall instead.
-            if expected.len() >= capacity {
-                return Err(EnforcementError::Xdp(format!(
-                    "{name} capacity exceeded: {} blocked IPs > {capacity} map slots — kernel projection incomplete",
-                    expected.len()
-                )));
-            }
             let expected: std::collections::HashSet<BlocklistKey> = expected.into_iter().collect();
             let stale_count = self.with_map(name, |m| {
                 let fd_raw = m.map().fd().as_fd().as_raw_fd();
@@ -878,6 +878,17 @@ impl XdpApplier for AyaXdpApplier {
                     &expected,
                 )
                 .map_err(MapError::from)?;
+                // Exactly-full is valid when every expected key is already
+                // resident (the plan is empty: no insert, no LRU eviction).
+                // Only a missing key at full capacity forces an eviction of a
+                // live block — refuse that instead of churning forever.
+                if reconcile_capacity_shortfall(expected.len(), plan.missing.len(), capacity) {
+                    return Err(MapError::from(std::io::Error::other(format!(
+                        "{name} capacity exceeded: {} blocked IPs, {} missing at {capacity} map slots — kernel projection incomplete",
+                        expected.len(),
+                        plan.missing.len()
+                    ))));
+                }
                 // Execute deletions after collection to avoid race conditions.
                 let stale_count = plan.stale.len();
                 for k in plan.stale.iter() {
@@ -1366,6 +1377,34 @@ mod tests {
         assert!(
             !plan.missing.contains(&bkey(0x1000)),
             "a resident expected key must not be re-inserted"
+        );
+    }
+
+    /// F-002: reconcile must accept a blocklist the kernel map holds EXACTLY
+    /// full when every expected key is already resident (no insert, no LRU
+    /// eviction), and refuse only a missing key at that size.
+    ///
+    /// The old guard was `expected.len() >= capacity`: it rejected the
+    /// already-resident full map and returned "capacity exceeded" when the
+    /// capacity was not in fact exceeded. Mutation: flip the helper back to
+    /// `expected >= capacity` and the first assertion fails.
+    #[test]
+    fn reconcile_capacity_shortfall_allows_exact_full_resident_map() {
+        assert!(
+            !reconcile_capacity_shortfall(4, 0, 4),
+            "exact-capacity map with nothing missing must reconcile"
+        );
+        assert!(
+            reconcile_capacity_shortfall(4, 1, 4),
+            "a missing key at exact capacity would evict a live block"
+        );
+        assert!(
+            reconcile_capacity_shortfall(5, 0, 4),
+            "an expected set larger than the map can never fit"
+        );
+        assert!(
+            !reconcile_capacity_shortfall(3, 1, 4),
+            "a missing key below capacity inserts without eviction"
         );
     }
 

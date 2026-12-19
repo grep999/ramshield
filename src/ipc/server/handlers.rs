@@ -740,7 +740,26 @@ fn handle_report_connections(req: Request, ctx: &RequestContext<'_>) -> Response
             let mut rejected = 0u32;
             let mut shed = 0u32;
             let mut tail_dropped = 0u32;
+            let batch_max = engine.config.load().ipc.batch_max as u32;
             for cr in events {
+                // F-012: every EXAMINED event counts against batch_max, shed
+                // included. The shed branch used to `continue` past the old
+                // bottom-of-loop check, so an all-shed batch bypassed the
+                // configured processing limit entirely.
+                let processed = batch_processed(accepted, rejected, shed);
+                if processed >= batch_max && total > processed {
+                    let dropped = total - processed;
+                    rejected += dropped;
+                    tail_dropped = dropped;
+                    dropped_events.fetch_add(dropped as u64, Ordering::Relaxed);
+                    engine.metrics.inc_rejected(dropped as u64); // F2
+                    engine.metrics.inc_ipc_event_drops(dropped as u64);
+                    trace!(
+                        tail_dropped = dropped,
+                        processed, total, "batch tail dropped at BATCH_MAX"
+                    );
+                    break;
+                }
                 let ev = ConnectionEvent {
                     ip: cr.ip, // typed on the wire (item 2): no per-event String alloc + parse
                     timestamp_ns: now,
@@ -802,22 +821,6 @@ fn handle_report_connections(req: Request, ctx: &RequestContext<'_>) -> Response
                         }
                     }
                 }
-                let batch_max = engine.config.load().ipc.batch_max as u32;
-                if accepted + rejected >= batch_max && total > accepted + rejected {
-                    let dropped = total - accepted - rejected;
-                    rejected += dropped;
-                    tail_dropped = dropped;
-                    dropped_events.fetch_add(dropped as u64, Ordering::Relaxed);
-                    engine.metrics.inc_rejected(dropped as u64); // F2
-                    engine.metrics.inc_ipc_event_drops(dropped as u64);
-                    trace!(
-                        tail_dropped = dropped,
-                        processed = accepted + rejected - dropped,
-                        total,
-                        "batch tail dropped at BATCH_MAX"
-                    );
-                    break;
-                }
             }
             // One DEBUG line per frame is a flood vector under attack
             // (measured: 382/s during a 120-frame barrage). Log every 64th
@@ -841,6 +844,14 @@ fn handle_report_connections(req: Request, ctx: &RequestContext<'_>) -> Response
         }
         _ => misrouted(ctx),
     }
+}
+
+/// F-012: every EXAMINED event counts against `ipc.batch_max` — shed events
+/// included. The batch loop used to count only `accepted + rejected`, and
+/// the shed branch `continue`d before that check, so an all-shed batch
+/// bypassed the configured processing limit entirely.
+fn batch_processed(accepted: u32, rejected: u32, shed: u32) -> u32 {
+    accepted.saturating_add(rejected).saturating_add(shed)
 }
 
 fn handle_flush(req: Request, ctx: &RequestContext<'_>) -> Response {
@@ -919,5 +930,16 @@ mod tests {
         // The watermark saturates instead of overflowing at absurd capacities.
         let wm_max = shed_watermark(usize::MAX);
         assert!(wm_max > 0, "saturating mul must not wrap to zero or panic");
+    }
+    /// F-012: shed events count against the batch budget.
+    /// Mutation: drop `shed` from batch_processed and the first assertion fails.
+    #[test]
+    fn batch_budget_counts_shed_events() {
+        assert_eq!(
+            batch_processed(2, 3, 5),
+            10,
+            "shed events must count toward the batch_max budget"
+        );
+        assert_eq!(batch_processed(u32::MAX, 1, 1), u32::MAX, "no overflow");
     }
 }

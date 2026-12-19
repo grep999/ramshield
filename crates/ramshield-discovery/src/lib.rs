@@ -577,12 +577,6 @@ impl Discovery {
         {
             return;
         }
-        // Service capacity gate: reject new service IDs before touching the map.
-        let has_capacity = self.service_profiles.contains_key(&ctx.service_id)
-            || self.service_profiles.len() < MAX_SERVICES;
-        if !has_capacity {
-            return;
-        }
         // Monotonic retention horizon: newest hour is the last key in the
         // ordered map, so no full-map scan is needed.
         let newest_hour = self
@@ -592,6 +586,25 @@ impl Discovery {
             .unwrap_or(ctx.hour_utc)
             .max(ctx.hour_utc);
         let retention_hour = newest_hour.saturating_sub(self.config.bucket_count() as u64 - 1);
+        // F-015: at the service ceiling, age every profile to the retention
+        // horizon and drop the ones with nothing left. prune_before used to
+        // run only for the service being written, so an expired profile held
+        // its slot forever and new services were rejected indefinitely.
+        // ponytail: a recently-active-but-empty profile keeps its slot until
+        // it ages out; a per-profile last-seen field is an owner decision
+        // (F-016 persistence change).
+        if self.service_profiles.len() >= MAX_SERVICES {
+            self.service_profiles.retain(|_, profile| {
+                profile.prune_before(retention_hour);
+                !profile.is_empty()
+            });
+        }
+        // Service capacity gate: reject new service IDs before touching the map.
+        let has_capacity = self.service_profiles.contains_key(&ctx.service_id)
+            || self.service_profiles.len() < MAX_SERVICES;
+        if !has_capacity {
+            return;
+        }
         // Drop entire expired hour buckets (O(expired buckets), not O(all keys)).
         while self
             .recorded_windows
@@ -1599,6 +1612,48 @@ mod tests {
         assert!(
             !d.service_profiles.contains_key(&ServiceId::new(64)),
             "service 65 must be rejected due to capacity"
+        );
+        let _ = fs::remove_file(p);
+    }
+
+    /// F-015: once the service ceiling is reached, profiles that have aged
+    /// entirely past the retention horizon must release their slot so new
+    /// services can still be learned. Mutation: remove the retain/prune block
+    /// from `record_completed_window` and service 999 is never admitted.
+    #[test]
+    fn expired_service_profiles_release_their_slot() {
+        let p = path();
+        let config = DiscoveryConfig {
+            observation_days: 1,
+            max_ports_per_hour: 256,
+            ..DiscoveryConfig::default()
+        };
+        let mut d = Discovery::open(&p, config).unwrap();
+        let record = |d: &mut Discovery, svc: u64, hour: u64| {
+            d.record_completed_window(
+                crate::RecordCompletedWindowCtx {
+                    service_id: ServiceId::new(svc),
+                    direction: TrafficDirection::Ingress,
+                    hour_utc: hour,
+                    packets: 1,
+                    bytes: 64,
+                    quality: crate::ObservationQuality::Clean,
+                    source_key: None,
+                    dest_key: None,
+                },
+                hour,
+            );
+        };
+        for i in 0..MAX_SERVICES as u64 {
+            record(&mut d, i, 10_000);
+        }
+        assert_eq!(d.service_profiles.len(), MAX_SERVICES);
+        // Advance one full retention horizon past the fill hour: every
+        // profile written at 10_000 is now wholly expired.
+        record(&mut d, 999, 10_000 + 24);
+        assert!(
+            d.service_profiles.contains_key(&ServiceId::new(999)),
+            "an expired profile must release its slot to a new service"
         );
         let _ = fs::remove_file(p);
     }

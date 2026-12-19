@@ -1,7 +1,13 @@
 # RamShield Engineering Constitution
 
-Status: design (audit-branch). Not an implementation patch.
-Target: master-11 working tree at `dfa7d95`.
+Status: HISTORICAL design record (audit-branch @ `dfa7d95`). Not an
+implementation patch, and NOT authoritative for the current tree.
+Target at writing time: master-11 working tree at `dfa7d95`.
+Current baseline when this note was added: master `06e8c3a2`.
+Obsolete here: §3 P0-A ("boot deadlock / inline `.await`") — enforcement
+now runs as a spawned actor (`src/engine/boot.rs`,
+`tokio::spawn(async move { enforcement.run(rx).await })`), so the inline
+`.await` starvation described below no longer exists.
 Rule: every later patch must leave an audit trail in source. The runbook
 (`docs/LOCKDOWN_RUNBOOK.md`) is the constitution, not the Rust fix.
 

@@ -14,7 +14,8 @@ grep -q 'fn inc_counter' crates/ramshield-xdp/ramshield-xdp-bpf/src/main.rs || f
 grep -q 'mod counter' crates/ramshield-xdp/ramshield-xdp-bpf/src/main.rs || fail 'XDP counter module missing'
 grep -Fq '(*geneve)' crates/ramshield-xdp/ramshield-xdp-bpf/src/main.rs || fail 'Geneve raw-pointer fix missing'
 grep -q 'pub fn snapshot' crates/ramshield-mesh/src/aworset.rs || fail 'mesh snapshot missing'
-grep -q 'ssrf_hay' src/engine/waf.rs || fail 'WAF Host-safe SSRF path missing'
+# F-020: the old WAF ssrf_hay grep pointed at src/engine/waf.rs, which does
+# not exist; RamShield has no inline HTTP WAF (L7 telemetry only). Removed.
 ! grep -q 'set syn_rate4' src/engine/synproxy.rs || fail 'SYN meter object regression'
 grep -q 'nft.*-c' src/engine/synproxy.rs || fail 'SYNPROXY preflight syntax check missing'
 grep -q 'hostNetwork: false' deploy/k8s/deployment.yaml || fail 'server Deployment must not use hostNetwork'

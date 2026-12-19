@@ -1,6 +1,6 @@
 # RamShield Fail-Safe Behavior Documentation
 
-This document describes the fail-safe policies implemented across RamShield's critical components. It was last checked against the source on 2026-12-02 (master HEAD `b6d9e4d4`); every claim below names the file it is about.
+This document describes the fail-safe policies implemented across RamShield's critical components. It was last checked against the source on 2026-12-02 (master HEAD `b6d9e4d4`); every claim below names the file it is about. Treat the 2026-12-02 check as a LEAD, not current truth: re-verify each claim against the checked-out HEAD (`06e8c3a2` at the time of this note) before relying on it.
 
 ## Executive Summary
 
