@@ -238,7 +238,7 @@ pub struct AworsetBlocklist {
     /// dot so a snapshot relay re-attaches the origin proof.
     entry_attest: DashMap<BlockKey, String>,
     /// F-023: per-key (removed_by, attestation) for tombstones.
-    tomb_attest: DashMap<BlockKey, (u32, String)>,
+    tomb_attest: DashMap<BlockKey, (u32, Option<String>)>,
     /// F-023: this node's Ed25519 signing key, when configured. Dots created
     /// here are attested at creation. OnceLock so a shared Arc can be seeded
     /// after construction (identity is fixed for the process).
@@ -576,7 +576,7 @@ impl AworsetBlocklist {
                     counter: entry.value().counter,
                 },
                 removed_by: self.tomb_attest.get(entry.key()).map(|t| t.0).unwrap_or(0),
-                attestation: self.tomb_attest.get(entry.key()).map(|t| t.1.clone()),
+                attestation: self.tomb_attest.get(entry.key()).and_then(|t| t.1.clone()),
             })
             .collect();
         let mut tombstone_epochs: Vec<_> = self
@@ -858,11 +858,12 @@ impl AworsetBlocklist {
                 removal_lsn: removal_lsn.unwrap_or(0),
                 created_at_epochs,
             });
-        // F-023: keep the removal proof alongside the tombstone for relays.
-        if let Some(attestation) = &delta.attestation {
-            self.tomb_attest
-                .insert(key, (delta.removed_by, attestation.clone()));
-        }
+        // F-023: keep remover identity AND proof alongside the tombstone.
+        // `removed_by` is stored even when the removal arrived unattested
+        // (sender-authenticated fast path / legacy) so a later snapshot never
+        // exports a bogus remover 0 that would fail verification downstream.
+        self.tomb_attest
+            .insert(key, (delta.removed_by, delta.attestation.clone()));
         // ponytail: avoid let-chains; drop the DashMap guard before remove.
         if self
             .entries
@@ -870,6 +871,7 @@ impl AworsetBlocklist {
             .is_some_and(|entry| entry.value().0 <= delta.dot.counter)
         {
             let _ = self.entries.remove(&key);
+            self.entry_attest.remove(&key);
         }
         // CONC-001/glm-review: `changed == false` also covers a benign duplicate
         // redelivery (counter <= existing counter). The boolean is ACCEPTANCE,
@@ -1076,6 +1078,9 @@ impl AworsetBlocklist {
             }
             false // remove tombstone
         });
+        // F-023: collected tombstones must not leave orphaned removal proofs.
+        self.tomb_attest
+            .retain(|key, _| self.tombstones.contains_key(key));
     }
 
     /// Bounded maintenance: prune expired dots, then collect stable tombstones.
@@ -2599,5 +2604,86 @@ mod gc_lsn_tests {
             attestation: None,
         };
         assert!(mesh.merge_unblock_delta(&upd));
+    }
+
+    /// F-023: attestation lifecycle — authored ops carry proofs, tombstones
+    /// keep (removed_by, proof) across unblock, and a newer unattested re-block
+    /// clears a stale proof from an older dot under the same key.
+    #[test]
+    fn attestation_lifecycle_across_unblock_and_reblock() {
+        use crate::attest;
+        let seed1 = [11u8; 32];
+        let sk1 = ed25519_dalek::SigningKey::from_bytes(&seed1);
+        let vk1 = sk1.verifying_key();
+        let mesh = AworsetBlocklist::new(1);
+        mesh.set_signing_seed(seed1);
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 9));
+
+        let ban = mesh.record_ban(ip, 60_000, 2);
+        let snap = mesh.export_snapshot();
+        let exported = snap
+            .blocks
+            .iter()
+            .find(|b| b.ip == ip)
+            .expect("block exported");
+        let sig = exported
+            .attestation
+            .as_deref()
+            .expect("authored block attested");
+        assert!(attest::verify_block(&vk1, exported, sig));
+
+        let unblocks = mesh.prepare_unban(ip);
+        assert_eq!(unblocks.len(), 1);
+        let unblock = &unblocks[0];
+        assert_eq!(unblock.removed_by, 1);
+        assert!(attest::verify_unblock(
+            &vk1,
+            1,
+            unblock,
+            unblock.attestation.as_deref().expect("removal attested"),
+        ));
+        // Remote node merges OUR attested removal: round-trips remover + proof.
+        let remote = AworsetBlocklist::new(2);
+        let mut remote_block = ban.clone();
+        remote_block.attestation = None; // sender-authenticated fast path
+        assert!(remote.merge_delta(&remote_block));
+        assert!(remote.merge_unblock_delta(unblock));
+        let remote_snap = remote.export_snapshot();
+        let tomb = remote_snap
+            .unblocks
+            .iter()
+            .find(|u| u.ip == ip)
+            .expect("tombstone exported");
+        assert_eq!(tomb.removed_by, 1);
+        assert!(tomb.attestation.is_some());
+
+        // Re-block the same key with a newer UNATTESTED dot: stale proof cleared.
+        let mut reblock = ClusterBlockDelta {
+            ip,
+            dot: ClusterDot {
+                node_id: 1,
+                incarnation: ban.dot.incarnation,
+                counter: ban.dot.counter + 1,
+            },
+            created_at_ms: ban.created_at_ms + 10,
+            expires_at_ms: ban.expires_at_ms + 10,
+            tier: 2,
+            attestation: None,
+        };
+        assert!(remote.merge_delta(&reblock));
+        let after = remote.export_snapshot();
+        let b = after.blocks.iter().find(|b| b.ip == ip).expect("reblocked");
+        assert!(b.attestation.is_none(), "stale proof must not survive");
+        // Attested newer dot stores its own proof.
+        reblock.dot.counter += 1;
+        reblock.attestation = Some(attest::sign_block(&sk1, &reblock));
+        assert!(remote.merge_delta(&reblock));
+        let after = remote.export_snapshot();
+        let b = after.blocks.iter().find(|b| b.ip == ip).expect("reblocked");
+        assert!(attest::verify_block(
+            &vk1,
+            b,
+            b.attestation.as_deref().expect("proof attached"),
+        ));
     }
 }

@@ -984,6 +984,12 @@ impl MeshHandle {
                             if m.removed_by == sender_node_id {
                                 return true;
                             }
+                            if m.removed_by == 0
+                                && m.attestation.is_none()
+                                && m.origin_node_id == sender_node_id
+                            {
+                                return true; // legacy, first-party WAL mutation
+                            }
                             let Some(vk) = self.vk_of(m.removed_by) else {
                                 return false;
                             };
@@ -1040,10 +1046,23 @@ impl MeshHandle {
         };
         let unblock_ok = |delta: &ClusterUnblockDelta| -> bool {
             // F-023: an Unblock is authored by its REMOVER. If the remover is
-            // the envelope sender, the frame signature binds it. Any other
-            // claimed remover (a relayed third-party removal, or the attacker
-            // claiming THIS node removed) must carry that remover's attestation.
+            // the envelope sender, the frame signature binds it. A legacy
+            // pre-attestation tombstone (removed_by 0, no proof) is accepted
+            // as part of an authenticated frame during the migration window.
+            // Any other claimed remover (a relayed third-party removal, or
+            // the attacker claiming THIS node removed) must carry that
+            // remover's attestation.
             if delta.removed_by == sender_node_id {
+                return true;
+            }
+            if delta.removed_by == 0
+                && delta.attestation.is_none()
+                && delta.dot.node_id == sender_node_id
+            {
+                // Legacy tombstone (pre-attestation) for the SENDER's own dot:
+                // first-party removal, already sender-authoritative. A legacy
+                // tombstone claiming a FOREIGN dot cannot be attributed and is
+                // rejected.
                 return true;
             }
             let Some(vk) = self.vk_of(delta.removed_by) else {
@@ -1997,10 +2016,21 @@ impl MeshHandle {
         // are authenticated by the frame signature itself.
         let attested = match &env.body {
             WireMessage::Standard(m) => self.origins_attested(env.node_id, m),
+            // Exhaustive on purpose: a NEW variant carrying deltas must
+            // declare its attestation rule here instead of silently passing.
             WireMessage::Recovery(RecoveryWireMessage::Frame {
-                blocks, unblocks, ..
+                generation: _,
+                recovery_id: _,
+                boundary_lsn: _,
+                snapshot_digest: _,
+                frame_index: _,
+                frame_count: _,
+                blocks,
+                unblocks,
             }) => self.deltas_attested(env.node_id, blocks, unblocks),
-            _ => true,
+            WireMessage::Recovery(
+                RecoveryWireMessage::Complete { .. } | RecoveryWireMessage::Resync { .. },
+            ) => true,
         };
         if !attested {
             warn!(
@@ -2706,8 +2736,25 @@ fn canonical_snapshot_digest(snapshot: &AworsetSnapshot) -> std::io::Result<Stri
     // are not transmitted, so hashing them would make every completion fail
     // the moment unblock/ack state exists.
     let projection = AworsetSnapshot {
-        blocks: snapshot.blocks.clone(),
-        unblocks: snapshot.unblocks.clone(),
+        // F-023: attestations are PROOFS, not replicated state. Two nodes
+        // that hold identical CRDT state but learned a proof differently
+        // (legacy replay vs attested wire) must not diverge on digest.
+        blocks: snapshot
+            .blocks
+            .iter()
+            .map(|b| ClusterBlockDelta {
+                attestation: None,
+                ..b.clone()
+            })
+            .collect(),
+        unblocks: snapshot
+            .unblocks
+            .iter()
+            .map(|u| ClusterUnblockDelta {
+                attestation: None,
+                ..u.clone()
+            })
+            .collect(),
         ..AworsetSnapshot::default()
     };
     let canonical = canonical_snapshot(projection)
@@ -5113,6 +5160,164 @@ mod f55_security_tests {
             assert!(
                 c.drain().await.is_empty(),
                 "attestation under the relay's key must not vouch for the author"
+            );
+            c.shutdown();
+        });
+    }
+
+    /// F-023: legacy tombstones, forged removers and WalBatch mutations obey
+    /// the same author-attestation rules as Sync blocks.
+    #[test]
+    fn legacy_tombstone_and_walbatch_attestation_rules() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let (peer_a, peer_b, priv_a, priv_b) = peer_config();
+            let (c, addr) = receiver_for(vec![peer_a.clone(), peer_b.clone()]).await;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_millis() as u64;
+
+            // (a) legacy tombstone for the SENDER's own dot: accepted.
+            let own_dot = crate::aworset::ClusterUnblockDelta {
+                ip: IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 30)),
+                dot: crate::aworset::ClusterDot {
+                    node_id: 1,
+                    incarnation: uuid::Uuid::from_u128(0x5151),
+                    counter: 4,
+                },
+                removed_by: 0,
+                attestation: None,
+            };
+            let envelope = signed_envelope(
+                &priv_a,
+                1,
+                3,
+                1,
+                None,
+                WireMessage::Standard(MeshMessage::Sync {
+                    blocks: Vec::new(),
+                    unblocks: vec![own_dot],
+                }),
+            );
+            send_raw(addr, &envelope).await;
+            assert_eq!(
+                c.drain().await.len(),
+                1,
+                "own-dot legacy tombstone accepted"
+            );
+
+            // (b) legacy tombstone claiming a FOREIGN dot: rejected.
+            let foreign_dot = crate::aworset::ClusterUnblockDelta {
+                ip: IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 31)),
+                dot: crate::aworset::ClusterDot {
+                    node_id: 2,
+                    incarnation: uuid::Uuid::from_u128(0x5252),
+                    counter: 4,
+                },
+                removed_by: 0,
+                attestation: None,
+            };
+            let envelope = signed_envelope(
+                &priv_a,
+                1,
+                3,
+                2,
+                None,
+                WireMessage::Standard(MeshMessage::Sync {
+                    blocks: Vec::new(),
+                    unblocks: vec![foreign_dot.clone()],
+                }),
+            );
+            send_raw(addr, &envelope).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                c.drain().await.is_empty(),
+                "unattested foreign-dot legacy tombstone must be rejected"
+            );
+
+            // (c) peer B's removal relayed by A with A's signature: rejected
+            // (wrong key for the claimed remover).
+            let removed_by_b = crate::aworset::ClusterUnblockDelta {
+                removed_by: 2,
+                attestation: Some(crate::attest::sign_unblock(&priv_a, 2, &foreign_dot)),
+                ..foreign_dot.clone()
+            };
+            let envelope = signed_envelope(
+                &priv_a,
+                1,
+                3,
+                3,
+                None,
+                WireMessage::Standard(MeshMessage::Sync {
+                    blocks: Vec::new(),
+                    unblocks: vec![removed_by_b],
+                }),
+            );
+            send_raw(addr, &envelope).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                c.drain().await.is_empty(),
+                "relay key must not attest remover"
+            );
+
+            // (d) WalBatch mutation attributed to node 2: unattested rejected,
+            // attested by node 2 accepted. Fresh receiver: earlier rejected
+            // frames must not perturb the sequence window under test.
+            c.shutdown();
+            let (c, _addr) = receiver_for(vec![peer_a.clone(), peer_b.clone()]).await;
+            let mutation = crate::transport::ReplicatedMeshMutation {
+                source_lsn: 1,
+                origin_node_id: 2,
+                origin_incarnation: uuid::Uuid::from_u128(0x6262).to_string(),
+                origin_counter: 8,
+                ip: IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 32)),
+                action: crate::transport::MeshMutationKind::Block,
+                created_at_ms: now_ms,
+                expires_at_ms: Some(now_ms + 60_000),
+                tier: 2,
+                removed_by: 0,
+                attestation: None,
+            };
+            // (d) WalBatch mutations obey the same author rule, checked
+            // directly on the handle (queue wiring for batches is covered by
+            // the WAL cursor tests below).
+            let unattested = MeshMessage::WalBatch {
+                source_node_id: 1,
+                start_lsn: 1,
+                end_lsn: 1,
+                mutations: vec![mutation.clone()],
+            };
+            assert!(
+                !c.origins_attested(1, &unattested),
+                "unattested foreign-origin WalBatch mutation must be rejected"
+            );
+            let synthetic = crate::aworset::ClusterBlockDelta {
+                ip: mutation.ip,
+                dot: crate::aworset::ClusterDot {
+                    node_id: 2,
+                    incarnation: uuid::Uuid::from_u128(0x6262),
+                    counter: 8,
+                },
+                created_at_ms: mutation.created_at_ms,
+                expires_at_ms: mutation.expires_at_ms.unwrap(),
+                tier: mutation.tier,
+                attestation: None,
+            };
+            let mut attested = mutation.clone();
+            attested.attestation = Some(crate::attest::sign_block(&priv_b, &synthetic));
+            let attested_msg = MeshMessage::WalBatch {
+                source_node_id: 1,
+                start_lsn: 1,
+                end_lsn: 1,
+                mutations: vec![attested],
+            };
+            assert!(
+                c.origins_attested(1, &attested_msg),
+                "author-attested WalBatch mutation must be accepted"
             );
             c.shutdown();
         });

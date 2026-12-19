@@ -136,6 +136,12 @@ mod tests {
         let mut tampered = delta.clone();
         tampered.tier = 0;
         assert!(!verify_block(&vk, &tampered, &sig));
+        let mut tampered = delta.clone();
+        tampered.dot.node_id = 8;
+        assert!(!verify_block(&vk, &tampered, &sig));
+        let mut tampered = delta.clone();
+        tampered.dot.incarnation = uuid::Uuid::from_u128(0xAB);
+        assert!(!verify_block(&vk, &tampered, &sig));
         // Garbage attestation never panics.
         assert!(!verify_block(&vk, &delta, "zz"));
         assert!(!verify_block(&vk, &delta, ""));
@@ -161,6 +167,12 @@ mod tests {
         // The removed dot is bound.
         let mut tampered = delta.clone();
         tampered.dot.counter = 6;
+        assert!(!verify_unblock(&vk, 7, &tampered, &sig));
+        let mut tampered = delta.clone();
+        tampered.dot.node_id = 10;
+        assert!(!verify_unblock(&vk, 7, &tampered, &sig));
+        let mut tampered = delta.clone();
+        tampered.dot.incarnation = uuid::Uuid::from_u128(0xBC);
         assert!(!verify_unblock(&vk, 7, &tampered, &sig));
     }
 }
