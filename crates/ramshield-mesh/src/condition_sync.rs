@@ -3,12 +3,15 @@
 //! This module implements the per-peer scheduling policy used by the mesh
 //! transport. The transport owns one planner per configured peer and invokes
 //! `condition`, `take_due`, and `complete` around bounded snapshot/send work.
-//! Acceptance coverage (F-026, crates/ramshield-mesh/tests/):
-//! - network-fault: duplicate convergence over real TCP
-//!   (`three_node_duplicate_converges_over_real_tcp`), dropped frame + resend
-//!   (`dropped_frame_converges_after_resend_over_real_tcp`), crash-before-ACK
-//!   restart and recovery-proof gating (tests/mesh_fault_injection.rs);
-//! - concurrent pagination: `concurrent_mutation_while_paginating_snapshot_converges`.
+//! Acceptance coverage (F-026, crates/ramshield-mesh/tests/) — NARROW claims:
+//! - duplicate convergence over real TCP (`three_node_duplicate_converges_over_real_tcp`),
+//!   a FAILED write while the peer is down + resend after it binds
+//!   (`dropped_frame_converges_after_resend_over_real_tcp` — not a lost-ACK drop),
+//!   crash-before-ACK restart and recovery-proof gating (mesh_fault_injection.rs);
+//! - `concurrent_mutation_while_paginating_snapshot_converges` pages a
+//!   snapshot with SEQUENTIAL manual Sync frames and a live Block between
+//!   pages; it does NOT exercise live pagination interleave, recovery
+//!   assembly, or the scheduler's own repair loop.
 //! Still UNPROVEN and still a release-gate gap: prolonged partition with
 //! reconnect, peer restart mid-recovery, and simultaneous bidirectional
 //! recovery. Until those tests exist, treat mesh convergence as experimental.

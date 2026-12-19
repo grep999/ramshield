@@ -121,6 +121,7 @@ impl EnforcementService {
                             );
                         }
                     }
+                    self.retry_pending_block_projection();
                     self.expire_due().await;
                     let now_unix = SystemTime::now()
                         .duration_since(UNIX_EPOCH)

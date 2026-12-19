@@ -921,6 +921,13 @@ impl EnforcementService {
                             error = %e,
                             "block committed to WAL but store projection failed; reconcile/replay will repair"
                         );
+                        // F-013 (review): queue the command so the tick loop
+                        // retries the Store projection instead of waiting for
+                        // a restart replay. Bounded; overflow stays WAL-only.
+                        const PENDING_PROJECTION_CAP: usize = 4096;
+                        if self.pending_block_projection.len() < PENDING_PROJECTION_CAP {
+                            self.pending_block_projection.push(cmd.clone());
+                        }
                         let result = EnforceResult {
                             decision_id: cmd.decision_id,
                             committed: true,
@@ -966,6 +973,9 @@ impl EnforcementService {
                 Ok(result)
             }
             EnforceAction::Unblock => {
+                // F-013 (review): an operator unblock must not be resurrected
+                // by a queued projection retry for the same IP.
+                self.pending_block_projection.retain(|c| c.ip != cmd.ip);
                 // Domain split: a CIDR unblock is a prefix release and MUST NOT
                 // clear IpRecord/blocked_ips/drops/IP-TTL/mesh state for
                 // cmd.ip. Only the explicit-IP path touches IP state.
@@ -1096,13 +1106,39 @@ impl EnforcementService {
     }
 }
 
-#[cfg(all(test, feature = "xdp"))]
-mod rsq01_projection_tests {
-    use super::{EnforcementError, EnforcementService, ip_projection_evicted};
+impl EnforcementService {
+    /// F-013 (review): tick-loop retry of Store projection for blocks whose
+    /// WAL record is already durable. On success the XDP projection is marked
+    /// stale so the regular reconcile re-arms the kernel map from the Store.
+    pub(crate) fn retry_pending_block_projection(&mut self) {
+        if self.pending_block_projection.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_block_projection);
+        let now_ns = ramshield_types::unix_now_ns();
+        for cmd in pending {
+            match self.commit_block_state(&cmd, now_ns) {
+                Ok(()) => {
+                    tracing::warn!(
+                        ip = %cmd.ip,
+                        decision_id = %cmd.decision_id,
+                        "queued block projection repaired; XDP reconcile will re-arm"
+                    );
+                    self.metrics.mark_xdp_projection_stale();
+                }
+                Err(_) => self.pending_block_projection.push(cmd),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod f013_durability_tests {
+    use super::{EnforcementError, EnforcementService};
 
     /// F-013: post-durable storage errors (capacity admission race) are
     /// reported committed-not-applied; pre-durable validation errors still
-    /// fail the command.
+    /// fail the command. Ungated so the DEFAULT build compiles and runs it.
     #[test]
     fn post_durable_storage_error_classifies_storage_only() {
         assert!(EnforcementService::post_durable_storage_error(
@@ -1112,6 +1148,11 @@ mod rsq01_projection_tests {
             &EnforcementError::InvalidCommand("bad".into())
         ));
     }
+}
+
+#[cfg(all(test, feature = "xdp"))]
+mod rsq01_projection_tests {
+    use super::ip_projection_evicted;
 
     /// RSQ-01 regression: the LRU-eviction staleness gate keys on the IP map's
     /// own ceiling and never fires for CIDR installs — not on the CIDR trie size,

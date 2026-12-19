@@ -51,11 +51,25 @@ fn build_config(section: &BgpSection) -> Result<BgpConfig, String> {
         .announce_prefixes
         .iter()
         .map(|p| {
-            p.parse::<ramshield_types::IpNetwork>()
-                .map_err(|e| format!("bgp.announce_prefixes '{p}': {e}"))
+            let net = p
+                .parse::<ramshield_types::IpNetwork>()
+                .map_err(|e| format!("bgp.announce_prefixes '{p}': {e}"))?;
+            // F-008 (review): RTBH here is IPv4-only; a v6 prefix would be
+            // silently inert, so refuse it instead of pretending it authorizes.
+            if matches!(net.addr(), IpAddr::V6(_)) {
+                return Err(format!(
+                    "bgp.announce_prefixes '{p}': IPv6 is not supported (RTBH here is IPv4-only)"
+                ));
+            }
+            Ok(net)
         })
         .collect::<Result<Vec<_>, String>>()?;
     cfg.max_rtbh_announcements = section.max_rtbh_announcements;
+    if cfg.max_rtbh_announcements == 0 && section.announce_blocks {
+        return Err(
+            "bgp.max_rtbh_announcements = 0 would silently disable every announcement".to_string(),
+        );
+    }
     cfg.keepalive_time = if section.keepalive_time == 0 {
         section.hold_time / 3
     } else {
@@ -256,15 +270,7 @@ async fn reconcile(
     // F-008: only operator-authorized prefixes may be blackholed. A blocked
     // SOURCE address is not, by itself, authorization to tell the upstream to
     // discard traffic DESTINED to it; an empty list announces nothing.
-    let current: HashSet<Ipv4Addr> = blocked
-        .iter()
-        .copied()
-        .filter(|v4| {
-            cfg.rtbh_authorized_prefixes
-                .iter()
-                .any(|net| net.contains(IpAddr::V4(*v4)))
-        })
-        .collect();
+    let current = authorized_rtbh_addrs(&blocked, &cfg.rtbh_authorized_prefixes);
     let candidates = rtbh_announce_candidates(&current, cfg.max_rtbh_announcements, announced);
     let suppressed = current
         .len()
@@ -288,6 +294,20 @@ async fn reconcile(
         metrics.bgp_announce_total.fetch_add(1, Ordering::Relaxed);
         announced.insert(*ip);
     }
+    // F-008 (review): honour a REDUCED cap — announced entries beyond the cap
+    // are still authorized, but must not stay announced past the operator's
+    // limit. Deterministic withdrawal keeps converge idempotent.
+    if announced.len() > cfg.max_rtbh_announcements {
+        let mut over: Vec<Ipv4Addr> = announced.iter().copied().collect();
+        over.sort_unstable();
+        for ip in over.into_iter().skip(cfg.max_rtbh_announcements) {
+            let buf = withdraw_rtbh(&ip.to_string(), cfg.local_asn, cfg.peer_asn)
+                .map_err(|e| e.to_string())?;
+            session.send_bytes(&buf).await.map_err(|e| e.to_string())?;
+            metrics.bgp_withdraw_total.fetch_add(1, Ordering::Relaxed);
+            announced.remove(&ip);
+        }
+    }
     let stale: Vec<Ipv4Addr> = announced.difference(&current).copied().collect();
     for ip in stale {
         let buf = withdraw_rtbh(&ip.to_string(), cfg.local_asn, cfg.peer_asn)
@@ -297,6 +317,23 @@ async fn reconcile(
         announced.remove(&ip);
     }
     Ok(())
+}
+
+/// F-008: the opt-in prefix gate itself, extracted so a mutation (dropping the
+/// filter) reddens a test — feeds `rtbh_announce_candidates`.
+fn authorized_rtbh_addrs(
+    blocked: &HashSet<Ipv4Addr>,
+    authorized_prefixes: &[ramshield_types::IpNetwork],
+) -> HashSet<Ipv4Addr> {
+    blocked
+        .iter()
+        .copied()
+        .filter(|v4| {
+            authorized_prefixes
+                .iter()
+                .any(|net| net.contains(IpAddr::V4(*v4)))
+        })
+        .collect()
 }
 
 /// F-008: which blocked addresses may be announced right now — pristine pure
@@ -360,7 +397,8 @@ mod tests {
     }
 
     /// F-008: announcements are opt-in per authorized prefix and hard-capped.
-    /// Mutation: drop the prefix filter or the cap and these assertions fail.
+    /// The filter runs through `authorized_rtbh_addrs` itself (the helper
+    /// reconcile calls) so deleting the filter reddens this test.
     #[test]
     fn rtbh_candidates_are_prefix_authorized_and_capped() {
         let authorized: Vec<ramshield_types::IpNetwork> = vec!["203.0.113.0/24".parse().unwrap()];
@@ -371,16 +409,13 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let current: HashSet<Ipv4Addr> = blocked
-            .iter()
-            .copied()
-            .filter(|v4| authorized.iter().any(|n| n.contains(IpAddr::V4(*v4))))
-            .collect();
+        let current = authorized_rtbh_addrs(&blocked, &authorized);
         assert_eq!(
             current.len(),
             2,
             "198.51.100.9 is outside the authorized prefix"
         );
+        assert!(current.contains(&Ipv4Addr::new(203, 0, 113, 5)));
 
         let none = HashSet::new();
         let all = rtbh_announce_candidates(&current, 16, &none);
@@ -394,16 +429,27 @@ mod tests {
         announced.insert(Ipv4Addr::new(203, 0, 113, 5));
         assert!(rtbh_announce_candidates(&current, 1, &announced).is_empty());
         // Empty authorization list filters every blocked IP out.
-        let empty_auth: Vec<ramshield_types::IpNetwork> = vec![];
-        let admitted: HashSet<Ipv4Addr> = blocked
-            .iter()
-            .copied()
-            .filter(|v4| empty_auth.iter().any(|n| n.contains(IpAddr::V4(*v4))))
-            .collect();
         assert!(
-            admitted.is_empty(),
+            authorized_rtbh_addrs(&blocked, &[]).is_empty(),
             "no authorized prefixes -> announce nothing"
         );
+    }
+
+    /// F-008 (review): a v6 prefix is inert for IPv4 RTBH — config error.
+    #[test]
+    fn build_config_rejects_v6_announce_prefix() {
+        let mut s = section();
+        s.announce_prefixes = vec!["2001:db8::/32".into()];
+        assert!(build_config(&s).is_err());
+    }
+
+    /// F-008 (review): a zero announcement cap with announce_blocks on would
+    /// silently disable announcements — config error, not tick spam.
+    #[test]
+    fn build_config_rejects_zero_announcement_cap() {
+        let mut s = section();
+        s.max_rtbh_announcements = 0;
+        assert!(build_config(&s).is_err());
     }
 
     /// F-008: an unparsable authorized prefix is a config error, not silence.

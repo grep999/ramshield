@@ -1102,10 +1102,14 @@ fn process_packet(
     // F-011 (review): max_eps < 4 rounds the reserve to zero and ordinary
     // traffic could take the whole budget again — always reserve at least one
     // slot for SYN when the budget is positive.
+    // max_eps == 1: the single slot is SYN's (documented priority); for
+    // budgets >= 2 ordinary traffic always keeps at least one slot.
     let syn_reserve = if max_eps == 0 {
         0
+    } else if max_eps == 1 {
+        1
     } else {
-        (max_eps / 4).max(1)
+        (max_eps / 4).max(1).min(max_eps - 1)
     };
     let admit_cap = if syn {
         max_eps
@@ -1292,14 +1296,15 @@ fn parse_ipv4(
     if proto == 17 && frame.len() >= l4 + 8 {
         let sport = u16::from_be_bytes([frame[l4], frame[l4 + 1]]);
         let dport = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]);
-        // F-010: honor the UDP datagram's own length. Bytes past it are not
-        // part of the datagram and must never be parsed as tunnel payload.
-        let udp_len = u16::from_be_bytes([frame[l4 + 4], frame[l4 + 5]]) as usize;
-        if udp_len < 8 || l4.saturating_add(udp_len) > frame.len() {
-            return None;
-        }
-        let frame = &frame[..l4 + udp_len];
+        // F-010 (review): the UDP-length bound applies ONLY to the tunnel
+        // payloads below — a plain UDP datagram with a malformed length must
+        // fall through to the non-tunnel path, not vanish from detection.
         if sport == 4789 || dport == 4789 {
+            let udp_len = u16::from_be_bytes([frame[l4 + 4], frame[l4 + 5]]) as usize;
+            if udp_len < 8 || l4.saturating_add(udp_len) > frame.len() {
+                return None;
+            }
+            let frame = &frame[..l4 + udp_len];
             if frame.len() < l4 + 16 || frame[l4 + 8] & 0x08 == 0 {
                 return None;
             }
@@ -1316,6 +1321,11 @@ fn parse_ipv4(
                 }
             }
         } else if sport == 6081 || dport == 6081 {
+            let udp_len = u16::from_be_bytes([frame[l4 + 4], frame[l4 + 5]]) as usize;
+            if udp_len < 8 || l4.saturating_add(udp_len) > frame.len() {
+                return None;
+            }
+            let frame = &frame[..l4 + udp_len];
             if frame.len() < l4 + 8 {
                 return None;
             }
@@ -1455,13 +1465,14 @@ fn parse_ipv6(
     if !fragmented && next == 17 && frame.len() >= cursor + 8 {
         let sport = u16::from_be_bytes([frame[cursor], frame[cursor + 1]]);
         let dport = u16::from_be_bytes([frame[cursor + 2], frame[cursor + 3]]);
-        // F-010: bound tunnel payload parsing by the UDP datagram length.
-        let udp_len = u16::from_be_bytes([frame[cursor + 4], frame[cursor + 5]]) as usize;
-        if udp_len < 8 || cursor.saturating_add(udp_len) > frame.len() {
-            return None;
-        }
-        let frame = &frame[..cursor + udp_len];
+        // F-010 (review): bound ONLY the tunnel payloads by the UDP length;
+        // plain UDP with a malformed length falls through to detection.
         if sport == 4789 || dport == 4789 {
+            let udp_len = u16::from_be_bytes([frame[cursor + 4], frame[cursor + 5]]) as usize;
+            if udp_len < 8 || cursor.saturating_add(udp_len) > frame.len() {
+                return None;
+            }
+            let frame = &frame[..cursor + udp_len];
             if frame.len() < cursor + 16 || frame[cursor + 8] & 0x08 == 0 {
                 return None;
             }
@@ -1477,6 +1488,11 @@ fn parse_ipv6(
                 }
             }
         } else if sport == 6081 || dport == 6081 {
+            let udp_len = u16::from_be_bytes([frame[cursor + 4], frame[cursor + 5]]) as usize;
+            if udp_len < 8 || cursor.saturating_add(udp_len) > frame.len() {
+                return None;
+            }
+            let frame = &frame[..cursor + udp_len];
             if frame.len() < cursor + 8 || frame[cursor] >> 6 != 0 {
                 return None;
             }
@@ -2158,6 +2174,26 @@ mod tests {
             parse_l3(&frame).is_none(),
             "tunnel payload beyond the declared UDP length must be rejected"
         );
+    }
+
+    /// F-010 (review): the UDP-length bound belongs to the TUNNEL branches
+    /// only — a plain UDP datagram with a malformed length must still be
+    /// classified (proto 17), not silently rejected out of detection.
+    /// Mutation: hoist the udp_len check above the port match and this is None.
+    #[test]
+    fn plain_udp_with_bad_length_is_still_detected() {
+        let mut pkt = v4([203, 0, 113, 5]);
+        pkt[9] = 17;
+        pkt.extend_from_slice(&1234u16.to_be_bytes()); // sport
+        pkt.extend_from_slice(&443u16.to_be_bytes()); // dport (not a tunnel)
+        pkt.extend_from_slice(&0u16.to_be_bytes()); // udp_len: malformed
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        let total = pkt.len() as u16;
+        pkt[2..4].copy_from_slice(&total.to_be_bytes());
+        let frame = eth(0x0800, &pkt);
+        let parsed = parse_l3(&frame).expect("plain UDP must not vanish from detection");
+        assert_eq!(parsed.1, 17, "proto stays UDP");
+        assert!(!parsed.4, "not an overlay identity");
     }
 
     /// A synthetic Ethernet+IPv4+TCP frame the native producer accepts.

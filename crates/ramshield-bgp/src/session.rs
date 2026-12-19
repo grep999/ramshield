@@ -389,7 +389,17 @@ impl BgpSession {
         loop {
             if rx_need.is_none() && rx_buf.len() >= 19 {
                 // Header verified in isolation; the full PDU must be present.
-                let hdr = crate::messages::BgpHeader::verify(&rx_buf[..19])?;
+                // F-027 (review): a malformed header must not poison the
+                // persistent buffer — clear it so a retry (or reconnect-less
+                // caller) never re-verifies the same bytes forever.
+                let hdr = match crate::messages::BgpHeader::verify(&rx_buf[..19]) {
+                    Ok(hdr) => hdr,
+                    Err(e) => {
+                        rx_buf.clear();
+                        *rx_need = None;
+                        return Err(e);
+                    }
+                };
                 let total = hdr.length as usize + if has_hmac { 32 } else { 0 };
                 *rx_need = Some(total);
             }
@@ -413,7 +423,14 @@ impl BgpSession {
             }
         }
         let need = rx_need.ok_or(BgpError::Session("frame header incomplete".into()))?;
-        let hdr = crate::messages::BgpHeader::verify(&rx_buf[..19])?;
+        let hdr = match crate::messages::BgpHeader::verify(&rx_buf[..19]) {
+            Ok(hdr) => hdr,
+            Err(e) => {
+                rx_buf.clear();
+                *rx_need = None;
+                return Err(e);
+            }
+        };
         let msg_len = hdr.length as usize;
         // Every byte the header announced is present; the HMAC tag covers
         // exactly the message bytes that follow it.

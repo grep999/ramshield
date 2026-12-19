@@ -132,6 +132,12 @@ pub struct EnforcementService {
     /// IPs whose durable mesh state still needs Store projection repair.
     #[cfg(feature = "mesh")]
     mesh_projection_pending: HashSet<IpAddr>,
+    /// F-013: Block commands whose WAL append is durable but whose Store
+    /// projection failed on the preflight/commit race (capacity). Retried on
+    /// every tick; success marks the XDP projection stale so the regular
+    /// reconcile re-arms the kernel map from the now-populated Store. Bounded
+    /// (see PENDING_PROJECTION_CAP) — overflow stays WAL-recovery-only.
+    pending_block_projection: Vec<EnforceCommand>,
     /// Checkpoint coordination: barrier + absolute-deadline mirror. None =
     /// engine never attached one (standalone use, tests).
     checkpoint_shared: Option<Arc<CheckpointShared>>,
@@ -177,6 +183,7 @@ impl EnforcementService {
             mesh_wal_inflight: Arc::new(StdMutex::new(HashSet::new())),
             #[cfg(feature = "mesh")]
             mesh_projection_pending: HashSet::new(),
+            pending_block_projection: Vec::new(),
             checkpoint_shared: None,
             tick_ms: 250,
         }
