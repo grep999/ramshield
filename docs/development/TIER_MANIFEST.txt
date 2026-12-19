@@ -11,7 +11,6 @@ crates/ramshield-mesh/src/hlc.rs
 crates/ramshield-protocol/src/auth/
 crates/ramshield-enforcement/src/replay.rs
 crates/ramshield-enforcement/src/service/enforce.rs
-crates/ramshield-enforcement/src/service/apply.rs
 crates/ramshield-types/src/lib.rs
 crates/ramshield-types/src/ip_network.rs
 crates/ramshield-types/src/error.rs

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Local gate — must remain a SUPERSET of CI (docs/development/CODE_QUALITY_CONTROL.md §3).
 # Law: no push / PR update / "done" claim before this exits 0 on the shipped tree.
 # Fast-fail; first red gate wins. CI check added => extend this script in the same commit.
@@ -52,28 +53,15 @@ done
 #    must name the preserved invariant (`preserves:` in the message, R2).
 tier_manifest="docs/development/TIER_MANIFEST.txt"
 if [[ -f "$tier_manifest" ]]; then
-    # F-001: manifest entries are path PREFIXES (a dir entry ends with `/`),
-    # so `comm -12` exact-line matching never protected their descendants.
-    # Match per entry instead. Also diff the whole branch against its
-    # merge-base, not just the tip, or commits below the tip bypass R18.
-    tier_base=$(git merge-base HEAD origin/master 2>/dev/null || git rev-parse -q --verify 'HEAD~1' 2>/dev/null || true)
-    touched_tier=$(
-        {
-            git diff --name-only HEAD 2>/dev/null
-            git diff --cached --name-only HEAD 2>/dev/null
-            if [[ -n "$tier_base" ]]; then git diff --name-only "$tier_base" HEAD 2>/dev/null; fi
-        } | sort -u | while IFS= read -r f; do
-            [[ -z "$f" ]] && continue
-            while IFS= read -r entry; do
-                [[ -z "$entry" || "$entry" == \#* ]] && continue
-                if [[ "$entry" == */ ]]; then
-                    [[ "$f" == "$entry"* ]] && { printf '%s\n' "$f"; break; }
-                else
-                    [[ "$f" == "$entry" ]] && { printf '%s\n' "$f"; break; }
-                fi
-            done < "$tier_manifest"
-        done | sort -u
-    )
+    # F-001 + R18 hardening: prefix matching, no-renames (delete+add both
+    # sides of a rename appear), fail-closed on git failure and on a
+    # malformed manifest. Extracted to scripts/r18_tier_check.sh so a
+    # temporary-repo harness can regression-test it directly.
+    touched_tier=$(bash "$repo_root/scripts/r18_tier_check.sh" "$repo_root")
+    r18_rc=$?
+    if [[ $r18_rc -eq 2 ]]; then
+        fail "R18: tier check failed closed (malformed manifest or git path collection error)"
+    fi
     if [[ -n "$touched_tier" ]]; then
         echo "[tier] R18 load-bearing surfaces touched:"
         echo "$touched_tier" | sed 's/^/       /'
@@ -87,5 +75,8 @@ if [[ -f "$tier_manifest" ]]; then
         fi
     fi
 fi
+
+# 8. R18 harness: the tier checker's own regressions must stay green.
+bash "$repo_root/scripts/tests/local_gate_test.sh" >/dev/null 2>&1 || fail "R18 harness"
 
 echo "GATE PASS — tree is shippable"
