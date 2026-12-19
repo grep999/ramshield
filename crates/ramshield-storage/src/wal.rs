@@ -155,6 +155,11 @@ fn map_error(error: RamWalError) -> RsError {
         RamWalError::DiskFull => RsError::Io(std::io::Error::other("disk full")),
         RamWalError::Closed => RsError::Io(std::io::Error::other("WAL closed")),
         RamWalError::InvalidConfiguration(msg) => RsError::Io(std::io::Error::other(msg)),
+        RamWalError::RecoveryBudgetExceeded { records, bytes } => {
+            RsError::Io(std::io::Error::other(format!(
+                "WAL recovery budget exceeded: {records} records, {bytes} decoded bytes"
+            )))
+        }
         RamWalError::LsnExhausted => RsError::Io(std::io::Error::other("LSN sequence exhausted")),
         RamWalError::Corruption {
             segment: _,

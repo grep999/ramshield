@@ -23,6 +23,14 @@ pub(crate) struct SegmentReport {
 /// is permitted to produce; memory is bounded by retention, not by this count.
 const MAX_RECOVERY_RECORDS: usize = 25_000_000;
 
+/// F-005: aggregate decoded-payload memory budget for one recovery scan.
+/// The record-count ceiling alone let `retention_max_bytes = 0` (unlimited)
+/// retain an unbounded number of payloads; this caps the aggregate so a
+/// restart either completes or fails closed — never OOMs mid-incident.
+/// ponytail: a hard byte budget, not streaming; stream records to the
+/// consumer if recovery memory ever becomes the real constraint.
+const MAX_RECOVERY_DECODED_BYTES: usize = 1024 * 1024 * 1024;
+
 /// Outcome of a full recovery scan — what happened, not where to write.
 pub struct RecoveryReport {
     pub first_lsn: Option<Lsn>,
@@ -66,6 +74,7 @@ pub(crate) fn scan_segment<R: Read + Seek>(
     segment_id: u64,
     prev_lsn: &mut Option<Lsn>,
     out: &mut Vec<RecoveredRecord>,
+    decoded_bytes: &mut usize,
 ) -> Result<(u64, bool, TailState), Error> {
     let mut payload_buf = vec![0u8; MAX_RECORD_SIZE as usize];
     let mut last_valid: u64 = 0;
@@ -212,6 +221,22 @@ pub(crate) fn scan_segment<R: Read + Seek>(
                 "WAL recovery exceeds {MAX_RECOVERY_RECORDS} records — failing closed to avoid silent truncation"
             )));
         }
+        // F-005: fail closed on the aggregate decoded-memory budget before
+        // the payload is retained, not after the segment is appended.
+        let new_total =
+            decoded_bytes
+                .checked_add(decoded.len())
+                .ok_or(Error::RecoveryBudgetExceeded {
+                    records: out.len(),
+                    bytes: *decoded_bytes,
+                })?;
+        if new_total > MAX_RECOVERY_DECODED_BYTES {
+            return Err(Error::RecoveryBudgetExceeded {
+                records: out.len(),
+                bytes: new_total,
+            });
+        }
+        *decoded_bytes = new_total;
         out.push(RecoveredRecord {
             lsn: hdr.lsn,
             payload: decoded,
@@ -391,6 +416,8 @@ pub fn verify_dir(dir: &str) -> Result<RecoveryReport, Error> {
 pub fn scan_dir(dir: &str, repair: bool) -> Result<RecoveryReport, Error> {
     let segs = list_segs(dir).map_err(Error::from_io)?;
     let mut all_records: Vec<RecoveredRecord> = Vec::new();
+    // F-005: aggregate decoded-payload bytes across every segment.
+    let mut decoded_bytes: usize = 0;
     let mut prev_lsn: Option<Lsn> = None;
     let mut append_offset: u64 = 0;
     let mut repaired = false;
@@ -425,8 +452,13 @@ pub fn scan_dir(dir: &str, repair: bool) -> Result<RecoveryReport, Error> {
         let orig_len = std::fs::metadata(seg).map_err(Error::from_io)?.len();
         let before = all_records.len();
         let mut reader = open_segment_read(seg).map_err(Error::from_io)?;
-        let (seg_valid, needs_truncate, tail) =
-            scan_segment(&mut reader, segment_id, &mut prev_lsn, &mut all_records)?;
+        let (seg_valid, needs_truncate, tail) = scan_segment(
+            &mut reader,
+            segment_id,
+            &mut prev_lsn,
+            &mut all_records,
+            &mut decoded_bytes,
+        )?;
         drop(reader);
 
         // Only the final segment may end in an incomplete record. A historical
@@ -562,7 +594,7 @@ mod tests {
 
         let mut prev = None;
         let mut out = Vec::new();
-        let res = scan_segment(&mut r, 1, &mut prev, &mut out);
+        let res = scan_segment(&mut r, 1, &mut prev, &mut out, &mut 0);
 
         assert!(
             matches!(res, Err(Error::Io(_))),
@@ -595,7 +627,7 @@ mod tests {
         let mut f = std::fs::File::open(&path).unwrap();
         let mut prev = None;
         let mut out = Vec::new();
-        let (valid, truncate, tail) = scan_segment(&mut f, 1, &mut prev, &mut out).unwrap();
+        let (valid, truncate, tail) = scan_segment(&mut f, 1, &mut prev, &mut out, &mut 0).unwrap();
 
         assert!(truncate, "EOF must be repairable");
         assert_eq!(valid, (HEADER_SIZE + 5) as u64);
@@ -622,7 +654,7 @@ mod tests {
             let mut out = Vec::new();
 
             let (valid, truncate, tail) =
-                scan_segment(&mut reader, 1, &mut prev, &mut out).unwrap();
+                scan_segment(&mut reader, 1, &mut prev, &mut out, &mut 0).unwrap();
 
             assert_eq!(valid, bytes.len() as u64);
             assert!(!truncate);
@@ -631,6 +663,39 @@ mod tests {
             assert_eq!(out[0].payload, b"payload");
             assert!(reader.interrupted);
         }
+    }
+
+    /// F-005: the aggregate decoded-memory budget fails closed BEFORE the
+    /// payload is retained. Presetting the running total at the budget makes
+    /// the very first record exceed it — the scan must error, not push.
+    /// Mutation: drop the budget check and this returns Ok with one record.
+    #[test]
+    fn aggregate_decoded_budget_fails_closed_before_retaining() {
+        let path = tmp_path("budget");
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            let (stored, flags) = encode_payload(b"first", false, 64);
+            let rh = RecordHeader::new(Lsn::new(1), &stored, flags);
+            let mut hdr = [0u8; HEADER_SIZE];
+            rh.encode(&mut hdr);
+            f.write_all(&hdr).unwrap();
+            f.write_all(&stored).unwrap();
+            f.sync_all().unwrap();
+        }
+        let mut f = std::fs::File::open(&path).unwrap();
+        let mut prev = None;
+        let mut out = Vec::new();
+        let mut decoded = MAX_RECOVERY_DECODED_BYTES;
+        let res = scan_segment(&mut f, 1, &mut prev, &mut out, &mut decoded);
+        assert!(
+            matches!(res, Err(Error::RecoveryBudgetExceeded { .. })),
+            "aggregate budget overrun must fail closed, got {res:?}"
+        );
+        assert!(
+            out.is_empty(),
+            "the over-budget payload must not be retained"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
 

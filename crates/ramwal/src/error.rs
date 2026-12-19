@@ -128,6 +128,14 @@ pub enum Error {
     },
 
     InvalidConfiguration(String),
+
+    /// F-005: recovery would materialize more decoded payload than the
+    /// aggregate budget allows; failing closed instead of OOM (or silently
+    /// truncating the authoritative log).
+    RecoveryBudgetExceeded {
+        records: usize,
+        bytes: usize,
+    },
 }
 
 impl Error {
@@ -266,6 +274,13 @@ impl fmt::Display for Error {
 
             Self::InvalidConfiguration(msg) => {
                 write!(f, "invalid configuration: {msg}")
+            }
+
+            Self::RecoveryBudgetExceeded { records, bytes } => {
+                write!(
+                    f,
+                    "recovery budget exceeded: {records} records, {bytes} decoded bytes — reduce retention_max_bytes or checkpoint"
+                )
             }
 
             Self::LsnExhausted => write!(f, "LSN sequence exhausted (reached u64::MAX)"),
