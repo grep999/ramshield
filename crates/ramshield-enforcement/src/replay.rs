@@ -419,8 +419,8 @@ fn replay_mesh_state(
                     created_at_ms: 0,
                     expires_at_ms: None,
                     tier: 0,
-                    removed_by: 0,
-                    signature: None,
+                    removed_by: dot.removed_by,
+                    signature: dot.attestation,
                 })
                 .collect(),
             _ => continue,

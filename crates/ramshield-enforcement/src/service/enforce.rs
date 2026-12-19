@@ -295,11 +295,15 @@ impl EnforcementService {
                     node_id,
                     incarnation,
                     counter,
+                    removed_by,
+                    attestation,
                     ..
                 } => dots.push(ramshield_storage::wal::MeshDot {
                     node_id: *node_id,
                     incarnation: incarnation.to_string(),
                     counter: *counter,
+                    removed_by: *removed_by,
+                    attestation: attestation.clone(),
                 }),
                 PendingMeshMutation::Block { .. } => {
                     return Err(EnforcementError::InvalidCommand(

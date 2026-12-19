@@ -245,6 +245,14 @@ pub struct AworsetBlocklist {
     signing: std::sync::OnceLock<ed25519_dalek::SigningKey>,
 }
 
+/// F-023: deterministic provenance winner for equal-counter tombstones.
+/// Attested proof beats unattested; then higher remover id wins. Commutative
+/// and idempotent, so arrival order cannot change the exported provenance.
+fn provenance_beats(incoming: &(u32, Option<String>), existing: &(u32, Option<String>)) -> bool {
+    let key = |p: &(u32, Option<String>)| (p.1.is_some(), p.0);
+    key(incoming) > key(existing)
+}
+
 impl AworsetBlocklist {
     pub fn new(node_id: u32) -> Self {
         Self {
@@ -516,13 +524,35 @@ impl AworsetBlocklist {
                     delta.tier,
                 )
             });
-        if inserted && let Some(attestation) = &delta.attestation {
-            // F-023: keep the author proof alongside the dot so snapshots
-            // relay it to third parties.
-            self.entry_attest.insert(key, attestation.clone());
+        let mut proof_attached = false;
+        if inserted {
+            // F-023: proof metadata follows the accepted dot. A newer attested
+            // dot replaces the proof; a newer UNATTESTED dot clears any stale
+            // proof from an older dot under the same key (it would otherwise
+            // be exported bound to the wrong counter).
+            match &delta.attestation {
+                Some(attestation) => {
+                    self.entry_attest.insert(key, attestation.clone());
+                }
+                None => {
+                    self.entry_attest.remove(&key);
+                }
+            }
+        } else if let Some(attestation) = &delta.attestation {
+            // Equal dot (payload equality already enforced above): allow a
+            // late proof to attach — the same operation arriving first via
+            // the sender-authenticated fast path and later attested.
+            let same_counter = self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.value().0 == delta.dot.counter);
+            if same_counter {
+                self.entry_attest.insert(key, attestation.clone());
+                proof_attached = true;
+            }
         }
 
-        inserted
+        inserted || proof_attached
     }
 
     pub fn is_blocked(&self, ip: &IpAddr, now_ms: u64) -> bool {
@@ -779,6 +809,36 @@ impl AworsetBlocklist {
                     removal_lsn: 0,
                     created_at_epochs: created_at_epochs.clone(),
                 });
+            // F-023: an expiry purge is a REMOVAL performed by THIS node. Stamp
+            // remover identity + proof (same "unblock" canonical payload: the
+            // receiver verifies the purger's key over (removed_by, ip, dot)).
+            // Without this a foreign-origin expired block exported as a
+            // tombstone had removed_by=0 and was rejected by every relay.
+            let unblock = ClusterUnblockDelta {
+                ip: key.0,
+                dot: ClusterDot {
+                    node_id: key.1,
+                    incarnation: key.2,
+                    counter,
+                },
+                removed_by: self.node_id,
+                attestation: None,
+            };
+            let provenance = (
+                self.node_id,
+                self.signing
+                    .get()
+                    .map(|signing| crate::attest::sign_unblock(signing, self.node_id, &unblock)),
+            );
+            // Same deterministic equal-counter rule cannot trigger here: purge
+            // only creates a tombstone for a counter it just retired.
+            let replace = self
+                .tomb_attest
+                .get(&key)
+                .is_none_or(|existing| provenance_beats(&provenance, existing.value()));
+            if replace {
+                self.tomb_attest.insert(key, provenance);
+            }
         }
     }
 
@@ -838,11 +898,13 @@ impl AworsetBlocklist {
         }
         let created_at_epochs = self.ack_baseline();
         let created_at_epochs_for_update = created_at_epochs.clone();
+        let mut tombstone_counter_advanced = false;
         self.tombstones
             .entry(key)
             .and_modify(|existing| {
                 if delta.dot.counter > existing.counter {
                     existing.counter = delta.dot.counter;
+                    tombstone_counter_advanced = true;
                     // CONC-002: a higher-counter re-removal is a new event; its
                     // GC baseline and WAL watermark must advance too, otherwise
                     // gc_tombstones can collect on acks predating this removal
@@ -853,17 +915,38 @@ impl AworsetBlocklist {
                     existing.created_at_epochs = created_at_epochs_for_update.clone();
                 }
             })
-            .or_insert_with(|| TombstoneState {
-                counter: delta.dot.counter,
-                removal_lsn: removal_lsn.unwrap_or(0),
-                created_at_epochs,
+            .or_insert_with(|| {
+                tombstone_counter_advanced = true;
+                TombstoneState {
+                    counter: delta.dot.counter,
+                    removal_lsn: removal_lsn.unwrap_or(0),
+                    created_at_epochs,
+                }
             });
-        // F-023: keep remover identity AND proof alongside the tombstone.
-        // `removed_by` is stored even when the removal arrived unattested
-        // (sender-authenticated fast path / legacy) so a later snapshot never
-        // exports a bogus remover 0 that would fail verification downstream.
-        self.tomb_attest
-            .insert(key, (delta.removed_by, delta.attestation.clone()));
+        // F-023: tombstone provenance follows the same monotonicity as the
+        // tombstone state itself:
+        //  - a HIGHER counter replaces proof + removed_by together;
+        //  - a LOWER (stale/out-of-order) removal must never overwrite the
+        //    provenance of the newer tombstone;
+        //  - EQUAL counter (two independent removers of the same observed dot)
+        //    uses a deterministic order-independent winner: attested proof
+        //    beats unattested, then higher removed_by. Arrival order never
+        //    decides (commutative max), so all peers converge on export.
+        let incoming = (delta.removed_by, delta.attestation.clone());
+        let should_set_provenance = if tombstone_counter_advanced {
+            true
+        } else {
+            self.tombstones
+                .get(&key)
+                .is_some_and(|t| t.counter == delta.dot.counter)
+                && match self.tomb_attest.get(&key) {
+                    None => true,
+                    Some(existing) => provenance_beats(&incoming, existing.value()),
+                }
+        };
+        if should_set_provenance {
+            self.tomb_attest.insert(key, incoming);
+        }
         // ponytail: avoid let-chains; drop the DashMap guard before remove.
         if self
             .entries
@@ -2684,6 +2767,234 @@ mod gc_lsn_tests {
             &vk1,
             b,
             b.attestation.as_deref().expect("proof attached"),
+        ));
+    }
+
+    /// F-023 review finding 2: a stale LOWER-counter removal must not replace
+    /// the provenance of a newer tombstone, and equal-counter independent
+    /// removers must resolve deterministically (order-independent).
+    #[test]
+    fn tombstone_provenance_is_monotonic_and_deterministic() {
+        use crate::attest;
+        let sk2 = ed25519_dalek::SigningKey::from_bytes(&[22u8; 32]);
+        let vk2 = sk2.verifying_key();
+        let sk3 = ed25519_dalek::SigningKey::from_bytes(&[23u8; 32]);
+        let vk3 = sk3.verifying_key();
+        let mesh = AworsetBlocklist::new(1);
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 20));
+        let inc2 = uuid::Uuid::from_u128(0x2002);
+
+        // Node 2 blocks counter 10, then removes it (attested counter 10).
+        let block2 = ClusterBlockDelta {
+            ip,
+            dot: ClusterDot {
+                node_id: 2,
+                incarnation: inc2,
+                counter: 10,
+            },
+            created_at_ms: 0,
+            expires_at_ms: u64::MAX,
+            tier: 2,
+            attestation: None,
+        };
+        let mut removal2 = ClusterUnblockDelta {
+            ip,
+            dot: block2.dot,
+            removed_by: 2,
+            attestation: None,
+        };
+        removal2.attestation = Some(attest::sign_unblock(&sk2, 2, &removal2));
+        assert!(mesh.merge_delta(&block2));
+        assert!(mesh.merge_unblock_delta(&removal2));
+
+        // Out-of-order arrival of a STALE removal (counter 9, node 3) must
+        // NOT overwrite the counter-10 proof.
+        let mut stale = ClusterUnblockDelta {
+            ip,
+            dot: ClusterDot {
+                node_id: 2,
+                incarnation: inc2,
+                counter: 9,
+            },
+            removed_by: 3,
+            attestation: None,
+        };
+        stale.attestation = Some(attest::sign_unblock(&sk3, 3, &stale));
+        assert!(mesh.merge_unblock_delta(&stale));
+        let snap = mesh.export_snapshot();
+        let tomb = snap
+            .unblocks
+            .iter()
+            .find(|u| u.ip == ip)
+            .expect("tombstone");
+        assert_eq!(tomb.dot.counter, 10);
+        assert_eq!(tomb.removed_by, 2);
+        assert!(attest::verify_unblock(
+            &vk2,
+            2,
+            tomb,
+            tomb.attestation.as_deref().expect("proof"),
+        ));
+
+        // Equal-counter independent removers: deterministic winner is the
+        // attested proof with the higher removed_by (3), regardless of order.
+        let mut removal_b = ClusterUnblockDelta {
+            ip,
+            dot: ClusterDot {
+                node_id: 2,
+                incarnation: inc2,
+                counter: 11,
+            },
+            removed_by: 3,
+            attestation: None,
+        };
+        removal_b.attestation = Some(attest::sign_unblock(&sk3, 3, &removal_b));
+        let mesh_b = AworsetBlocklist::new(1);
+        let block = ClusterBlockDelta {
+            ip,
+            dot: ClusterDot {
+                node_id: 2,
+                incarnation: inc2,
+                counter: 11,
+            },
+            created_at_ms: 0,
+            expires_at_ms: u64::MAX,
+            tier: 2,
+            attestation: None,
+        };
+        let mut removal_a = removal_b.clone();
+        removal_a.removed_by = 2;
+        removal_a.attestation = Some(attest::sign_unblock(&sk2, 2, &removal_a));
+        assert!(mesh_b.merge_delta(&block));
+        assert!(mesh_b.merge_unblock_delta(&removal_a));
+        assert!(mesh_b.merge_unblock_delta(&removal_b));
+        let order1 = mesh_b.export_snapshot();
+
+        let mesh_c = AworsetBlocklist::new(1);
+        assert!(mesh_c.merge_delta(&block));
+        assert!(mesh_c.merge_unblock_delta(&removal_b));
+        assert!(mesh_c.merge_unblock_delta(&removal_a));
+        let order2 = mesh_c.export_snapshot();
+        let t1 = order1.unblocks.iter().find(|u| u.ip == ip).unwrap();
+        let t2 = order2.unblocks.iter().find(|u| u.ip == ip).unwrap();
+        assert_eq!(t1.removed_by, 3);
+        assert_eq!(
+            t2.removed_by, 3,
+            "equal-counter remover must be order-independent"
+        );
+        assert_eq!(t1.attestation, t2.attestation);
+        assert!(attest::verify_unblock(
+            &vk3,
+            3,
+            t2,
+            t2.attestation.as_deref().expect("proof")
+        ));
+    }
+
+    /// F-023 review finding 4: the merge path itself must clear a stale proof
+    /// on a newer UNATTESTED dot and allow a late valid proof to attach on an
+    /// equal identical dot. This test does NOT route through unblock, so the
+    /// proof must be cleared by merge_delta alone.
+    #[test]
+    fn merge_delta_clears_stale_proof_and_allows_late_attachment() {
+        use crate::attest;
+        let sk2 = ed25519_dalek::SigningKey::from_bytes(&[22u8; 32]);
+        let vk2 = sk2.verifying_key();
+        let mesh = AworsetBlocklist::new(1);
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 21));
+        let inc2 = uuid::Uuid::from_u128(0x4004);
+
+        let mut dot5 = ClusterBlockDelta {
+            ip,
+            dot: ClusterDot {
+                node_id: 2,
+                incarnation: inc2,
+                counter: 5,
+            },
+            created_at_ms: 0,
+            expires_at_ms: u64::MAX,
+            tier: 2,
+            attestation: None,
+        };
+        dot5.attestation = Some(attest::sign_block(&sk2, &dot5));
+        assert!(mesh.merge_delta(&dot5));
+
+        // Newer unattested dot: stale counter-5 proof must be cleared.
+        let dot6 = ClusterBlockDelta {
+            ip,
+            dot: ClusterDot {
+                node_id: 2,
+                incarnation: inc2,
+                counter: 6,
+            },
+            created_at_ms: 1,
+            expires_at_ms: u64::MAX,
+            tier: 2,
+            attestation: None,
+        };
+        assert!(mesh.merge_delta(&dot6));
+        let snap = mesh.export_snapshot();
+        let exported = snap.blocks.iter().find(|b| b.ip == ip).expect("block");
+        assert_eq!(exported.dot.counter, 6);
+        assert!(
+            exported.attestation.is_none(),
+            "stale proof must not survive"
+        );
+
+        // Late-arriving valid proof for the SAME dot attaches.
+        let mut dot6_proof = dot6.clone();
+        dot6_proof.attestation = Some(attest::sign_block(&sk2, &dot6_proof));
+        assert!(mesh.merge_delta(&dot6_proof));
+        let snap = mesh.export_snapshot();
+        let exported = snap.blocks.iter().find(|b| b.ip == ip).expect("block");
+        assert!(attest::verify_block(
+            &vk2,
+            exported,
+            exported.attestation.as_deref().expect("proof"),
+        ));
+    }
+
+    /// F-023 review finding 3: expiry purges of FOREIGN-origin entries produce
+    /// tombstones attributed to the purging node with a verifiable proof.
+    #[test]
+    fn expiry_purge_produces_verifiable_tombstone_provenance() {
+        use crate::attest;
+        let sk2 = ed25519_dalek::SigningKey::from_bytes(&[22u8; 32]);
+        let sk1 = ed25519_dalek::SigningKey::from_bytes(&[21u8; 32]);
+        let vk1 = sk1.verifying_key();
+        let mesh = AworsetBlocklist::new(1);
+        mesh.set_signing_seed([21u8; 32]);
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 22));
+        let inc2 = uuid::Uuid::from_u128(0x5005);
+        let mut block = ClusterBlockDelta {
+            ip,
+            dot: ClusterDot {
+                node_id: 2,
+                incarnation: inc2,
+                counter: 3,
+            },
+            created_at_ms: 0,
+            expires_at_ms: 1_000, // expires almost immediately
+            tier: 2,
+            attestation: None,
+        };
+        block.attestation = Some(attest::sign_block(&sk2, &block));
+        assert!(mesh.merge_delta(&block));
+        // Advance past the tombstone horizon.
+        mesh.purge_expired(1_000 + 86_400_000);
+        let snap = mesh.export_snapshot();
+        let tomb = snap
+            .unblocks
+            .iter()
+            .find(|u| u.ip == ip)
+            .expect("expiry tombstone");
+        assert_eq!(tomb.dot.node_id, 2, "dot origin preserved");
+        assert_eq!(tomb.removed_by, 1, "purger is the remover");
+        assert!(attest::verify_unblock(
+            &vk1,
+            1,
+            tomb,
+            tomb.attestation.as_deref().expect("expiry proof"),
         ));
     }
 }

@@ -5323,6 +5323,65 @@ mod f55_security_tests {
         });
     }
 
+    /// F-023 review finding 5.2: recovery frames take the same attestation
+    /// path. Direct rule check plus one wire-level negative (an unattested
+    /// foreign block inside a recovery Frame is rejected before assembly).
+    #[test]
+    fn recovery_frame_deltas_obey_attestation_rules() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let (peer_a, peer_b, priv_a, priv_b) = peer_config();
+            let (c, addr) = receiver_for(vec![peer_a.clone(), peer_b.clone()]).await;
+            let unattested_foreign = valid_block_delta(); // authored by node 2
+
+            assert!(
+                !c.deltas_attested(1, std::slice::from_ref(&unattested_foreign), &[]),
+                "recovery frame path: foreign block without proof must fail"
+            );
+            let mut attested = unattested_foreign.clone();
+            attested.attestation = Some(crate::attest::sign_block(&priv_b, &attested));
+            assert!(
+                c.deltas_attested(1, std::slice::from_ref(&attested), &[]),
+                "recovery frame path: author-attested foreign block must pass"
+            );
+            let mut forged = unattested_foreign.clone();
+            forged.attestation = Some(crate::attest::sign_block(&priv_a, &forged));
+            assert!(
+                !c.deltas_attested(1, std::slice::from_ref(&forged), &[]),
+                "recovery frame path: relay key must not attest a foreign author"
+            );
+
+            // Wire-level negative: the frame is rejected before assembly.
+            let envelope = signed_envelope(
+                &priv_a,
+                1,
+                3,
+                1,
+                None,
+                WireMessage::Recovery(RecoveryWireMessage::Frame {
+                    generation: 1,
+                    recovery_id: uuid::Uuid::from_u128(0xF023),
+                    boundary_lsn: 1,
+                    snapshot_digest: "unused".to_string(),
+                    frame_index: 0,
+                    frame_count: 1,
+                    blocks: vec![unattested_foreign],
+                    unblocks: Vec::new(),
+                }),
+            );
+            send_raw(addr, &envelope).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                c.drain().await.is_empty(),
+                "unattested foreign block in a recovery Frame must be rejected"
+            );
+            c.shutdown();
+        });
+    }
+
     /// Node A (compromised, holds only its own key) cannot impersonate node B
     /// to node C: the signature is verified under B's configured public key.
     #[test]

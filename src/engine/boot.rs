@@ -128,8 +128,8 @@ fn restore_mesh_crdt_from_wal(
                     created_at_ms: 0,
                     expires_at_ms: None,
                     tier: 0,
-                    removed_by: 0,
-                    signature: None,
+                    removed_by: dot.removed_by,
+                    signature: dot.attestation,
                 })
                 .collect(),
             _ => continue,
@@ -1232,11 +1232,15 @@ mod recovery_boundary_tests {
                     node_id: 1,
                     incarnation: inc,
                     counter: 1,
+                    removed_by: 1,
+                    attestation: Some("sig-dot-1".to_string()),
                 },
                 MeshDot {
                     node_id: 2,
                     incarnation: inc2,
                     counter: 1,
+                    removed_by: 1,
+                    attestation: Some("sig-dot-2".to_string()),
                 },
             ],
             ts_ns: 2000,
@@ -1255,11 +1259,22 @@ mod recovery_boundary_tests {
             "both dots' tombstones must win over block"
         );
         let snap = mesh.export_snapshot();
+        let unblocks: Vec<_> = snap.unblocks.iter().filter(|d| d.ip == ip).collect();
         assert_eq!(
-            snap.unblocks.iter().filter(|d| d.ip == ip).count(),
+            unblocks.len(),
             2,
             "snapshot must keep one unblock delta per dot"
         );
+        // F-023 review finding 1: provenance (remover + proof) must survive
+        // the WAL batch round-trip and be re-exported per dot.
+        for d in &unblocks {
+            assert_eq!(d.removed_by, 1, "remover preserved through replay");
+            let sig = d.attestation.as_deref().expect("proof preserved");
+            assert!(
+                sig.starts_with("sig-dot-"),
+                "per-dot proof preserved: {sig}"
+            );
+        }
         assert!(
             !mesh.is_blocked(&ip, 4000),
             "replayed blocks must not resurrect"

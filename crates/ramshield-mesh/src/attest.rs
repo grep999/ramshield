@@ -137,6 +137,9 @@ mod tests {
         tampered.tier = 0;
         assert!(!verify_block(&vk, &tampered, &sig));
         let mut tampered = delta.clone();
+        tampered.created_at_ms += 1;
+        assert!(!verify_block(&vk, &tampered, &sig));
+        let mut tampered = delta.clone();
         tampered.dot.node_id = 8;
         assert!(!verify_block(&vk, &tampered, &sig));
         let mut tampered = delta.clone();
@@ -173,6 +176,9 @@ mod tests {
         assert!(!verify_unblock(&vk, 7, &tampered, &sig));
         let mut tampered = delta.clone();
         tampered.dot.incarnation = uuid::Uuid::from_u128(0xBC);
+        assert!(!verify_unblock(&vk, 7, &tampered, &sig));
+        let mut tampered = delta.clone();
+        tampered.ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
         assert!(!verify_unblock(&vk, 7, &tampered, &sig));
     }
 }

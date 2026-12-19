@@ -47,6 +47,14 @@ pub struct MeshDot {
     pub node_id: u32,
     pub incarnation: String,
     pub counter: u64,
+    /// F-023: the node that performed an Unblock removal (0/null in legacy
+    /// records, which are handled by the explicit legacy path).
+    #[serde(default)]
+    pub removed_by: u32,
+    /// F-023: detached removal attestation, carried so replay can re-export
+    /// verifiable tombstones. None in legacy records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
