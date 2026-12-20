@@ -140,6 +140,27 @@ fn autonomous_drop(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> bool {
 /// Maximum bytes of IPv6 extension headers permitted after the base header.
 const MAX_EXT_CHAIN: usize = 512;
 
+/// A-004: read a 16-bit NETWORK-ORDER field explicitly. A raw little-endian
+/// `u16` load turns the wire bytes `00 28` (decimal 40) into 0x2800 (10240),
+/// which let Ethernet padding past the datagram be classified as payload.
+/// Two byte loads + `from_be_bytes` keep the conversion visible in the source
+/// and in the generated BPF instructions.
+#[inline(always)]
+fn network_u16(ctx: &XdpContext, off: usize) -> Result<u16, ()> {
+    // SAFETY: each ptr_at call bounds-checks its single byte before deref.
+    let hi = ptr_at::<u8>(ctx, off)?;
+    let lo = ptr_at::<u8>(ctx, off + 1)?;
+    Ok(u16::from_be_bytes([unsafe { *hi }, unsafe { *lo }]))
+}
+
+/// Frame end in bytes from data start: the declared IP length may EXCEED the
+/// captured frame (truncated capture); the classifier never reads past the
+/// real frame.
+#[inline(always)]
+fn frame_end(ctx: &XdpContext) -> usize {
+    (ctx.data_end() as usize).saturating_sub(ctx.data() as usize)
+}
+
 #[inline(always)]
 fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
     // F-025: every L4 byte classified here must lie inside the IP datagram's
@@ -147,24 +168,24 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
     // stay inside data_end, so a short datagram would otherwise have trailing
     // bytes read as TCP flags (SYN budget evasion / false classification).
     let l3_end = if is_v6 {
-        let payload_len = match ptr_at::<u16>(ctx, l3_off + 4) {
-            // SAFETY: ptr_at verified both payload-length bytes are in bounds.
-            Ok(p) => (unsafe { *p }) as usize,
+        let payload_len = match network_u16(ctx, l3_off + 4) {
+            Ok(v) => v as usize,
             Err(_) => return (false, false),
         };
-        l3_off.saturating_add(40).saturating_add(payload_len)
+        // Clamp to the real frame: a declared length may exceed the capture.
+        l3_off.saturating_add(40).saturating_add(payload_len).min(frame_end(ctx))
     } else {
         // IPv4 total_len covers the header; a value below the minimum header
         // is malformed and must not be classified from padding bytes.
-        let total_len = match ptr_at::<u16>(ctx, l3_off + 2) {
-            // SAFETY: ptr_at verified both total-length bytes are in bounds.
-            Ok(p) => (unsafe { *p }) as usize,
+        let total_len = match network_u16(ctx, l3_off + 2) {
+            Ok(v) => v as usize,
             Err(_) => return (false, false),
         };
         if total_len < 20 {
             return (false, false);
         }
-        l3_off.saturating_add(total_len)
+        // Clamp to the real frame (see v6 arm).
+        l3_off.saturating_add(total_len).min(frame_end(ctx))
     };
     // Scalar bound: `off + len` must stay within the declared datagram.
     let fits = |off: usize, len: usize| off.saturating_add(len) <= l3_end;
