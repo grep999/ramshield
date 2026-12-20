@@ -22,6 +22,16 @@ struct SaturationSignal {
     timestamp_ms: u64,
 }
 
+/// A-006: is a webhook signal due? `None` (no signal yet) is always
+/// eligible and needs no earlier Instant, so startup cannot panic on hosts
+/// with uptime below the configured cooldown.
+fn cooldown_elapsed(last_signal: Option<Instant>, now: Instant, cooldown: Duration) -> bool {
+    match last_signal {
+        None => true,
+        Some(t) => now.saturating_duration_since(t) >= cooldown,
+    }
+}
+
 pub async fn run(
     config: Arc<Config>,
     metrics: Arc<Metrics>,
@@ -46,7 +56,10 @@ pub async fn run(
     let mut previous_events = metrics
         .events_ingested
         .load(std::sync::atomic::Ordering::Relaxed);
-    let mut last_signal = Instant::now() - Duration::from_secs(cfg.cooldown_secs);
+    // A-006: never fabricate a pre-boot Instant by subtracting the cooldown
+    // from now (panics on a freshly booted host when uptime < cooldown).
+    // None = no signal yet; initial eligibility is unconditional.
+    let mut last_signal: Option<Instant> = None;
     let mut bgp_announced = false;
 
     loop {
@@ -101,7 +114,11 @@ pub async fn run(
                         match bgp_announce(&cfg) { Ok(()) => { bgp_announced = true; info!(mode=%cfg.bgp_mode, "upstream BGP mitigation announced"); }, Err(e) => warn!(error=%e, "upstream BGP mitigation failed") }
                     }
                     if let Some(url) = &cfg.webhook_url
-                        && last_signal.elapsed() >= Duration::from_secs(cfg.cooldown_secs)
+                        && cooldown_elapsed(
+                            last_signal,
+                            now,
+                            Duration::from_secs(cfg.cooldown_secs),
+                        )
                     {
                         // F-026: bound connect, write and read together so a
                         // stalled webhook cannot pin the saturation loop.
@@ -112,7 +129,7 @@ pub async fn run(
                         .await
                         {
                             Ok(Ok(())) => {
-                                last_signal = now;
+                                last_signal = Some(now);
                                 debug!("upstream mitigation webhook delivered");
                             }
                             Ok(Err(e)) => warn!(error=%e, "upstream mitigation webhook failed"),
@@ -397,5 +414,46 @@ mod tests {
         assert!(parse_webhook_authority("collector.example.com:99999").is_err());
         assert!(parse_webhook_authority("[2001:db8::1:8443").is_err()); // unterminated
         assert!(parse_webhook_authority(":80").is_err()); // empty host
+    }
+
+    use super::cooldown_elapsed;
+    use std::time::{Duration, Instant};
+
+    const MAX_COOLDOWN_SECS: u64 = 86_400;
+
+    /// A-006: every valid cooldown starts eligible with no prior signal,
+    /// including the max config value — no Instant arithmetic happens.
+    #[test]
+    fn first_signal_is_eligible_regardless_of_uptime_or_cooldown() {
+        let now = Instant::now();
+        assert!(cooldown_elapsed(None, now, Duration::from_secs(60)));
+        assert!(cooldown_elapsed(
+            None,
+            now,
+            Duration::from_secs(MAX_COOLDOWN_SECS)
+        ));
+    }
+
+    #[test]
+    fn cooldown_boundary_is_monotonic() {
+        let base = Instant::now();
+        let cooldown = Duration::from_secs(60);
+        assert!(!cooldown_elapsed(Some(base), base, cooldown));
+        let before = base.checked_add(Duration::from_secs(59)).expect("+59s");
+        assert!(!cooldown_elapsed(Some(base), before, cooldown));
+        let at = base.checked_add(cooldown).expect("+60s");
+        assert!(cooldown_elapsed(Some(base), at, cooldown));
+        let after = base.checked_add(Duration::from_secs(61)).expect("+61s");
+        assert!(cooldown_elapsed(Some(base), after, cooldown));
+        // Max cooldown boundary still works after a real prior signal.
+        let max = Duration::from_secs(MAX_COOLDOWN_SECS);
+        let below_max = base
+            .checked_add(Duration::from_secs(MAX_COOLDOWN_SECS - 1))
+            .expect("+86399s");
+        let at_max = base.checked_add(max).expect("+86400s");
+        assert!(!cooldown_elapsed(Some(base), below_max, max));
+        assert!(cooldown_elapsed(Some(base), at_max, max));
+        // Clock-regression guard: now before last signal is not elapsed.
+        assert!(!cooldown_elapsed(Some(at), base, cooldown));
     }
 }

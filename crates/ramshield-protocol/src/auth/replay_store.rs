@@ -167,22 +167,14 @@ mod tests {
     // permanently wedge the FIFO.
     #[test]
     fn expired_nonce_rerecord_does_not_wedge_drain() {
-        let s = ReplayStore::with_per_key_cap(8, 4, Duration::from_secs(30));
+        // Expire by TTL + sleep, not by fabricating an Instant in the past
+        // (A-006 class: Instant subtraction panics on freshly booted hosts).
+        let s = ReplayStore::with_per_key_cap(8, 4, Duration::from_millis(5));
         s.check_and_record("k", &[1; 32]).unwrap();
-        {
-            let mut g = s.inner.lock().unwrap();
-            for ts in g.map.values_mut() {
-                *ts = Instant::now() - Duration::from_secs(60);
-            }
-        }
+        thread::sleep(Duration::from_millis(15));
         assert!(s.check_and_record("k", &[1; 32]).is_ok());
         assert_eq!(s.len(), 1, "re-record must replace, not duplicate");
-        {
-            let mut g = s.inner.lock().unwrap();
-            for ts in g.map.values_mut() {
-                *ts = Instant::now() - Duration::from_secs(60);
-            }
-        }
+        thread::sleep(Duration::from_millis(15));
         assert!(s.check_and_record("k", &[1; 32]).is_ok());
         assert!(s.check_and_record("k", &[2; 32]).is_ok());
         assert!(s.check_and_record("k", &[3; 32]).is_ok());

@@ -592,10 +592,10 @@ impl Config {
         // F-68: max_line_length already validated above in this fn; the
         // duplicate block here was removed.
 
-        // F-59: upstream.cooldown_secs is subtracted from Instant::now() at
-        // boot (`Instant::now() - Duration::from_secs(..)`), which panics —
-        // and the release profile aborts — when the value exceeds monotonic
-        // uptime. Cap it at one day: far above any legitimate cooldown.
+        // F-59/A-006: one-day sanity ceiling on upstream.cooldown_secs. The
+        // old boot-time `Instant::now() - cooldown` subtraction (which
+        // aborted on hosts with uptime < cooldown) is gone — last_signal is
+        // Option<Instant> now — so this is a pure config bound.
         if self.upstream.cooldown_secs > 86_400 {
             anyhow::bail!(
                 "upstream.cooldown_secs must be <= 86400 (Instant arithmetic would abort at boot)"
