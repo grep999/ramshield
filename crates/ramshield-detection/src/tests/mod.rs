@@ -2580,3 +2580,302 @@ fn distributed_lo_dos_subnet_swarm_blocks_subnet() {
     }
     assert_eq!(64, 64 /* dual gate confirmed */);
 }
+
+// ── WS6: learning-integrity guarantees ──────────────────────────────────────
+
+fn engine_with(store: Arc<Store>, cfg: Config) -> Arc<DetectionEngine> {
+    let (etx, erx) = mpsc::channel(4096);
+    std::mem::forget(erx); // keep the receiver alive for block sends
+    Arc::new(
+        DetectionEngine::try_new(
+            store,
+            cfg.into_handle(),
+            etx,
+            Arc::new(Metrics::new()),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("detection try_new"),
+    )
+}
+
+fn stored_record(store: &Store, ip: IpAddr) -> IpRecord {
+    match store.get(&ip) {
+        Some(Value::IpRecord(rec)) => rec,
+        _ => panic!("expected IpRecord for {ip}"),
+    }
+}
+
+/// WS6-1: a partial (sub-second) observation window accumulates into the
+/// bucket but must not train the adaptive profile. The bucket clock and
+/// adaptive sample count advance only when a whole 1 s bucket closes.
+#[test]
+fn incomplete_window_not_folded_into_adaptive_baseline() {
+    let store = Arc::new(Store::new(16));
+    let eng = engine_with(store.clone(), Config::default());
+    let det = Config::default().detection;
+    let ip: IpAddr = "203.0.113.9".parse().unwrap();
+    let t0 = 5_000_000_000_000u64;
+    let agg = IpAgg {
+        count: 25,
+        ..IpAgg::default()
+    };
+
+    // First flush opens and completes the bucket.
+    eng.merge_record(ip, &agg, &det, 512 << 20, t0, None, 1_000_000_000);
+    let first = stored_record(&store, ip);
+    assert_eq!(first.adaptive_sample_count, 1);
+    assert_eq!(first.last_bucket_ns, t0);
+
+    // Three 250 ms flushes inside the SAME bucket: integrate, do not train.
+    for i in 1..=3u64 {
+        eng.merge_record(
+            ip,
+            &agg,
+            &det,
+            512 << 20,
+            t0 + i * 250_000_000,
+            None,
+            250_000_000,
+        );
+        let partial = stored_record(&store, ip);
+        assert_eq!(
+            partial.adaptive_sample_count, 1,
+            "incomplete window trained the adaptive profile (flush {i})"
+        );
+        assert_eq!(
+            partial.last_bucket_ns, t0,
+            "incomplete window advanced the bucket clock (flush {i})"
+        );
+    }
+    let partial = stored_record(&store, ip);
+    assert!(
+        (partial.bucket_accum_pps - 75.0).abs() < 1.0,
+        "the partial window must still be accumulated: {}",
+        partial.bucket_accum_pps
+    );
+
+    // Closing the bucket folds the accumulated window in exactly once.
+    eng.merge_record(
+        ip,
+        &agg,
+        &det,
+        512 << 20,
+        t0 + 1_000_000_000,
+        None,
+        250_000_000,
+    );
+    let closed = stored_record(&store, ip);
+    assert_eq!(closed.adaptive_sample_count, 2);
+    assert_eq!(closed.last_bucket_ns, t0 + 1_000_000_000);
+}
+
+/// WS6-2: the one-second unique-IP estimator caps at 65 536. Later
+/// observations inside the open window must not inflate it past the cap,
+/// while the flush's rate/subnet calibration still sees the full batch.
+#[test]
+fn saturated_cardinality_cap_does_not_inflate_counts_or_calibration() {
+    const CAP: u32 = 65_536;
+    let mut cfg = Config::default();
+    // Keep this test about the cardinality cap: no promotion, no swarm gates.
+    cfg.detection.promote_min_events = 10_000;
+    cfg.detection.subnet_batch_threshold = 300;
+    cfg.detection.subnet_window_threshold = u64::MAX;
+    let store = Arc::new(Store::new(16));
+    let eng = engine_with(store.clone(), cfg);
+
+    let ev = |ip: IpAddr, ts: u64| ConnectionEvent {
+        ip,
+        timestamp_ns: ts,
+        bytes: 64,
+        status_code: 200,
+        proto_fingerprint: 0,
+        l7: None,
+    };
+    let first: Vec<ConnectionEvent> = (0..CAP + 1024)
+        .map(|i| ev(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i)), i as u64))
+        .collect();
+    eng.flush_events(&first);
+    let capped = store.traffic.unique_ips_window.load(Ordering::Relaxed);
+    assert_eq!(
+        capped,
+        u64::from(CAP),
+        "unique-IP estimator must stop at its cap, not at the observed count"
+    );
+
+    // Fresh IPs arriving in the still-open window must not move the counter.
+    let later: Vec<ConnectionEvent> = (0..512u32)
+        .map(|i| ev(IpAddr::V4(Ipv4Addr::new(10, 200, 0, i as u8)), i as u64))
+        .collect();
+    eng.flush_events(&later);
+    assert_eq!(
+        store.traffic.unique_ips_window.load(Ordering::Relaxed),
+        u64::from(CAP),
+        "post-cap observations must not inflate unique count"
+    );
+    // Calibration is independent of the capped estimator: full event rate and
+    // full subnet histogram survive the saturation.
+    assert_eq!(
+        store.traffic.events_last_second.load(Ordering::Relaxed),
+        512,
+        "rate calibration must use the real flush count"
+    );
+    let histogram_total: u64 = store
+        .traffic
+        .subnet_window
+        .iter()
+        .map(|slot| slot.load(Ordering::Relaxed))
+        .sum();
+    assert_eq!(
+        histogram_total, 512,
+        "subnet histogram calibration must not be clipped by the unique-IP cap"
+    );
+}
+
+/// WS6-3: malformed profile values (what a truncated/corrupt persisted
+/// profile would produce) are rejected atomically with the explicit
+/// InvalidProfile error; a semantically equal profile copy trains the same
+/// detector state. ponytail: DetectorProfile has no byte codec — Copy +
+/// PartialEq is the only restore primitive in this crate, so the
+/// serialize/truncated-bytes path is reported as missing, not invented here.
+#[test]
+fn profile_semantic_equality_and_malformed_rejection() {
+    use crate::rate_tracker::{DetectorError, DetectorProfile, PerIpRecord};
+
+    let bad_profiles = [
+        DetectorProfile {
+            min_threshold_h: f64::NAN,
+            ..Default::default()
+        },
+        DetectorProfile {
+            min_threshold_h: 0.0,
+            ..Default::default()
+        },
+        DetectorProfile {
+            min_slack_k: 0.0,
+            ..Default::default()
+        },
+        DetectorProfile {
+            min_variance: 0.0,
+            ..Default::default()
+        },
+        DetectorProfile {
+            alpha: 0.0,
+            ..Default::default()
+        },
+        DetectorProfile {
+            alpha: 1.01,
+            ..Default::default()
+        },
+        DetectorProfile {
+            clear_ratio: 1.0,
+            ..Default::default()
+        },
+        DetectorProfile {
+            warmup_samples: 0,
+            ..Default::default()
+        },
+        DetectorProfile {
+            recovery_samples: 0,
+            ..Default::default()
+        },
+    ];
+    for bad in bad_profiles {
+        assert_eq!(
+            PerIpRecord::new(100.0, bad),
+            Err(DetectorError::InvalidProfile),
+            "malformed profile must produce an explicit error, not panic"
+        );
+    }
+
+    let original = DetectorProfile::default();
+    let restored = original;
+    assert_eq!(
+        original, restored,
+        "restored profile must be semantically equal"
+    );
+    let mut a = PerIpRecord::new(100.0, original).unwrap();
+    let mut b = PerIpRecord::new(100.0, restored).unwrap();
+    let mut t = 1_000_000_000u64;
+    for sample in [105.0, 130.0, 95.0, 400.0, 900.0, 80.0] {
+        assert_eq!(
+            a.update(sample, t, None).unwrap(),
+            b.update(sample, t, None).unwrap(),
+            "equal profiles must train equal detectors"
+        );
+        t += 1_000_000_000;
+    }
+
+    // Corruption discovered after construction is also an explicit error and
+    // leaves the record untouched (no partial training).
+    let mut record = PerIpRecord::new(100.0, original).unwrap();
+    record.update(100.0, 1_000_000_000, None).unwrap();
+    let snapshot = record.clone();
+    record.profile.min_slack_k = f64::NAN;
+    assert_eq!(
+        record.update(100.0, 2_000_000_000, None),
+        Err(DetectorError::InvalidProfile)
+    );
+    assert_eq!(
+        (
+            record.baseline_rate,
+            record.cusum_s,
+            record.last_bucket_ns,
+            record.sample_count
+        ),
+        (
+            snapshot.baseline_rate,
+            snapshot.cusum_s,
+            snapshot.last_bucket_ns,
+            snapshot.sample_count
+        ),
+        "rejected profile must not mutate the trained state"
+    );
+}
+
+/// WS6-4: the same bucket completion delivered twice, or delivered with an
+/// older timestamp, must not count twice into the adaptive profile. The
+/// per-IP record rejects non-monotonic timestamps atomically; the engine's
+/// bucket gate refuses to re-open a bucket it already closed.
+#[test]
+fn duplicate_and_out_of_order_bucket_completions_do_not_double_count() {
+    use crate::rate_tracker::{DetectorError, DetectorProfile, PerIpRecord};
+
+    let mut record = PerIpRecord::new(100.0, DetectorProfile::default()).unwrap();
+    record.update(100.0, 1_000_000_000, None).unwrap();
+    let counted_once = record.clone();
+    assert_eq!(
+        record.update(100.0, 1_000_000_000, None),
+        Err(DetectorError::NonMonotonicTimestamp),
+        "duplicate completion must be rejected"
+    );
+    assert_eq!(record, counted_once);
+    assert_eq!(
+        record.update(100.0, 500_000_000, None),
+        Err(DetectorError::NonMonotonicTimestamp),
+        "out-of-order completion must be rejected"
+    );
+    assert_eq!(record, counted_once);
+    assert_eq!(record.sample_count, 1, "no double-count into the profile");
+    record.update(100.0, 2_000_000_000, None).unwrap();
+    assert_eq!(record.sample_count, 2, "only the next real window counts");
+
+    // Engine path: two flushes stamped with the same `now` reuse one bucket.
+    let store = Arc::new(Store::new(16));
+    let eng = engine_with(store.clone(), Config::default());
+    let det = Config::default().detection;
+    let ip: IpAddr = "198.51.100.7".parse().unwrap();
+    let t0 = 5_000_000_000_000u64;
+    let agg = IpAgg {
+        count: 25,
+        ..IpAgg::default()
+    };
+    for _ in 0..2 {
+        eng.merge_record(ip, &agg, &det, 512 << 20, t0, None, 1_000_000_000);
+    }
+    let rec = stored_record(&store, ip);
+    assert_eq!(
+        rec.adaptive_sample_count, 1,
+        "duplicate engine window completion trained the profile twice"
+    );
+    assert_eq!(rec.last_bucket_ns, t0);
+}
