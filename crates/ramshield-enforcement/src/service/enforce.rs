@@ -182,6 +182,34 @@ impl EnforcementService {
         }
     }
 
+    /// F-INT WAL poison flow: RAMWAL poisons on write failure and the caller
+    /// must reopen. Production previously never reopened — a single failed
+    /// write left every later enforcement command failing until daemon restart.
+    /// On a poisoned handle, attempt ONE reopen (recovery re-reads disk; the
+    /// failed command still returns Err and mutates nothing) and emit the
+    /// alert-level log. If reopen itself fails, log and stay failed.
+    fn wal_failure(
+        &self,
+        wal: &ramshield_storage::wal::Wal,
+        err: &dyn std::fmt::Display,
+    ) -> EnforcementError {
+        let msg = err.to_string();
+        if wal.is_poisoned() {
+            match wal.reopen() {
+                Ok(()) => tracing::error!(
+                    error = %msg,
+                    "WAL write failure poisoned the writer; reopened from disk (this command failed, no state mutated)"
+                ),
+                Err(reopen_err) => tracing::error!(
+                    error = %msg,
+                    reopen_error = %reopen_err,
+                    "WAL write failure poisoned the writer AND reopen failed; enforcement durability unavailable until restart"
+                ),
+            }
+        }
+        EnforcementError::Wal(msg)
+    }
+
     fn append_wal(&mut self, cmd: &EnforceCommand) -> Result<Option<u64>, EnforcementError> {
         let wal_lsn = if let Some(ref wal) = self.wal {
             let now_ns = ramshield_types::unix_now_ns();
@@ -211,9 +239,7 @@ impl EnforcementService {
                     },
                 },
             };
-            let lsn = wal
-                .append(&entry)
-                .map_err(|e| EnforcementError::Wal(e.to_string()))?;
+            let lsn = wal.append(&entry).map_err(|e| self.wal_failure(wal, &e))?;
             // Make the record durable before anything else observes it.
             //
             // The caller merges this decision into the CRDT and then into the
@@ -231,8 +257,7 @@ impl EnforcementService {
             // the append already fsynced, and a second fsync would be pure
             // waste on the hot path.
             if !wal.append_is_durable() {
-                wal.sync()
-                    .map_err(|e| EnforcementError::Wal(e.to_string()))?;
+                wal.sync().map_err(|e| self.wal_failure(wal, &e))?;
             }
             self.last_wal_lsn = Some(lsn);
             Some(lsn)
@@ -256,11 +281,8 @@ impl EnforcementService {
         };
         let ts_ns = ramshield_types::unix_now_ns();
         let entry = mutation.to_wal_entry(ts_ns);
-        let lsn = wal
-            .append(&entry)
-            .map_err(|e| EnforcementError::Wal(e.to_string()))?;
-        wal.sync()
-            .map_err(|e| EnforcementError::Wal(e.to_string()))?;
+        let lsn = wal.append(&entry).map_err(|e| self.wal_failure(wal, &e))?;
+        wal.sync().map_err(|e| self.wal_failure(wal, &e))?;
         self.last_wal_lsn = Some(lsn);
         Ok(Some(lsn))
     }
@@ -318,11 +340,8 @@ impl EnforcementService {
             dots,
             ts_ns: ramshield_types::unix_now_ns(),
         };
-        let lsn = wal
-            .append(&entry)
-            .map_err(|e| EnforcementError::Wal(e.to_string()))?;
-        wal.sync()
-            .map_err(|e| EnforcementError::Wal(e.to_string()))?;
+        let lsn = wal.append(&entry).map_err(|e| self.wal_failure(wal, &e))?;
+        wal.sync().map_err(|e| self.wal_failure(wal, &e))?;
         self.last_wal_lsn = Some(lsn);
         Ok(Some(lsn))
     }

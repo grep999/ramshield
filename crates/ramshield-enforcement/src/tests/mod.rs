@@ -2261,4 +2261,48 @@ mod pending_projection_tests {
             "explicit-IP unblock must cancel the pending repair"
         );
     }
+
+    /// WAL poison flow: a write failure poisons the handle. Production must
+    /// reopen it (no daemon restart) and refuse the failing command without
+    /// mutating state. The reopen ALERT path is in EnforcementService::wal_failure;
+    /// this test drives it through real `enforce()` calls.
+    #[tokio::test]
+    async fn poisoned_wal_is_reopened_without_daemon_restart() {
+        let dir = std::env::temp_dir().join(format!("rs_enf_poison_reopen_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = svc_with_tiny_wal(&dir);
+        let blocked: IpAddr = "10.61.0.1".parse().unwrap();
+        s.enforce(block_cmd(blocked, 1)).await.unwrap();
+
+        // Poison the NEXT rotation target so the following append fails.
+        let next_seg = next_segment_path(&dir);
+        std::fs::create_dir_all(&next_seg).unwrap();
+        let rejected: IpAddr = "10.61.0.2".parse().unwrap();
+        assert!(s.enforce(block_cmd(rejected, 1)).await.is_err());
+        assert!(
+            !s.blocked_ips.contains(&rejected),
+            "a failed WAL append must not mutate blocked state"
+        );
+
+        // Clear the cause. No manual wal.reopen() here: the failure handler must
+        // have attempted it. At most one further command can fail if the first
+        // reopen happened while the obstruction still existed.
+        std::fs::remove_dir_all(&next_seg).unwrap();
+        let mut recovered = false;
+        for octet in 3..=5u8 {
+            let target: IpAddr = std::net::Ipv4Addr::new(10, 61, 0, octet).into();
+            if s.enforce(block_cmd(target, 1)).await.is_ok() {
+                recovered = true;
+                assert!(s.blocked_ips.contains(&target));
+                break;
+            }
+        }
+        assert!(
+            recovered,
+            "poisoned WAL must recover in-process, not only on restart"
+        );
+        assert!(!s.wal.as_ref().unwrap().is_poisoned());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
