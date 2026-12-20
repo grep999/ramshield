@@ -277,6 +277,24 @@ pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Result
         .ram_limit_mb
         .max(1)
         .saturating_mul(1024 * 1024);
+    // F-01/A-001: ALL snapshot-wide constraints are validated BEFORE any
+    // Store mutation (preferred remediation: validate before mutate). The
+    // comment once claimed the limit check precedes mutation while the code
+    // inserted IP records first — a rejected snapshot then surfaced as
+    // partial store state. Validation now happens first, and the later
+    // CIDR-admission loop additionally rolls back the IP records it follows
+    // (all-or-nothing restore contract).
+    let live_cidrs = snap
+        .active_cidrs
+        .iter()
+        .filter(|c| !matches!(classify(c.expires_at_ns, now_ns), ExpiryVerdict::Expired))
+        .count();
+    if live_cidrs > Store::MAX_ACTIVE_CIDRS {
+        return Err(RsError::InvalidState(format!(
+            "snapshot carries {live_cidrs} live active CIDRs, exceeds MAX_ACTIVE_CIDRS ({})",
+            Store::MAX_ACTIVE_CIDRS
+        )));
+    }
     let mut snapshot_blocked_ips = Vec::new();
     let mut ip_states = Vec::new();
     let mut ip_expirations = Vec::new();
@@ -356,24 +374,6 @@ pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Result
             }
         }
     }
-    // F-01: a snapshot may carry more active CIDRs than the Store can admit
-    // (MAX_SNAPSHOT_BYTES is a byte cap, not an entry cap). Rejecting here —
-    // BEFORE mutating the store — means restore_from_snapshot returns Err, and
-    // boot.rs either refuses to start (WAL pruned) or safely full-replays (WAL
-    // intact) instead of silently launching with a truncated CIDR set that the
-    // XDP reconcile would then treat as authoritative. Count only entries that
-    // survive expiry, matching what the loop below actually inserts.
-    let live_cidrs = snap
-        .active_cidrs
-        .iter()
-        .filter(|c| !matches!(classify(c.expires_at_ns, now_ns), ExpiryVerdict::Expired))
-        .count();
-    if live_cidrs > Store::MAX_ACTIVE_CIDRS {
-        return Err(RsError::InvalidState(format!(
-            "snapshot carries {live_cidrs} live active CIDRs, exceeds MAX_ACTIVE_CIDRS ({})",
-            Store::MAX_ACTIVE_CIDRS
-        )));
-    }
     for c in snap.active_cidrs.iter() {
         let verdict = classify(c.expires_at_ns, now_ns);
         if matches!(verdict, ExpiryVerdict::Expired) {
@@ -388,6 +388,14 @@ pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Result
         // well-formed snapshot; if it still fires, refuse restore so boot does
         // not continue with an incomplete authoritative CIDR set.
         if !store.insert_active_cidr(c.network) {
+            // A-001: all-or-nothing — roll back the CIDRs and the IP records
+            // restored so far so a rejected snapshot leaves no partial state.
+            for ip in &snapshot_blocked_ips {
+                store.remove(ip);
+            }
+            for (network, _) in &cidr_states {
+                store.remove_active_cidr(network);
+            }
             return Err(RsError::InvalidState(format!(
                 "CIDR admission failed during restore at {}, exceeds MAX_ACTIVE_CIDRS ({})",
                 c.network,
@@ -844,5 +852,108 @@ mod prune_tests {
         assert!(std::path::Path::new(&snapshot_path(dir.to_str().unwrap(), 30)).exists());
         assert!(!std::path::Path::new(&snapshot_path(dir.to_str().unwrap(), 10)).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A-001: a snapshot rejected for exceeding MAX_ACTIVE_CIDRS must leave the
+    /// Store byte-for-byte unchanged — no partially restored IP records, no
+    /// CIDR membership, no counter drift.
+    #[test]
+    fn rejected_snapshot_leaves_store_untouched() {
+        use crate::storage::{BlockState, IpRecord, Value};
+        let store = Store::new(64);
+        store.set_ram_limit_mb_for_testing(64);
+        // Pre-existing state that must survive untouched.
+        let existing: IpAddr = "198.51.100.200".parse().unwrap();
+        store
+            .insert(
+                existing,
+                Value::IpRecord(IpRecord {
+                    ip: existing,
+                    request_count: 7,
+                    ewma_rps: 1.5,
+                    cusum_s: 0.25,
+                    baseline_rps: 1.0,
+                    prev_sample_hot: true,
+                    sample_count: 9,
+                    relative_breach_streak: 1,
+                    pulse_samples_in_window: 0,
+                    pulse_window_start_ns: 0,
+                    first_seen_ns: 1,
+                    last_seen_ns: 2,
+                    bytes_in: 33,
+                    status_dist: [1, 2, 3, 4, 5],
+                    proto_fingerprint: 6,
+                    threat_score: 0.5,
+                    block_state: BlockState::Clean,
+                    variance: 0.1,
+                    last_bucket_ns: 0,
+                    last_flush_ns: 0,
+                    adaptive_sample_count: 0,
+                    recovery_count: 0,
+                    bucket_accum_pps: 0.0,
+                    detector_mode: 0,
+                }),
+                None,
+                64 * 1024 * 1024,
+            )
+            .unwrap();
+
+        let mut blocked = Vec::new();
+        for n in 0..3u32 {
+            blocked.push(IpBlockSnapshot {
+                ip: IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 10 + n as u8)),
+                reason: "manual".into(),
+                since_ns: 5,
+                expires_at_ns: None,
+            });
+        }
+        // One CIDR beyond the admission ceiling.
+        let mut cidrs = Vec::new();
+        for n in 0..=Store::MAX_ACTIVE_CIDRS {
+            let a = 0x0a00_0000u32.wrapping_add(n as u32);
+            cidrs.push(CidrSnapshot {
+                network: IpNetwork::new(IpAddr::V4(std::net::Ipv4Addr::from(a)), 32).unwrap(),
+                expires_at_ns: None,
+            });
+        }
+        let snap = CheckpointSnapshot {
+            lsn: 1,
+            ts_ns: 1,
+            blocked_ips: blocked,
+            active_cidrs: cidrs,
+            #[cfg(feature = "mesh")]
+            mesh_state: None,
+        };
+        let err = match restore_from_snapshot(&store, &snap) {
+            Ok(_) => panic!("oversized CIDR snapshot must be rejected"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("MAX_ACTIVE_CIDRS"), "{err}");
+
+        // Store unchanged: the existing record survives with its values, no
+        // snapshot IP was inserted, and no CIDR membership leaked.
+        match store.get(&existing) {
+            Some(Value::IpRecord(rec)) => {
+                assert_eq!(rec.request_count, 7);
+                assert_eq!(rec.bytes_in, 33);
+                assert!(matches!(rec.block_state, BlockState::Clean));
+            }
+            other => panic!("pre-existing record must be untouched, got {other:?}"),
+        }
+        for n in 0..3u8 {
+            let ip: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 10 + n));
+            assert!(
+                store.get(&ip).is_none(),
+                "rejected snapshot must not insert {ip}"
+            );
+        }
+        assert_eq!(
+            store
+                .active_cidrs_len
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "rejected snapshot must not leave CIDR membership behind"
+        );
+        assert!(store.active_cidrs.is_empty());
     }
 }
