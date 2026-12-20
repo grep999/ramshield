@@ -459,14 +459,19 @@ impl Engine {
     /// Producer-side tee: clone the event into the discovery channel with
     /// try_send (never blocks; overflow counts as a discovery drop). `None`
     /// when discovery is disabled — callers skip the branch entirely.
+    /// Returns the producer drop counter (A-007) so a full channel is
+    /// counted at the producer and transferred to the owner per window.
     pub fn discovery_tx(
         &self,
-    ) -> Option<crossbeam_channel::Sender<ramshield_types::ConnectionEvent>> {
+    ) -> Option<(
+        crossbeam_channel::Sender<ramshield_types::ConnectionEvent>,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+    )> {
         self.discovery_tap
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map(|tap| tap.tx.clone())
+            .map(|tap| (tap.tx.clone(), std::sync::Arc::clone(&tap.producer_drops)))
     }
 
     /// Read-only discovery snapshot for the IPC summary endpoint.

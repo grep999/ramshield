@@ -676,8 +676,13 @@ fn handle_report_connection(req: Request, ctx: &RequestContext<'_>) -> Response 
             // Discovery tee (F-05): producer-declared identity only (l7
             // host_hash); try_send never blocks, overflow is the tee's drop
             // policy. No-op unless discovery is enabled.
-            if let Some(discovery_tx) = engine.discovery_tx() {
-                let _ = discovery_tx.try_send(ev.clone());
+            if let Some((discovery_tx, discovery_drops)) = engine.discovery_tx()
+                && discovery_tx.try_send(ev.clone()).is_err()
+            {
+                // A-007: overflow is dropped from the tee, but counted at the
+                // producer so the owner's window quality sees the loss.
+                discovery_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                engine.metrics.inc_discovery_drop(1);
             }
             // STAGE 1: Semantic shedding — at >=75% occupancy, shed low-signal
             // (routine 200 OK / benign fingerprint) to preserve space for
@@ -771,8 +776,12 @@ fn handle_report_connections(req: Request, ctx: &RequestContext<'_>) -> Response
                 // Discovery tee (F-05): producer-declared identity only (l7
                 // host_hash); try_send never blocks, overflow is the tee's
                 // drop policy. No-op unless discovery is enabled.
-                if let Some(discovery_tx) = engine.discovery_tx() {
-                    let _ = discovery_tx.try_send(ev.clone());
+                if let Some((discovery_tx, discovery_drops)) = engine.discovery_tx()
+                    && discovery_tx.try_send(ev.clone()).is_err()
+                {
+                    // A-007: count producer-side tee drops for window quality.
+                    discovery_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    engine.metrics.inc_discovery_drop(1);
                 }
                 // STAGE 1: Semantic shedding — at >=75% occupancy, shed low-signal
                 // (routine 200 OK / benign fingerprint) to preserve space for
