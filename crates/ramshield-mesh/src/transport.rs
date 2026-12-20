@@ -4934,9 +4934,9 @@ mod recovery_cap_tests {
 mod f55_security_tests {
     use super::frame_tests::{TAG_A, TAG_B, TAG_C, node_keys};
     use super::{
-        AckEnvelope, RecoveryAssembly, RecoveryProof, RecoveryWireMessage, SEQ_COUNTER_BITS,
-        SEQ_MAX_JUMP, canonical_snapshot, canonical_snapshot_digest, complete_recovery,
-        record_recovery_frame,
+        AckEnvelope, ReceivedRecovery, RecoveryAssembly, RecoveryProof, RecoveryWireMessage,
+        SEQ_COUNTER_BITS, SEQ_MAX_JUMP, canonical_snapshot, canonical_snapshot_digest,
+        complete_recovery, record_recovery_frame,
     };
     use crate::aworset::{AworsetBlocklist, ClusterBlockDelta, ClusterDot};
     use crate::transport::{
@@ -6571,6 +6571,565 @@ mod f55_security_tests {
                 "tampered proof must fail ACK authentication, got: {error}"
             );
             handle.shutdown();
+        });
+    }
+
+    // ---- WS3: recovery-interruption regression tests ----
+    // The receiver assembly is the only source of a completion proof. If it
+    // refuses a Complete, `ReceivedMeshMessage::acknowledge` sends accepted=false
+    // and the sender never sets `completed_recovery` (never releases its cursor).
+
+    fn recovery_sessions() -> Arc<StdMutex<HashMap<u32, RecoveryAssembly>>> {
+        Arc::new(StdMutex::new(HashMap::new()))
+    }
+
+    fn recovery_digest(blocks: &[ClusterBlockDelta]) -> String {
+        let snapshot = crate::aworset::AworsetSnapshot {
+            blocks: blocks.to_vec(),
+            ..Default::default()
+        };
+        let canonical = canonical_snapshot(snapshot).expect("canonical snapshot");
+        canonical_snapshot_digest(&canonical).expect("digest")
+    }
+
+    fn empty_tombstones() -> crate::aworset::AworsetSnapshot {
+        crate::aworset::AworsetSnapshot::default()
+    }
+
+    #[test]
+    fn recovery_incomplete_frame_set_never_completes() {
+        let sessions = recovery_sessions();
+        let a = valid_block_delta();
+        let mut b = valid_block_delta();
+        b.ip = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 11));
+        b.dot.counter = 2;
+        let digest = recovery_digest(&[a.clone(), b.clone()]);
+        let id = uuid::Uuid::from_u128(0x1001);
+        // Frame 0 of 2 arrives with the correct final digest; frame 1 never does.
+        assert!(record_recovery_frame(
+            &sessions,
+            2,
+            1,
+            id,
+            10,
+            &digest,
+            0,
+            2,
+            std::slice::from_ref(&a),
+            &[]
+        ));
+        assert!(
+            complete_recovery(
+                &sessions,
+                2,
+                1,
+                id,
+                10,
+                &digest,
+                2,
+                None,
+                &empty_tombstones()
+            )
+            .is_none(),
+            "Complete over an incomplete frame set must not produce a proof"
+        );
+        {
+            let guard = sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let session = guard.get(&2).expect("session retained");
+            assert!(session.completed_proof.is_none(), "no proof for a hole");
+            assert!(session.frames[1].is_none(), "missing slot must stay empty");
+        }
+        // Positive control: only the full set may complete.
+        assert!(record_recovery_frame(
+            &sessions,
+            2,
+            1,
+            id,
+            10,
+            &digest,
+            1,
+            2,
+            std::slice::from_ref(&b),
+            &[]
+        ));
+        assert!(
+            complete_recovery(
+                &sessions,
+                2,
+                1,
+                id,
+                10,
+                &digest,
+                2,
+                None,
+                &empty_tombstones()
+            )
+            .is_some(),
+            "a full frame set must complete"
+        );
+
+        // The hole gate is load-bearing on its own: even if the declared digest
+        // equals the digest of the frames received so far, a 2-frame set with
+        // one slot missing must never complete.
+        let partial = recovery_digest(std::slice::from_ref(&a));
+        let hole_id = uuid::Uuid::from_u128(0x0001_0011);
+        assert!(record_recovery_frame(
+            &sessions,
+            3,
+            1,
+            hole_id,
+            10,
+            &partial,
+            0,
+            2,
+            std::slice::from_ref(&a),
+            &[]
+        ));
+        assert!(
+            complete_recovery(
+                &sessions,
+                3,
+                1,
+                hole_id,
+                10,
+                &partial,
+                2,
+                None,
+                &empty_tombstones()
+            )
+            .is_none(),
+            "a digest match must not bypass the incomplete-frame check"
+        );
+    }
+
+    #[test]
+    fn recovery_tampered_digest_or_frame_count_rejected() {
+        let sessions = recovery_sessions();
+        let a = valid_block_delta();
+        let digest = recovery_digest(std::slice::from_ref(&a));
+        let id = uuid::Uuid::from_u128(0x1002);
+        assert!(record_recovery_frame(
+            &sessions,
+            2,
+            1,
+            id,
+            10,
+            &digest,
+            0,
+            1,
+            std::slice::from_ref(&a),
+            &[]
+        ));
+        assert!(
+            complete_recovery(
+                &sessions,
+                2,
+                1,
+                id,
+                10,
+                &"0".repeat(64),
+                1,
+                None,
+                &empty_tombstones()
+            )
+            .is_none(),
+            "tampered snapshot digest must not produce a proof"
+        );
+        assert!(
+            complete_recovery(
+                &sessions,
+                2,
+                1,
+                id,
+                10,
+                &digest,
+                2,
+                None,
+                &empty_tombstones()
+            )
+            .is_none(),
+            "wrong frame_count must not produce a proof"
+        );
+        assert!(
+            !record_recovery_frame(
+                &sessions,
+                2,
+                1,
+                id,
+                10,
+                &digest,
+                0,
+                2,
+                std::slice::from_ref(&a),
+                &[]
+            ),
+            "a frame declaring a different count must be rejected"
+        );
+        assert!(
+            complete_recovery(
+                &sessions,
+                2,
+                1,
+                id,
+                10,
+                &digest,
+                1,
+                None,
+                &empty_tombstones()
+            )
+            .is_some(),
+            "the untouched session must still complete"
+        );
+    }
+
+    #[test]
+    fn recovery_duplicate_complete_is_idempotent() {
+        let sessions = recovery_sessions();
+        let a = valid_block_delta();
+        let digest = recovery_digest(std::slice::from_ref(&a));
+        let id = uuid::Uuid::from_u128(0x1003);
+        assert!(record_recovery_frame(
+            &sessions,
+            2,
+            1,
+            id,
+            10,
+            &digest,
+            0,
+            1,
+            std::slice::from_ref(&a),
+            &[]
+        ));
+        let first = complete_recovery(
+            &sessions,
+            2,
+            1,
+            id,
+            10,
+            &digest,
+            1,
+            None,
+            &empty_tombstones(),
+        )
+        .expect("first Complete");
+        let second = complete_recovery(
+            &sessions,
+            2,
+            1,
+            id,
+            10,
+            &digest,
+            1,
+            None,
+            &empty_tombstones(),
+        )
+        .expect("duplicate Complete");
+        assert_eq!(
+            first, second,
+            "duplicate Complete replays the identical proof"
+        );
+        let guard = sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let session = guard.get(&2).expect("session retained");
+        assert!(
+            session.frames.is_empty() && session.entry_count == 0,
+            "duplicate Complete must not re-apply frames or double-advance state"
+        );
+    }
+
+    #[test]
+    fn recovery_interleaved_generation_stale_complete_rejected() {
+        let sessions = recovery_sessions();
+        let a = valid_block_delta();
+        let mut b = valid_block_delta();
+        b.ip = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 11));
+        b.dot.counter = 2;
+        let mut c = valid_block_delta();
+        c.ip = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 12));
+        c.dot.counter = 3;
+        let id1 = uuid::Uuid::from_u128(0x1004);
+        let id2 = uuid::Uuid::from_u128(0x2004);
+        let d1 = recovery_digest(&[a.clone(), b]);
+        let d2 = recovery_digest(std::slice::from_ref(&c));
+        // Generation 1 in progress.
+        assert!(record_recovery_frame(
+            &sessions,
+            2,
+            1,
+            id1,
+            10,
+            &d1,
+            0,
+            2,
+            std::slice::from_ref(&a),
+            &[]
+        ));
+        // Generation 2 supersedes it (newer generation, frame 0).
+        assert!(record_recovery_frame(
+            &sessions,
+            2,
+            2,
+            id2,
+            10,
+            &d2,
+            0,
+            1,
+            std::slice::from_ref(&c),
+            &[]
+        ));
+        assert!(
+            complete_recovery(&sessions, 2, 1, id1, 10, &d1, 2, None, &empty_tombstones())
+                .is_none(),
+            "a stale generation must never complete"
+        );
+        assert!(
+            !record_recovery_frame(&sessions, 2, 1, id1, 10, &d1, 1, 2, &[], &[]),
+            "frames from the stale generation must be rejected"
+        );
+        let proof = complete_recovery(&sessions, 2, 2, id2, 10, &d2, 1, None, &empty_tombstones())
+            .expect("the live generation completes");
+        assert_eq!(proof.generation, 2);
+        assert_eq!(proof.recovery_id, id2);
+    }
+
+    #[test]
+    fn recovery_reordered_and_duplicate_frames_safe() {
+        let sessions = recovery_sessions();
+        let a = valid_block_delta();
+        let mut b = valid_block_delta();
+        b.ip = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 11));
+        b.dot.counter = 2;
+        let digest = recovery_digest(&[a.clone(), b.clone()]);
+        let id = uuid::Uuid::from_u128(0x1005);
+        // Frame 1 before any session exists: rejected, no panic.
+        assert!(
+            !record_recovery_frame(
+                &sessions,
+                2,
+                1,
+                id,
+                10,
+                &digest,
+                1,
+                2,
+                std::slice::from_ref(&b),
+                &[]
+            ),
+            "a frame without frame 0 must be rejected"
+        );
+        assert!(
+            sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "a rejected frame must not create a session"
+        );
+        assert!(record_recovery_frame(
+            &sessions,
+            2,
+            1,
+            id,
+            10,
+            &digest,
+            0,
+            2,
+            std::slice::from_ref(&a),
+            &[]
+        ));
+        assert!(
+            record_recovery_frame(
+                &sessions,
+                2,
+                1,
+                id,
+                10,
+                &digest,
+                0,
+                2,
+                std::slice::from_ref(&a),
+                &[]
+            ),
+            "an identical duplicate frame is idempotent"
+        );
+        let mut tampered = b.clone();
+        tampered.dot.counter = 99;
+        assert!(
+            !record_recovery_frame(
+                &sessions,
+                2,
+                1,
+                id,
+                10,
+                &digest,
+                0,
+                2,
+                std::slice::from_ref(&tampered),
+                &[]
+            ),
+            "a duplicate slot with different content must be rejected"
+        );
+        assert!(record_recovery_frame(
+            &sessions,
+            2,
+            1,
+            id,
+            10,
+            &digest,
+            1,
+            2,
+            std::slice::from_ref(&b),
+            &[]
+        ));
+        let proof = complete_recovery(
+            &sessions,
+            2,
+            1,
+            id,
+            10,
+            &digest,
+            2,
+            None,
+            &empty_tombstones(),
+        )
+        .expect("full reordered set completes");
+        assert_eq!(
+            proof.snapshot_digest, digest,
+            "final state is the complete snapshot"
+        );
+        assert!(
+            sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&2)
+                .is_some_and(|s| s.completed_proof.is_some() && s.frames.is_empty())
+        );
+    }
+
+    /// End-to-end pin: a real sender/receiver pair where frame 1 is refused.
+    /// The sender aborts the transfer and `completed_recovery` stays None, so
+    /// no cursor may advance. Uses `completed_recovery` directly, not a proxy.
+    #[test]
+    fn recovery_interrupted_transfer_never_advances_sender_cursor() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let sender_listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("sender listener");
+            let receiver_listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("receiver listener");
+            let sender_addr = sender_listener.local_addr().expect("sender addr");
+            let receiver_addr = receiver_listener.local_addr().expect("receiver addr");
+            let sender_state = Arc::new(AworsetBlocklist::new(1));
+            let receiver_state = Arc::new(AworsetBlocklist::new(2));
+            sender_state.set_signing_seed(node_keys(TAG_A).0.as_slice().try_into().expect("seed"));
+            receiver_state
+                .set_signing_seed(node_keys(TAG_B).0.as_slice().try_into().expect("seed"));
+            let sender = MeshHandle::bind_from_listener(
+                1,
+                sender_state.clone(),
+                sender_listener,
+                vec![MeshPeer::new(2, receiver_addr, node_keys(TAG_B).1)],
+                node_keys(TAG_A).0,
+            )
+            .await
+            .expect("sender handle");
+            let receiver = MeshHandle::bind_from_listener(
+                2,
+                receiver_state.clone(),
+                receiver_listener,
+                vec![MeshPeer::new(1, sender_addr, node_keys(TAG_A).1)],
+                node_keys(TAG_B).0,
+            )
+            .await
+            .expect("receiver handle");
+
+            // 17 entries -> chunk_sync produces TWO recovery frames.
+            let blocks: Vec<ClusterBlockDelta> = (0..17)
+                .map(|i| {
+                    let mut d = valid_block_delta();
+                    d.ip = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, i as u8 + 1));
+                    d.dot.node_id = 1; // authored by the sender; unattested local deltas
+                    d.dot.counter = i as u64 + 1;
+                    d
+                })
+                .collect();
+            let snapshot = crate::aworset::AworsetSnapshot {
+                blocks,
+                ..Default::default()
+            };
+            sender.request_full_sync(receiver_addr, 1, snapshot).await;
+            assert!(sender.completed_recovery(receiver_addr).await.is_none());
+
+            let mut saw_frame1 = false;
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                for received in receiver.drain_with_ack().await {
+                    let reject = matches!(
+                        &received.recovery,
+                        Some(ReceivedRecovery::Frame { frame_index: 1, .. })
+                    );
+                    if let MeshMessage::Sync { blocks, unblocks } = &received.message {
+                        for d in blocks {
+                            receiver_state.merge_delta(d);
+                        }
+                        for u in unblocks {
+                            receiver_state.merge_unblock_delta(u);
+                        }
+                    }
+                    if reject {
+                        saw_frame1 = true;
+                    }
+                    received.acknowledge_durable(!reject);
+                }
+                if saw_frame1 {
+                    // Let the sender observe the refusal; its retry never sends Complete.
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    for received in receiver.drain_with_ack().await {
+                        let reject = matches!(
+                            &received.recovery,
+                            Some(ReceivedRecovery::Frame { frame_index: 1, .. })
+                        );
+                        received.acknowledge_durable(!reject);
+                    }
+                    break;
+                }
+                if std::time::Instant::now() > deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                saw_frame1,
+                "the two-frame recovery must have been attempted"
+            );
+            assert!(
+                sender.completed_recovery(receiver_addr).await.is_none(),
+                "a refused frame must never advance the sender recovery cursor"
+            );
+            assert!(
+                sender.recovery_completion_pending(receiver_addr).await,
+                "the interrupted recovery stays pinned, not released"
+            );
+            {
+                let guard = receiver
+                    .receiver_recovery
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let session = guard.get(&1).expect("receiver session must exist");
+                assert!(
+                    session.completed_proof.is_none(),
+                    "receiver produced no proof for an interrupted transfer"
+                );
+                assert!(
+                    session.frames.iter().any(Option::is_none),
+                    "the refused frame leaves the set provably incomplete"
+                );
+            }
+            sender.shutdown();
+            receiver.shutdown();
         });
     }
 }
