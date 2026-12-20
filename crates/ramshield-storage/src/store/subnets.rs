@@ -1,5 +1,13 @@
 use crate::*;
 
+/// A-010: a reverse-index member is fresh only when its wall-clock sample is
+/// not in the future and its age fits the window. `now.saturating_sub(last)`
+/// maps a future timestamp (forward clock step then correction) to age 0 and
+/// treated it as fresh forever; validate the ordering instead.
+fn member_within_window(last_seen_ns: u64, now_ns: u64, window_ns: u64) -> bool {
+    last_seen_ns <= now_ns && now_ns - last_seen_ns <= window_ns
+}
+
 impl Store {
     /// Merge subnet-scale counters from a batch flush (O(subnets in batch)).
     /// Windowed: entries older than `window_ns` reset before adding, so a /24
@@ -135,7 +143,7 @@ impl Store {
                         Value::IpRecord(rec) => rec.last_seen_ns,
                         _ => 0,
                     };
-                    now_ns.saturating_sub(ls) <= window_ns
+                    member_within_window(ls, now_ns, window_ns)
                 })
             })
             .count() as u64
@@ -331,6 +339,31 @@ mod window_tests {
             1,
             "the refused key must be counted, not dropped silently"
         );
+    }
+
+    /// A-010: freshness window boundaries — future timestamps are never fresh.
+    #[test]
+    fn member_freshness_rejects_future_timestamps() {
+        use super::member_within_window;
+        const W: u64 = 1_000;
+        let now = 10_000u64;
+        assert!(member_within_window(now, now, W), "age zero");
+        assert!(member_within_window(now - 1, now, W), "just inside");
+        assert!(member_within_window(now - W, now, W), "exactly at boundary");
+        assert!(
+            !member_within_window(now - W - 1, now, W),
+            "older than window"
+        );
+        assert!(
+            !member_within_window(now + 1, now, W),
+            "slightly future is not fresh"
+        );
+        // Forward wall-clock step then backward correction: timestamps left
+        // far in the future stay rejected until the clock catches up.
+        let future = now + 3_600_000_000_000;
+        assert!(!member_within_window(future, now, W));
+        assert!(!member_within_window(u64::MAX / 2, now, W));
+        assert!(member_within_window(future, future + 10, W));
     }
 
     /// A-009: a delayed reverse-index insertion after eviction must leave no
