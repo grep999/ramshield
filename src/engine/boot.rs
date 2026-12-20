@@ -9,6 +9,18 @@ fn snapshot_lsn_matches(snap: &super::checkpoint::CheckpointSnapshot, manifest_l
 
 /// Oldest WAL LSN required for a complete history. With a snapshot the tail
 /// starts after it; without one, replay needs the full history from LSN 1.
+/// A-001-R1: only a failed rollback is fatal for snapshot restore; an
+/// ordinary snapshot rejection is safe to fall back from (rollback restored
+/// the Store to baseline).
+fn fatal_snapshot_restore_error(e: &ramshield_types::RsError) -> Option<String> {
+    match e {
+        ramshield_types::RsError::SnapshotRollbackFailed { original, rollback } => Some(format!(
+            "snapshot restore rollback failed (original={original}, rollback={rollback}) — refusing to start on a partially restored Store"
+        )),
+        _ => None,
+    }
+}
+
 fn required_wal_oldest(snapshot_used: bool, snap_lsn: u64) -> u64 {
     if snapshot_used {
         snap_lsn.saturating_add(1)
@@ -523,24 +535,36 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
                                 "Checkpoint snapshot found (snap_lsn={}) — replaying tail only",
                                 snap_lsn
                             );
-                            if let Ok(restored) = restore_from_snapshot(&store, &snap) {
-                                snapshot_seed = Some(restored);
-                                #[cfg(feature = "mesh")]
-                                if let Some(mesh_state) = snap.mesh_state.as_ref() {
-                                    mesh_state.validate().map_err(|error| {
-                                        std::io::Error::other(format!(
-                                            "invalid mesh checkpoint state: {error}"
-                                        ))
-                                    })?;
-                                    if let Some(mesh) = mesh_blocklist.as_ref() {
-                                        mesh.restore_snapshot(mesh_state);
+                            match restore_from_snapshot(&store, &snap) {
+                                Ok(restored) => {
+                                    snapshot_seed = Some(restored);
+                                    #[cfg(feature = "mesh")]
+                                    if let Some(mesh_state) = snap.mesh_state.as_ref() {
+                                        mesh_state.validate().map_err(|error| {
+                                            std::io::Error::other(format!(
+                                                "invalid mesh checkpoint state: {error}"
+                                            ))
+                                        })?;
+                                        if let Some(mesh) = mesh_blocklist.as_ref() {
+                                            mesh.restore_snapshot(mesh_state);
+                                        }
+                                        mesh_snapshot_seed = Some(mesh_state.clone());
                                     }
-                                    mesh_snapshot_seed = Some(mesh_state.clone());
+                                    true
                                 }
-                                true
-                            } else {
-                                snapshot_seed = None;
-                                false
+                                Err(ref e) if fatal_snapshot_restore_error(e).is_some() => {
+                                    // A-001-R1: the failed restore could not undo
+                                    // its own writes; the Store is NOT at
+                                    // baseline. Never replay the WAL on top of it.
+                                    return Err(std::io::Error::other(
+                                        fatal_snapshot_restore_error(e)
+                                            .expect("guard checked is_some"),
+                                    ));
+                                }
+                                Err(_) => {
+                                    snapshot_seed = None;
+                                    false
+                                }
                             }
                         }
                         _ => {
@@ -1517,6 +1541,31 @@ mod protected_ip_tests {
         assert_eq!(
             ipv4_from_be_u32(raw),
             "10.200.0.1".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+    }
+}
+
+#[cfg(test)]
+mod r1_snapshot_restore_tests {
+    use super::fatal_snapshot_restore_error;
+    use ramshield_types::RsError;
+
+    /// A-001-R1: boot treats only a failed rollback as fatal; ordinary
+    /// snapshot rejections keep the WAL-replay fallback.
+    #[test]
+    fn fatal_only_for_rollback_failure() {
+        let fatal = RsError::SnapshotRollbackFailed {
+            original: "CIDR admission failed".into(),
+            rollback: "injected reinsert failure".into(),
+        };
+        let msg = fatal_snapshot_restore_error(&fatal).expect("rollback failure must be fatal");
+        assert!(msg.contains("original=CIDR admission failed"));
+        assert!(msg.contains("rollback=injected reinsert failure"));
+        assert!(msg.contains("refusing to start"));
+        let ordinary = RsError::InvalidState("snapshot exceeds MAX_ACTIVE_CIDRS".into());
+        assert!(
+            fatal_snapshot_restore_error(&ordinary).is_none(),
+            "ordinary rejection must fall back, not abort boot"
         );
     }
 }

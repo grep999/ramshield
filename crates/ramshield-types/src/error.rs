@@ -18,6 +18,11 @@ pub enum RsError {
     /// A caller passed a record in a state the operation may not publish.
     #[error("invalid state: {0}")]
     InvalidState(String),
+    /// A-001-R1: snapshot restore failed AND undoing its partial writes also
+    /// failed. Fatal: the Store is not back at baseline, so boot must not
+    /// fall back to WAL replay on top of it.
+    #[error("snapshot rollback failed: original={original}; rollback={rollback}")]
+    SnapshotRollbackFailed { original: String, rollback: String },
 }
 
 pub type Result<T> = std::result::Result<T, RsError>;

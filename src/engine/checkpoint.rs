@@ -283,23 +283,74 @@ fn rollback_owned(
     prior_ips: &HashMap<IpAddr, Option<(Value, Option<Instant>)>>,
     owned_cidrs: &[IpNetwork],
     ram_lim: usize,
-) {
+) -> Result<()> {
+    let mut first_err: Option<RsError> = None;
     for ip in owned_ips.iter().rev() {
         // Free the snapshot slot first: the original record fit the RAM
         // budget at baseline, so restoring it after removing its replacement
         // cannot exceed the limit.
         store.remove(ip);
-        if let Some((value, expires_at)) = prior_ips.get(ip).and_then(|p| p.as_ref())
-            && let Err(e) = store.insert_entry_exact(*ip, value.clone(), *expires_at, ram_lim)
-        {
-            tracing::error!(ip = %ip, error = %e, "rollback failed to restore replaced record");
+        if let Some((value, expires_at)) = prior_ips.get(ip).and_then(|p| p.as_ref()) {
+            let res = if rollback_reinsert_fails_once() {
+                Err(RsError::InvalidState(
+                    "injected rollback reinsertion failure".into(),
+                ))
+            } else {
+                store.insert_entry_exact(*ip, value.clone(), *expires_at, ram_lim)
+            };
+            if let Err(e) = res {
+                tracing::error!(ip = %ip, error = %e, "rollback failed to restore replaced record");
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
         }
     }
     for net in owned_cidrs {
         store.remove_active_cidr(net);
     }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
+/// A-001-R1 test seam: force one rollback reinsertion failure.
+#[cfg(test)]
+static FAIL_ROLLBACK_REINSERT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn rollback_reinsert_fails_once() -> bool {
+    FAIL_ROLLBACK_REINSERT.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(test))]
+fn rollback_reinsert_fails_once() -> bool {
+    false
+}
+
+/// Combine the restore failure with the rollback outcome. A failed rollback
+/// is a distinct fatal error (SnapshotRollbackFailed): the Store is NOT back
+/// at its pre-restore state and callers must not treat this as an ordinary
+/// rejected snapshot.
+fn rollback_outcome(original: RsError, rollback: Result<()>) -> RsError {
+    match rollback {
+        Ok(()) => original,
+        Err(rb) => RsError::SnapshotRollbackFailed {
+            original: original.to_string(),
+            rollback: rb.to_string(),
+        },
+    }
+}
+
+/// Restore a checkpoint snapshot into `store`.
+///
+/// A-001 boot contract: call ONLY during boot before any worker threads,
+/// enforcement actor, or other Store writer starts. Capture-replace-rollback
+/// is not atomic; concurrent writers would race `capture_live_entry` against
+/// replacement/rollback. Expired physical entries read as absent
+/// (`capture_live_entry`), so rollback restores the logical (live) state.
 pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Result<SnapshotRestore> {
     let now_ns = now_unix_ns();
     let ram_lim = store
@@ -407,8 +458,8 @@ pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Result
             // partial state behind — boot falls back to full replay with NO
             // seed. undo ONLY entries this restore created/replaced.
             if let Err(e) = store.insert(snap_ip.ip, Value::IpRecord(rec), ttl_secs, ram_lim) {
-                rollback_owned(store, &owned_ips, &prior_ips, &owned_cidrs, ram_lim);
-                return Err(e);
+                let rb = rollback_owned(store, &owned_ips, &prior_ips, &owned_cidrs, ram_lim);
+                return Err(rollback_outcome(e, rb));
             }
             owned_ips.push(snap_ip.ip);
         }
@@ -440,12 +491,15 @@ pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Result
                 }
             }
             crate::storage::CidrReservation::Full => {
-                rollback_owned(store, &owned_ips, &prior_ips, &owned_cidrs, ram_lim);
-                return Err(RsError::InvalidState(format!(
-                    "CIDR admission failed during restore at {}, exceeds MAX_ACTIVE_CIDRS ({})",
-                    c.network,
-                    Store::MAX_ACTIVE_CIDRS
-                )));
+                let rb = rollback_owned(store, &owned_ips, &prior_ips, &owned_cidrs, ram_lim);
+                return Err(rollback_outcome(
+                    RsError::InvalidState(format!(
+                        "CIDR admission failed during restore at {}, exceeds MAX_ACTIVE_CIDRS ({})",
+                        c.network,
+                        Store::MAX_ACTIVE_CIDRS
+                    )),
+                    rb,
+                ));
             }
         }
         if let (ExpiryVerdict::Live { .. }, Some(deadline)) = (&verdict, c.expires_at_ns) {
@@ -1242,6 +1296,107 @@ mod prune_tests {
             let net =
                 IpNetwork::new(IpAddr::V4(std::net::Ipv4Addr::new(10, 92, i, 0)), 24).unwrap();
             assert!(!store.active_cidrs.contains_key(&net));
+        }
+    }
+
+    /// A-001-R1: a rollback that cannot reinsert a replaced record must be
+    /// reported as a distinct fatal error carrying BOTH failures, not folded
+    /// into an ordinary restore rejection. Uses the test seam to fail
+    /// insert_entry_exact once during rollback.
+    #[test]
+    fn rollback_reinsert_failure_is_reported_as_fatal() {
+        let store = Store::new(16);
+        store.set_ram_limit_mb_for_testing(64);
+        let existing_ip: IpAddr = "198.51.100.201".parse().unwrap();
+        let mut rec = blocked_record(existing_ip, "manual", 1);
+        rec.request_count = 7;
+        store
+            .insert(existing_ip, Value::IpRecord(rec), None, 64 * 1024 * 1024)
+            .unwrap();
+        let existing_cidr =
+            IpNetwork::new(IpAddr::V4(std::net::Ipv4Addr::new(10, 96, 0, 0)), 24).unwrap();
+        assert!(store.insert_active_cidr(existing_cidr));
+        for n in 0..(Store::MAX_ACTIVE_CIDRS - 1) {
+            let a = 0x0af0_0000_u32.wrapping_add(n as u32);
+            let net = IpNetwork::new(IpAddr::V4(std::net::Ipv4Addr::from(a)), 32).unwrap();
+            assert!(store.insert_active_cidr(net));
+        }
+        let snap = CheckpointSnapshot {
+            lsn: 1,
+            ts_ns: 1,
+            blocked_ips: vec![IpBlockSnapshot {
+                ip: existing_ip,
+                reason: "manual".into(),
+                since_ns: 9,
+                expires_at_ns: None,
+            }],
+            active_cidrs: vec![
+                CidrSnapshot {
+                    network: existing_cidr,
+                    expires_at_ns: None,
+                },
+                CidrSnapshot {
+                    network: IpNetwork::new(IpAddr::V4(std::net::Ipv4Addr::new(10, 97, 0, 0)), 24)
+                        .unwrap(),
+                    expires_at_ns: None,
+                },
+            ],
+            #[cfg(feature = "mesh")]
+            mesh_state: None,
+        };
+        super::FAIL_ROLLBACK_REINSERT.store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = match restore_from_snapshot(&store, &snap) {
+            Ok(_) => panic!("rollback failure must surface"),
+            Err(e) => e,
+        };
+        match err {
+            RsError::SnapshotRollbackFailed { original, rollback } => {
+                assert!(
+                    original.contains("MAX_ACTIVE_CIDRS"),
+                    "original restore failure preserved: {original}"
+                );
+                assert!(
+                    rollback.contains("injected rollback reinsertion failure"),
+                    "rollback failure preserved: {rollback}"
+                );
+            }
+            other => panic!("expected SnapshotRollbackFailed, got {other:?}"),
+        }
+        // The failure was real: the replaced record is gone, which is why
+        // this must be fatal and never treated as a clean rejection.
+        assert!(store.get(&existing_ip).is_none());
+    }
+
+    /// A-001-R1: ordinary snapshot rejections still propagate unchanged (not
+    /// wrapped as fatal rollback failures).
+    #[test]
+    fn ordinary_restore_rejection_is_not_a_rollback_failure() {
+        let store = Store::new(8);
+        let snap = CheckpointSnapshot {
+            lsn: 1,
+            ts_ns: 1,
+            blocked_ips: vec![],
+            active_cidrs: (0..=(Store::MAX_ACTIVE_CIDRS as u32))
+                .map(|i| CidrSnapshot {
+                    network: IpNetwork::new(
+                        IpAddr::V4(std::net::Ipv4Addr::from(
+                            0x0b00_0000u32.wrapping_add(i << 8),
+                        )),
+                        24,
+                    )
+                    .unwrap(),
+                    expires_at_ns: None,
+                })
+                .collect(),
+            #[cfg(feature = "mesh")]
+            mesh_state: None,
+        };
+        match restore_from_snapshot(&store, &snap) {
+            Err(RsError::SnapshotRollbackFailed { .. }) => {
+                panic!("early validation rejection must not be fatal")
+            }
+            Err(other) => assert!(other.to_string().contains("MAX_ACTIVE_CIDRS"), "{other}"),
+            Ok(_) => panic!("oversized snapshot accepted"),
         }
     }
 
