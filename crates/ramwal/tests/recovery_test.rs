@@ -2030,3 +2030,275 @@ fn lz4_max_record_unrecoverable_fixed() {
     drop(w);
     clean(&d);
 }
+
+// ── WS5: crash-boundary durability invariant tests ──────────────────────
+//
+// Invariant under test: acknowledged_durable_lsn <= recovered_durable_lsn.
+// A record whose durability was acknowledged (sync returned Ok) must survive
+// recovery; recovery may drop unacknowledged tail bytes, but may never
+// resurrect a record that was never written, and never return a broken set.
+
+/// 55 bytes per record (23-byte header + 32-byte payload) at Compression::None,
+/// so every segment offset in these tests is exact.
+const WS5_REC: usize = 32;
+
+fn ws5_payload(i: u64) -> Vec<u8> {
+    let mut v = vec![0u8; WS5_REC];
+    v[..8].copy_from_slice(&i.to_be_bytes());
+    v
+}
+
+/// Write `total` records with Durability::Explicit, sync after the first
+/// `acked` (their LSNs are then acknowledged durable), drop the writer
+/// without a final sync, and tear 7 bytes off the tail of the last record
+/// at the file level. This is a crash state where the last record was
+/// in-flight (never acknowledged) and partially reached the disk.
+/// Returns the acknowledged durable LSN.
+fn ws5_torn_tail(d: &str, total: u64, acked: u64) -> u64 {
+    let mut cfg = ramwal::Config::new(d);
+    cfg.durability = ramwal::Durability::Explicit;
+    let w = ramwal::Wal::open(cfg).unwrap();
+    let mut last_acked = 0u64;
+    for i in 1..=total {
+        w.append(&ws5_payload(i)).unwrap();
+        if i == acked {
+            w.sync().unwrap();
+            last_acked = w.durable_lsn().get();
+        }
+    }
+    assert_eq!(last_acked, acked, "sync must acknowledge LSN {acked}");
+    drop(w);
+    let path = seg_path(d, 1);
+    let len = std::fs::metadata(&path).unwrap().len();
+    assert!(len as usize >= total as usize * (HEADER_SIZE + WS5_REC));
+    truncate_file(d, 1, len - 7);
+    acked
+}
+
+fn ws5_lsns(rep: &ramwal::recovery::RecoveryReport) -> Vec<u64> {
+    rep.records.iter().map(|r| r.lsn.get()).collect()
+}
+
+/// 1. Torn record: recovery yields exactly the acknowledged prefix, reports
+///    the truncation, never panics, and satisfies
+///    acknowledged_durable_lsn <= recovered_durable_lsn.
+#[test]
+fn ws5_torn_record_keeps_acknowledged_durable_prefix() {
+    let d = test_dir();
+    let acked = ws5_torn_tail(&d, 5, 4);
+
+    let rep = recover_dir(&d).expect("torn tail must recover, never panic");
+    assert_eq!(
+        rep.records.len(),
+        4,
+        "must yield exactly the first 4 records"
+    );
+    assert!(
+        rep.truncated_bytes > 0,
+        "recovery must report truncated_bytes > 0"
+    );
+    assert!(rep.repaired);
+    assert_eq!(
+        ws5_lsns(&rep),
+        vec![1, 2, 3, 4],
+        "LSNs strictly increasing, equal to the first 4 appends"
+    );
+    let recovered_last = rep.last_lsn.unwrap().get();
+    assert!(
+        acked <= recovered_last,
+        "acknowledged durable LSN {acked} must not exceed recovered durable LSN {recovered_last}"
+    );
+    for (i, r) in rep.records.iter().enumerate() {
+        assert_eq!(r.payload, ws5_payload(i as u64 + 1));
+    }
+    clean(&d);
+}
+
+/// 2. Unacked appends: bytes past the sync point are lost on crash.
+///    Recovery may keep the acknowledged prefix, but every recovered
+///    record must be a verbatim prefix of the appended sequence — a record
+///    never acknowledged durable must never appear.
+#[test]
+fn ws5_unacked_appends_recover_at_most_a_prefix() {
+    let d = test_dir();
+    let mut cfg = ramwal::Config::new(&d);
+    cfg.durability = ramwal::Durability::Buffered;
+    let mut appended: Vec<Vec<u8>> = Vec::new();
+    let durable_len;
+    {
+        let w = ramwal::Wal::open(cfg.clone()).unwrap();
+        for i in 1..=3u64 {
+            w.append(&ws5_payload(i)).unwrap();
+            appended.push(ws5_payload(i));
+        }
+        w.sync().unwrap();
+        let acked = w.durable_lsn().get();
+        assert_eq!(acked, 3);
+        durable_len = std::fs::metadata(seg_path(&d, 1)).unwrap().len();
+        for i in 4..=5u64 {
+            w.append(&ws5_payload(i)).unwrap();
+            appended.push(ws5_payload(i));
+        }
+        // No final flush/sync: drop may spill the buffer, the crash below
+        // rolls the file back to the last acknowledged boundary.
+    }
+    truncate_file(&d, 1, durable_len);
+
+    let rep = recover_dir(&d).unwrap();
+    let recovered: Vec<Vec<u8>> = rep.records.iter().map(|r| r.payload.clone()).collect();
+    assert!(
+        recovered.len() >= 3,
+        "acknowledged records must survive: got {}",
+        recovered.len()
+    );
+    assert!(
+        recovered.len() <= appended.len(),
+        "recovery fabricated records: {} > {}",
+        recovered.len(),
+        appended.len()
+    );
+    assert_eq!(
+        recovered,
+        appended[..recovered.len()],
+        "recovered set must be a verbatim prefix of the appended records"
+    );
+    let acked = 3u64;
+    let recovered_last = rep.last_lsn.unwrap().get();
+    assert!(
+        acked <= recovered_last,
+        "acknowledged durable LSN {acked} must not exceed recovered durable LSN {recovered_last}"
+    );
+    clean(&d);
+}
+
+/// 3. Corrupt complete record: a fully written, synced record with one
+///    flipped payload byte must NOT be silently skipped (which would
+///    continue replay past a hole). Recovery must fail closed, and
+///    verify_dir must report the damage without modifying any file.
+#[test]
+fn ws5_corrupt_complete_record_fails_closed() {
+    let d = test_dir();
+    {
+        let w = ramwal::Wal::open(wal_cfg(&d)).unwrap(); // SyncEach: all 3 durable
+        for i in 1..=3u64 {
+            w.append(&ws5_payload(i)).unwrap();
+        }
+        drop(w);
+    }
+    // Flip a payload byte inside record 2: record 1 = [0,55), record 2 =
+    // header [55,78), payload starts at 78; +5 → offset 83 (was 0x00).
+    let offset = (HEADER_SIZE + WS5_REC) as u64 + HEADER_SIZE as u64 + 5;
+    corrupt_byte(&d, 1, offset, 0xFF);
+    let path = seg_path(&d, 1);
+    let before = std::fs::read(&path).unwrap();
+
+    let v = ramwal::recovery::verify_dir(&d);
+    let Err(e) = &v else {
+        panic!("verify_dir must report the corrupted complete record, got Ok")
+    };
+    match e {
+        ramwal::Error::Corruption { segment, .. } => assert_eq!(*segment, 1),
+        other => panic!("expected Corruption, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "verify_dir modified the segment"
+    );
+    assert_eq!(
+        std::fs::exists(format!("{}/quarantine", d)).ok(),
+        Some(false),
+        "verify_dir must not quarantine"
+    );
+
+    // recover_dir must fail closed too — not skip and continue with record 3.
+    let r = recover_dir(&d);
+    assert!(
+        matches!(r, Err(ramwal::Error::Corruption { .. })),
+        "corrupt complete record must fail recovery, not be skipped"
+    );
+    clean(&d);
+}
+
+/// 4. Re-append after torn-tail recovery: the dropped partial record's LSN
+///    is reused exactly once, no duplicate LSNs, no replay of the old
+///    partial bytes, and the new record is durable.
+#[test]
+fn ws5_reappend_after_torn_tail_recovery() {
+    let d = test_dir();
+    let acked = ws5_torn_tail(&d, 5, 4);
+
+    {
+        let w = ramwal::Wal::open(wal_cfg(&d)).unwrap();
+        assert_eq!(
+            w.recovery_report().last_lsn.unwrap().get(),
+            acked,
+            "reopen must not resurrect the torn record"
+        );
+        let lsn = w.append(b"post-recovery").unwrap();
+        assert_eq!(
+            lsn.get(),
+            5,
+            "dropped partial LSN must be reused exactly once"
+        );
+        w.sync().unwrap();
+        assert_eq!(w.durable_lsn().get(), 5);
+    }
+
+    let rep = recover_dir(&d).unwrap();
+    assert_eq!(rep.truncated_bytes, 0, "second scan must be clean");
+    let lsns = ws5_lsns(&rep);
+    let mut sorted = lsns.clone();
+    sorted.sort_unstable();
+    assert_eq!(lsns, sorted, "duplicate LSNs after re-append");
+    assert_eq!(
+        lsns,
+        vec![1, 2, 3, 4, 5],
+        "no gaps, no replay of the partial record"
+    );
+    assert_eq!(rep.records[4].payload, b"post-recovery");
+    // acknowledged_durable_lsn (5) <= recovered_durable_lsn (5)
+    assert!(rep.last_lsn.unwrap().get() >= 5);
+    clean(&d);
+}
+
+/// 5. LSN monotonicity across repeated open/recover cycles: every cycle
+///    continues the sequence, acknowledged LSN never exceeds what the next
+///    recovery returns, and the record count grows without duplication.
+#[test]
+fn ws5_lsn_monotonic_across_repeated_cycles() {
+    let d = test_dir();
+    let mut expected = 0u64;
+    for _ in 0..4 {
+        let w = ramwal::Wal::open(wal_cfg(&d)).unwrap();
+        assert_eq!(
+            w.recovery_report().last_lsn.map_or(0, |l| l.get()),
+            expected,
+            "reopen must resume exactly at the previous end"
+        );
+        for _ in 0..2 {
+            expected += 1;
+            let lsn = w.append(&ws5_payload(expected)).unwrap();
+            assert_eq!(lsn.get(), expected);
+        }
+        w.sync().unwrap();
+        assert_eq!(w.durable_lsn().get(), expected);
+        drop(w);
+
+        let rep = recover_dir(&d).unwrap();
+        assert_eq!(rep.last_lsn.unwrap().get(), expected);
+        assert_eq!(rep.records.len(), expected as usize);
+        for (i, r) in rep.records.iter().enumerate() {
+            assert_eq!(
+                r.lsn.get(),
+                i as u64 + 1,
+                "LSNs must be 1..=N, strictly increasing"
+            );
+        }
+        assert!(
+            expected <= rep.last_lsn.unwrap().get(),
+            "acknowledged durable LSN must not exceed recovered durable LSN"
+        );
+    }
+    clean(&d);
+}
