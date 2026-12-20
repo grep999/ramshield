@@ -11,6 +11,39 @@ Install RamShield and have it actively mitigating attacks in under 30 minutes.
 
 No kernel capabilities or XDP setup needed — safe mode runs entirely in userspace.
 
+### Full kernel mode (XDP + SYNPROXY) prerequisites
+
+The installer writes a safe-mode config (`xdp.enabled = false`, `synproxy.enabled = false`).
+To enable SYNPROXY, apply the required kernel sysctls first or startup fails with
+`SYNPROXY requires net.netfilter.nf_conntrack_tcp_loose=0`:
+
+```bash
+sudo install -Dm644 deploy/sysctl.d/99-ramshield-synproxy.conf /etc/sysctl.d/99-ramshield-synproxy.conf
+# installed host without the repo:
+# curl -fsSL https://raw.githubusercontent.com/grep999/ramshield/master/deploy/sysctl.d/99-ramshield-synproxy.conf | sudo tee /etc/sysctl.d/99-ramshield-synproxy.conf >/dev/null
+sudo sysctl --system
+```
+
+For XDP, ensure the binary has `cap_net_admin,cap_perfmon,cap_bpf` and set
+`xdp.enabled = true`, `xdp.interface = "eth0"` in the config.
+
+## Step 0: Install cosign (1 minute)
+
+The installer verifies the release's Sigstore signature before unpacking. Install
+the `cosign` CLI once (full instructions:
+[Sigstore docs](https://docs.sigstore.dev/cosign/system_config/installation/)):
+
+```bash
+case "$(uname -m)" in
+  x86_64|amd64) COSIGN_ARCH=amd64 ;;
+  aarch64|arm64) COSIGN_ARCH=arm64 ;;
+  *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+curl -fsSL -o /tmp/cosign "https://github.com/sigstore/cosign/releases/latest/download/cosign-linux-${COSIGN_ARCH}"
+sudo install -m 0755 /tmp/cosign /usr/local/bin/cosign && rm /tmp/cosign
+cosign version
+```
+
 ## Step 1: One-Command Install (2 minutes)
 
 ```bash

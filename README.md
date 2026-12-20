@@ -70,6 +70,14 @@ curl -fsS http://127.0.0.1:9999/healthz
 
 ### Run — With XDP (kernel eBPF dataplane, production)
 
+If enabling SYNPROXY (`[synproxy] enabled = true`), install the required kernel
+sysctls first, otherwise startup fails with `SYNPROXY requires net.netfilter.nf_conntrack_tcp_loose=0`:
+
+```bash
+sudo install -Dm644 deploy/sysctl.d/99-ramshield-synproxy.conf /etc/sysctl.d/99-ramshield-synproxy.conf
+sudo sysctl --system
+```
+
 ```bash
 cp config.baseline.toml config.toml
 # edit config.toml: xdp.enabled = true, xdp.interface = "eth0", xdp.mode = "drv"
