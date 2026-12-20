@@ -247,45 +247,75 @@ pub struct AworsetBlocklist {
     /// pre-WAL admission check and the post-WAL CRDT merge. Merges count these
     /// so a concurrent merge cannot consume a slot that is already journaled.
     reserved_entries: std::sync::atomic::AtomicUsize,
-    /// Keys with an outstanding reservation, so a duplicate reservation for
-    /// the same dot does not double-count capacity.
-    reserved_keys: dashmap::DashSet<(IpAddr, u32, uuid::Uuid)>,
+    /// Key -> reservation token for outstanding pre-WAL reservations.
+    /// Unique active owner per key; competitors get Busy (P1).
+    reserved_keys: DashMap<(IpAddr, u32, uuid::Uuid), u64>,
+    next_reservation_token: AtomicU64,
 }
 
-/// A-002: admission reservation for one NEW CRDT key. The live enforcement
-/// path takes this BEFORE journaling the mutation; the slot remains counted
-/// in capacity checks until the post-WAL merge succeeds or the guard drops
-/// (WAL failure). No wire/WAL schema change: a refused mutation is never
-/// journalled, so replay cannot resurrect it.
+/// A-002/F-01/P1: admission reservation for one CRDT mutation. The live
+/// enforcement path takes this BEFORE journaling the mutation; the slot stays
+/// counted in capacity checks until the post-WAL merge consumes it (commit) or
+/// the guard drops (WAL failure). A competing caller for the same key receives
+/// `ReserveOutcome::Busy` — never admission without an owned reservation.
 pub struct AdmissionReservation {
     list: std::sync::Arc<AworsetBlocklist>,
     key: (IpAddr, u32, uuid::Uuid),
+    token: Option<u64>,
     active: bool,
 }
 
 impl AdmissionReservation {
+    /// Release this reservation iff it still owns the key's token.
+    fn release(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Some(token) = self.token {
+            let _guard = self
+                .list
+                .mutation_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self
+                .list
+                .reserved_keys
+                .get(&self.key)
+                .is_some_and(|entry| *entry.value() == token)
+            {
+                self.list.reserved_keys.remove(&self.key);
+                self.list
+                    .reserved_entries
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        self.active = false;
+        self.token = None;
+    }
+
     /// Called ONLY after the post-WAL merge accepted the dot: the merged
     /// entry/tombstone now occupies the slot previously counted as reserved.
     pub fn commit(mut self) {
-        if self.active {
-            self.list
-                .reserved_entries
-                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            self.list.reserved_keys.remove(&self.key);
-            self.active = false;
-        }
+        self.release();
     }
 }
 
 impl Drop for AdmissionReservation {
     fn drop(&mut self) {
-        if self.active {
-            self.list
-                .reserved_entries
-                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            self.list.reserved_keys.remove(&self.key);
-        }
+        self.release();
     }
+}
+
+/// Result of trying to reserve admission for a mutation key.
+pub enum ReserveOutcome {
+    /// Capacity is held (active guard) or the operation grows no capacity
+    /// (inactive guard, e.g. monotonic update or net-zero unblock).
+    Admitted(AdmissionReservation),
+    /// Another in-flight operation owns the reservation for this key. The
+    /// caller must not journal or merge; retry after the peer operation ends.
+    Busy,
+    /// Combined recovery capacity is full; caller must not journal.
+    AtCapacity,
 }
 
 /// Admission operation kind: the shared capacity-delta contract used by
@@ -330,7 +360,8 @@ impl AworsetBlocklist {
             tomb_attest: DashMap::new(),
             signing: std::sync::OnceLock::new(),
             reserved_entries: std::sync::atomic::AtomicUsize::new(0),
-            reserved_keys: dashmap::DashSet::new(),
+            reserved_keys: DashMap::new(),
+            next_reservation_token: AtomicU64::new(1),
         }
     }
 
@@ -507,68 +538,107 @@ impl AworsetBlocklist {
                 .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Capacity seen by a merge that is consuming its OWN pre-WAL reservation:
-    /// the reservation slot for `key` hands off to the entry/tombstone it is
-    /// about to insert, so counting both would reject the final free slot
-    /// after WAL durability (F-01 chain-reaction defect).
-    fn occupied_capacity_excluding_own_reservation(&self, key: (IpAddr, u32, uuid::Uuid)) -> usize {
-        let own = usize::from(self.reserved_keys.contains(&key));
+    /// Capacity seen by a merge consuming its OWN pre-WAL reservation token:
+    /// the reservation slot hands off to the entry/tombstone it inserts. The
+    /// handoff is tied to the exact reservation token (not key presence), so a
+    /// competing caller can never inherit another operation's slot.
+    fn occupied_capacity_excluding_own_reservation(
+        &self,
+        key: (IpAddr, u32, uuid::Uuid),
+        reservation: Option<&AdmissionReservation>,
+    ) -> usize {
+        let own = match reservation.and_then(|res| {
+            if res.active
+                && res.key == key
+                && std::ptr::eq(
+                    std::sync::Arc::as_ptr(&res.list),
+                    self as *const AworsetBlocklist,
+                )
+            {
+                res.token
+            } else {
+                None
+            }
+        }) {
+            Some(token)
+                if self
+                    .reserved_keys
+                    .get(&key)
+                    .is_some_and(|entry| *entry.value() == token) =>
+            {
+                1usize
+            }
+            _ => 0usize,
+        };
         self.occupied_capacity().saturating_sub(own)
     }
 
-    /// Reserve a capacity slot for a mutation operated on `key` BEFORE WAL
-    /// append. Returns an inactive guard when the operation does not grow
-    /// combined recovery capacity, or None at capacity.
+    /// Reserve admission for `key` according to the operation's capacity
+    /// delta. One critical section under `mutation_lock`; duplicate key is
+    /// Busy, never an admitted-but-unowned caller.
     pub fn reserve_entry(
         self: &std::sync::Arc<Self>,
         key: (IpAddr, u32, uuid::Uuid),
         kind: AdmissionKind,
-    ) -> Option<AdmissionReservation> {
-        // RS-AUDIT-003: reservation ownership + capacity admission is one
-        // critical section. DashSet::insert is the atomic test-and-set for
-        // key ownership; mutation_lock excludes concurrent merges so the
-        // combined capacity check cannot be raced by a merge consuming the
-        // same last slot.
+    ) -> ReserveOutcome {
         let _guard = self
             .mutation_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.admission_needs_slot(key, kind) {
-            return Some(AdmissionReservation {
+            return ReserveOutcome::Admitted(AdmissionReservation {
                 list: std::sync::Arc::clone(self),
                 key,
+                token: None,
                 active: false,
             });
         }
-        if !self.reserved_keys.insert(key) {
-            // Another caller owns the one active reservation for this key.
-            return Some(AdmissionReservation {
-                list: std::sync::Arc::clone(self),
-                key,
-                active: false,
-            });
+        if self.reserved_keys.contains_key(&key) {
+            return ReserveOutcome::Busy;
         }
         let occupied = self.occupied_capacity();
         if occupied >= MAX_RECOVERY_ENTRIES {
-            self.reserved_keys.remove(&key);
             tracing::warn!(
                 occupied,
                 max_entries = MAX_RECOVERY_ENTRIES,
                 kind = ?kind,
                 "mesh blocklist at recovery capacity; refusing reservation before WAL"
             );
-            return None;
+            return ReserveOutcome::AtCapacity;
         }
+        let token = self
+            .next_reservation_token
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.reserved_keys.insert(key, token);
         self.reserved_entries
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Some(AdmissionReservation {
+        ReserveOutcome::Admitted(AdmissionReservation {
             list: std::sync::Arc::clone(self),
             key,
+            token: Some(token),
             active: true,
         })
     }
 
     pub fn merge_delta(&self, delta: &ClusterBlockDelta) -> bool {
+        self.merge_delta_inner(delta, None)
+    }
+
+    /// Merge a block mutation while handing off the caller's exact reservation
+    /// token (post-WAL). Without a valid token, capacity is counted normally.
+    pub fn merge_delta_reserved(
+        &self,
+        delta: &ClusterBlockDelta,
+        reservation: &AdmissionReservation,
+    ) -> bool {
+        self.merge_delta_inner(delta, Some(reservation))
+    }
+
+    fn merge_delta_inner(
+        &self,
+        delta: &ClusterBlockDelta,
+        reservation: Option<&AdmissionReservation>,
+    ) -> bool {
         let _snapshot_guard = self
             .snapshot_barrier
             .read()
@@ -595,7 +665,8 @@ impl AworsetBlocklist {
         // when a tombstone already exists for the key. Reserved slots held by
         // pre-WAL reservations count in the combined ceiling.
         if self.admission_needs_slot(key, AdmissionKind::Block)
-            && self.occupied_capacity_excluding_own_reservation(key) >= MAX_RECOVERY_ENTRIES
+            && self.occupied_capacity_excluding_own_reservation(key, reservation)
+                >= MAX_RECOVERY_ENTRIES
         {
             tracing::warn!(
                 entries = self.entries.len(),
@@ -998,13 +1069,33 @@ impl AworsetBlocklist {
     /// was rejected (invalid dot, or refused at recovery capacity) — a
     /// duplicate must not fail closed the unblock path.
     pub fn merge_unblock_delta_at(&self, delta: &ClusterUnblockDelta, removal_lsn: u64) -> bool {
-        self.merge_unblock_delta_inner(delta, Some(removal_lsn))
+        self.merge_unblock_delta_inner(delta, Some(removal_lsn), None)
+    }
+
+    /// Unblock merge handing off the caller's exact reservation token.
+    pub fn merge_unblock_delta_at_reserved(
+        &self,
+        delta: &ClusterUnblockDelta,
+        removal_lsn: u64,
+        reservation: &AdmissionReservation,
+    ) -> bool {
+        self.merge_unblock_delta_inner(delta, Some(removal_lsn), Some(reservation))
+    }
+
+    /// Unblock merge handing off the caller's exact reservation token (no LSN).
+    pub fn merge_unblock_delta_reserved(
+        &self,
+        delta: &ClusterUnblockDelta,
+        reservation: &AdmissionReservation,
+    ) -> bool {
+        self.merge_unblock_delta_inner(delta, None, Some(reservation))
     }
 
     fn merge_unblock_delta_inner(
         &self,
         delta: &ClusterUnblockDelta,
         removal_lsn: Option<u64>,
+        reservation: Option<&AdmissionReservation>,
     ) -> bool {
         let _snapshot_guard = self
             .snapshot_barrier
@@ -1029,7 +1120,8 @@ impl AworsetBlocklist {
             AdmissionKind::Unblock {
                 counter: delta.dot.counter,
             },
-        ) && self.occupied_capacity_excluding_own_reservation(key) >= MAX_RECOVERY_ENTRIES
+        ) && self.occupied_capacity_excluding_own_reservation(key, reservation)
+            >= MAX_RECOVERY_ENTRIES
         {
             tracing::warn!(
                 entries = self.entries.len(),
@@ -1106,7 +1198,7 @@ impl AworsetBlocklist {
         self.tombstones.contains_key(&key)
     }
     pub fn merge_unblock_delta(&self, delta: &ClusterUnblockDelta) -> bool {
-        self.merge_unblock_delta_inner(delta, None)
+        self.merge_unblock_delta_inner(delta, None, None)
     }
 
     /// Update peer's epoch when they acknowledge our state
@@ -3436,7 +3528,10 @@ mod gc_lsn_tests {
         fill(&mesh, MAX_RECOVERY_ENTRIES - 1);
         assert_eq!(mesh.occupied_capacity(), MAX_RECOVERY_ENTRIES);
         assert!(
-            mesh.reserve_entry(key, AdmissionKind::Block).is_none(),
+            matches!(
+                mesh.reserve_entry(key, AdmissionKind::Block),
+                ReserveOutcome::AtCapacity
+            ),
             "tombstone-only re-block must be refused at capacity before WAL"
         );
         assert!(
@@ -3450,13 +3545,26 @@ mod gc_lsn_tests {
         assert!(mesh2.merge_unblock_delta(&unblock(1)));
         fill(&mesh2, MAX_RECOVERY_ENTRIES - 2);
         assert_eq!(mesh2.occupied_capacity(), MAX_RECOVERY_ENTRIES - 1);
-        let slot = mesh2
-            .reserve_entry(key, AdmissionKind::Block)
-            .expect("one free slot must admit the tombstone-key re-block");
+        let slot = match mesh2.reserve_entry(key, AdmissionKind::Block) {
+            ReserveOutcome::Admitted(slot) => slot,
+            ReserveOutcome::Busy => panic!("unexpected Busy"),
+            ReserveOutcome::AtCapacity => panic!("one free slot must admit re-block"),
+        };
         assert!(slot.active);
-        assert!(mesh2.merge_delta(&block(2)));
+        // Plain merge has no ownership token: handoff must be tied to token,
+        // so it is refused at the ceiling (reservation counts in capacity).
+        assert!(!mesh2.merge_delta(&block(2)));
+        assert!(mesh2.merge_delta_reserved(&block(2), &slot));
         slot.commit();
         assert_eq!(mesh2.occupied_capacity(), MAX_RECOVERY_ENTRIES);
+    }
+
+    fn admitted(out: ReserveOutcome) -> AdmissionReservation {
+        match out {
+            ReserveOutcome::Admitted(slot) => slot,
+            ReserveOutcome::Busy => panic!("unexpected Busy"),
+            ReserveOutcome::AtCapacity => panic!("unexpected AtCapacity"),
+        }
     }
 
     /// A-002: reservations hold capacity until commit or drop, and never
@@ -3470,23 +3578,16 @@ mod gc_lsn_tests {
         let ip: IpAddr = "198.51.100.61".parse().unwrap();
         let inc = uuid::Uuid::from_u128(0x6161);
 
-        let slot = mesh
-            .reserve_entry((ip, 9, inc), AdmissionKind::Block)
-            .expect("fresh key must be reservable");
+        let slot = admitted(mesh.reserve_entry((ip, 9, inc), AdmissionKind::Block));
         // A second reservation for a different fresh key is fine while the
         // first is held (both count against the same cap).
         let ip2: IpAddr = "198.51.100.62".parse().unwrap();
-        let slot2 = mesh
-            .reserve_entry((ip2, 9, inc), AdmissionKind::Block)
-            .expect("second slot");
-        // Same key: inactive guard, no capacity consumed.
-        let same = mesh
-            .reserve_entry((ip, 9, inc), AdmissionKind::Block)
-            .expect("existing key is always admissible");
-        assert!(
-            !same.active,
-            "a reserved key must not consume a second slot"
-        );
+        let slot2 = admitted(mesh.reserve_entry((ip2, 9, inc), AdmissionKind::Block));
+        // Same key while owner holds it: Busy (never admitted unowned).
+        assert!(matches!(
+            mesh.reserve_entry((ip, 9, inc), AdmissionKind::Block),
+            ReserveOutcome::Busy
+        ));
 
         // Fill remaining capacity (two slots are reserved).
         let mut added = 0usize;
@@ -3509,13 +3610,13 @@ mod gc_lsn_tests {
             }
         }
         assert_eq!(added + 2, MAX_RECOVERY_ENTRIES);
-        assert!(
+        assert!(matches!(
             mesh.reserve_entry(
                 ("10.201.0.2".parse().unwrap(), 9, inc),
                 AdmissionKind::Block
-            )
-            .is_none()
-        );
+            ),
+            ReserveOutcome::AtCapacity
+        ));
 
         slot.commit();
         assert_eq!(
@@ -3533,11 +3634,10 @@ mod gc_lsn_tests {
         );
 
         // Drop without commit releases the slot as well.
-        let slot3 = mesh.reserve_entry(
+        let slot3 = admitted(mesh.reserve_entry(
             ("10.202.0.1".parse().unwrap(), 9, inc),
             AdmissionKind::Block,
-        );
-        assert!(slot3.is_some(), "commit freed the reserved slots");
+        ));
         drop(slot3);
         assert_eq!(
             mesh.reserved_entries
@@ -3547,9 +3647,9 @@ mod gc_lsn_tests {
         );
     }
 
-    /// RS-AUDIT-003: concurrent callers reserving the SAME key must yield at
-    /// most one active reservation owner, and reserved_entries must equal the
-    /// number of active unique reservations (no underflow, no double-release).
+    /// RS-AUDIT-003 + P1: concurrent callers reserving the SAME key yield
+    /// exactly one active owner; all competitors get Busy (never admitted
+    /// without owning capacity). reserved_entries matches active owners.
     #[test]
     fn concurrent_same_key_reservation_has_single_owner() {
         use std::sync::{Arc, Barrier};
@@ -3571,37 +3671,36 @@ mod gc_lsn_tests {
                 })
             })
             .collect();
-        let guards: Vec<_> = handles
+        let outcomes: Vec<_> = handles
             .into_iter()
             .map(|h| h.join().expect("join"))
             .collect();
-        let active: Vec<_> = guards
-            .iter()
-            .filter(|g| g.as_ref().is_some_and(|r| r.active))
-            .collect();
+        let mut active = Vec::new();
+        let mut busy = 0usize;
+        for out in outcomes {
+            match out {
+                ReserveOutcome::Admitted(g) => {
+                    assert!(g.active);
+                    active.push(g);
+                }
+                ReserveOutcome::Busy => busy += 1,
+                ReserveOutcome::AtCapacity => panic!("unexpected capacity refusal"),
+            }
+        }
         assert_eq!(active.len(), 1, "one key => at most one active owner");
+        assert_eq!(busy, n - 1, "all competitors must be Busy, not admitted");
         assert_eq!(
             mesh.reserved_entries.load(Ordering::SeqCst),
             1,
             "global reservation count must match active unique reservations"
         );
         assert_eq!(mesh.reserved_keys.len(), 1);
-        // Mixed release: commit the owner, drop the inactive guards.
-        let mut committed = false;
-        for guard in guards {
-            if let Some(res) = guard
-                && res.active
-            {
-                res.commit();
-                committed = true;
-            }
-        }
-        assert!(committed);
+        active.pop().expect("owner").commit();
         assert_eq!(mesh.reserved_entries.load(Ordering::SeqCst), 0);
         assert_eq!(mesh.reserved_keys.len(), 0);
 
-        // Sustained concurrent reserve/drop on the same key never underflows
-        // and always settles to zero.
+        // Sustained concurrent reserve/commit on distinct keys never
+        // underflows and always settles to zero.
         let mesh2 = Arc::new(AworsetBlocklist::new(6));
         let barrier = Arc::new(Barrier::new(8));
         let handles: Vec<_> = (0..8)
@@ -3621,10 +3720,10 @@ mod gc_lsn_tests {
                             6u32,
                             Uuid::from_u128(round as u128),
                         );
-                        if let Some(g) = mesh.reserve_entry(key, AdmissionKind::Block)
-                            && g.active
-                        {
-                            g.commit();
+                        match mesh.reserve_entry(key, AdmissionKind::Block) {
+                            ReserveOutcome::Admitted(g) if g.active => g.commit(),
+                            ReserveOutcome::Admitted(_) | ReserveOutcome::Busy => {}
+                            ReserveOutcome::AtCapacity => panic!("unexpected capacity"),
                         }
                     }
                 })
@@ -3635,6 +3734,82 @@ mod gc_lsn_tests {
         }
         assert_eq!(mesh2.reserved_entries.load(Ordering::SeqCst), 0);
         assert_eq!(mesh2.reserved_keys.len(), 0);
+    }
+
+    /// Reviewer P1 deterministic reproduction: with one free slot, owner A
+    /// reserves K; competitor B gets Busy (never admitted unowned); A drops
+    /// (WAL failed); C consumes the slot; B cannot have journalled or merged.
+    #[test]
+    fn competing_reservation_busy_prevents_wal_crdt_divergence() {
+        use crate::transport::MAX_RECOVERY_ENTRIES;
+        use std::net::Ipv4Addr;
+        use std::sync::Arc;
+        let mesh = Arc::new(AworsetBlocklist::new(1));
+        let inc = Uuid::from_u128(0x8181);
+        let mut n = 0u32;
+        let mut added = 0usize;
+        while added < MAX_RECOVERY_ENTRIES - 1 {
+            let addr: IpAddr =
+                IpAddr::V4(Ipv4Addr::new(10, (n >> 16) as u8, (n >> 8) as u8, n as u8));
+            n += 1;
+            if mesh.merge_delta(&ClusterBlockDelta {
+                ip: addr,
+                dot: ClusterDot {
+                    node_id: 9,
+                    incarnation: inc,
+                    counter: 1,
+                },
+                created_at_ms: 0,
+                expires_at_ms: u64::MAX,
+                tier: 2,
+                attestation: None,
+            }) {
+                added += 1;
+            }
+        }
+        let k1 = ("198.51.100.81".parse().unwrap(), 9, inc);
+        let k2 = ("198.51.100.82".parse().unwrap(), 9, inc);
+        let a = admitted(mesh.reserve_entry(k1, AdmissionKind::Block));
+        assert!(a.active);
+        assert!(
+            matches!(
+                mesh.reserve_entry(k1, AdmissionKind::Block),
+                ReserveOutcome::Busy
+            ),
+            "B must not be admitted without owning a reservation"
+        );
+        drop(a); // A's WAL failed: slot freed.
+        let c = admitted(mesh.reserve_entry(k2, AdmissionKind::Block));
+        let delta_c = ClusterBlockDelta {
+            ip: k2.0,
+            dot: ClusterDot {
+                node_id: 9,
+                incarnation: inc,
+                counter: 1,
+            },
+            created_at_ms: 0,
+            expires_at_ms: u64::MAX,
+            tier: 2,
+            attestation: None,
+        };
+        assert!(mesh.merge_delta_reserved(&delta_c, &c));
+        c.commit();
+        assert_eq!(mesh.occupied_capacity(), MAX_RECOVERY_ENTRIES);
+        // B never admitted; if it had proceeded, merge would have failed now.
+        assert!(!mesh.merge_delta(&ClusterBlockDelta {
+            ip: k1.0,
+            dot: ClusterDot {
+                node_id: 9,
+                incarnation: inc,
+                counter: 1,
+            },
+            created_at_ms: 0,
+            expires_at_ms: u64::MAX,
+            tier: 2,
+            attestation: None,
+        }));
+        assert_eq!(mesh.reserved_entries.load(Ordering::SeqCst), 0);
+        assert_eq!(mesh.reserved_keys.len(), 0);
     }
 
     /// RS-AUDIT-003 (7.2) / F-03: the terminal dot counter value u64::MAX is

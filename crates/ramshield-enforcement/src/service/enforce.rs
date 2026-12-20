@@ -121,6 +121,26 @@ impl PendingMeshMutation {
         }
     }
 }
+/// F-01/P1: single admission conversion for enforcement paths. Busy and
+/// AtCapacity are distinct pre-WAL refusals; neither admits without a guard.
+#[cfg(feature = "mesh")]
+pub(crate) fn admit_mesh(
+    mesh: &Arc<ramshield_mesh::aworset::AworsetBlocklist>,
+    key: (std::net::IpAddr, u32, uuid::Uuid),
+    kind: ramshield_mesh::aworset::AdmissionKind,
+    what: &str,
+) -> Result<ramshield_mesh::aworset::AdmissionReservation, EnforcementError> {
+    use ramshield_mesh::aworset::ReserveOutcome;
+    match mesh.reserve_entry(key, kind) {
+        ReserveOutcome::Admitted(slot) => Ok(slot),
+        ReserveOutcome::Busy => Err(EnforcementError::MeshAdmissionRejected(format!(
+            "mesh admission busy: another operation holds the reservation for {what}; refusing before WAL"
+        ))),
+        ReserveOutcome::AtCapacity => Err(EnforcementError::MeshAdmissionRejected(format!(
+            "mesh CRDT at recovery capacity: refusing {what} before WAL"
+        ))),
+    }
+}
 
 /// RSQ-01: a successful IP insert at/over the IP LRU map's capacity evicts a
 /// live block silently, so the projection must be marked stale for reconcile to
@@ -752,14 +772,12 @@ impl EnforcementService {
                         ramshield_mesh::aworset::AdmissionKind::Unblock { counter: *counter }
                     }
                 };
-                Some(
-                    mesh.reserve_entry((ip, node_id, incarnation), kind)
-                        .ok_or_else(|| {
-                            EnforcementError::MeshAdmissionRejected(format!(
-                                "mesh CRDT at recovery capacity: refusing relayed mutation for {ip} before WAL"
-                            ))
-                        })?,
-                )
+                Some(admit_mesh(
+                    &mesh,
+                    (ip, node_id, incarnation),
+                    kind,
+                    &format!("relayed mutation for {ip}"),
+                )?)
             }
             None => None,
         };
@@ -836,21 +854,16 @@ impl EnforcementService {
                     // A-002: reserve the capacity slot BEFORE the WAL append.
                     // A live CRDT refusal must never be journaled, otherwise
                     // boot replay resurrects a block the live path rejected.
-                    let slot = mesh
-                        .reserve_entry(
-                            (
-                                pending_ban_delta.ip,
-                                pending_ban_delta.dot.node_id,
-                                pending_ban_delta.dot.incarnation,
-                            ),
-                            ramshield_mesh::aworset::AdmissionKind::Block,
-                        )
-                        .ok_or_else(|| {
-                            EnforcementError::MeshAdmissionRejected(format!(
-                                "mesh CRDT at recovery capacity: refusing block of {} before WAL",
-                                pending_ban_delta.ip
-                            ))
-                        })?;
+                    let slot = admit_mesh(
+                        &mesh,
+                        (
+                            pending_ban_delta.ip,
+                            pending_ban_delta.dot.node_id,
+                            pending_ban_delta.dot.incarnation,
+                        ),
+                        ramshield_mesh::aworset::AdmissionKind::Block,
+                        &format!("block of {}", pending_ban_delta.ip),
+                    )?;
                     // append_mesh_wal appends AND syncs before returning.
                     // A WAL failure drops `slot`, releasing the reservation.
                     wal_lsn = self.append_mesh_wal(&mesh_mutation)?;
@@ -858,7 +871,7 @@ impl EnforcementService {
                     // Merge only after WAL durability so recovery can
                     // reconstruct the local node's CRDT history. The held
                     // reservation makes this merge capacity-safe.
-                    let merge_success = mesh.merge_delta(&pending_ban_delta);
+                    let merge_success = mesh.merge_delta_reserved(&pending_ban_delta, &slot);
                     if merge_success {
                         slot.commit();
                     }
@@ -911,20 +924,14 @@ impl EnforcementService {
                     // error (nothing durable, nothing merged).
                     let mut slots = Vec::with_capacity(deltas.len());
                     for delta in &deltas {
-                        slots.push(
-                            mesh.reserve_entry(
-                                (delta.ip, delta.dot.node_id, delta.dot.incarnation),
-                                ramshield_mesh::aworset::AdmissionKind::Unblock {
-                                    counter: delta.dot.counter,
-                                },
-                            )
-                                .ok_or_else(|| {
-                                    EnforcementError::MeshAdmissionRejected(format!(
-                                        "mesh CRDT at recovery capacity: refusing unblock of {} before WAL",
-                                        delta.ip
-                                    ))
-                                })?,
-                        );
+                        slots.push(admit_mesh(
+                            &mesh,
+                            (delta.ip, delta.dot.node_id, delta.dot.incarnation),
+                            ramshield_mesh::aworset::AdmissionKind::Unblock {
+                                counter: delta.dot.counter,
+                            },
+                            &format!("unblock of {}", delta.ip),
+                        )?);
                     }
                     if mutations.is_empty() {
                         // No observed dot means no CRDT tombstone to journal.
@@ -935,16 +942,15 @@ impl EnforcementService {
                         wal_lsn = self.append_mesh_wal_batch(&mutations)?;
                     }
                     let mut crdt_rejected = false;
-                    for delta in &deltas {
+                    for (delta, slot) in deltas.iter().zip(slots.iter()) {
                         // F-019: record the removal's WAL position.
                         // CONC-001: refuse to unblock if the CRDT rejected the
                         // tombstone (capacity/invalid dot). WAL is durable, so
                         // report committed-but-not-applied like the block path
                         // instead of diverging Store/XDP from the CRDT.
-                        // deepseek-review: no early return mid-loop — a partial
-                        // apply would diverge more; merge every delta, keep the
-                        // first rejection, fail the command at the end.
-                        if !mesh.merge_unblock_delta_at(delta, wal_lsn.unwrap_or(0)) {
+                        // P1: hand off the exact reservation token to the merge.
+                        if !mesh.merge_unblock_delta_at_reserved(delta, wal_lsn.unwrap_or(0), slot)
+                        {
                             crdt_rejected = true;
                         }
                     }
@@ -987,19 +993,22 @@ impl EnforcementService {
                     tier,
                     attestation,
                 } => {
-                    let merge_success =
-                        mesh.merge_delta(&ramshield_mesh::aworset::ClusterBlockDelta {
-                            ip: *ip,
-                            dot: ramshield_mesh::aworset::ClusterDot {
-                                node_id: *node_id,
-                                incarnation: *incarnation,
-                                counter: *counter,
-                            },
-                            created_at_ms: *created_at_ms,
-                            expires_at_ms: expires_at_ms.unwrap_or(u64::MAX),
-                            tier: *tier,
-                            attestation: attestation.clone(),
-                        });
+                    let delta = ramshield_mesh::aworset::ClusterBlockDelta {
+                        ip: *ip,
+                        dot: ramshield_mesh::aworset::ClusterDot {
+                            node_id: *node_id,
+                            incarnation: *incarnation,
+                            counter: *counter,
+                        },
+                        created_at_ms: *created_at_ms,
+                        expires_at_ms: expires_at_ms.unwrap_or(u64::MAX),
+                        tier: *tier,
+                        attestation: attestation.clone(),
+                    };
+                    let merge_success = match inbound_slot.as_ref() {
+                        Some(slot) => mesh.merge_delta_reserved(&delta, slot),
+                        None => mesh.merge_delta(&delta),
+                    };
                     if !merge_success {
                         return Ok(EnforceResult {
                             decision_id: cmd.decision_id,
@@ -1019,17 +1028,20 @@ impl EnforcementService {
                     removed_by,
                     attestation,
                 } => {
-                    let merge_success =
-                        mesh.merge_unblock_delta(&ramshield_mesh::aworset::ClusterUnblockDelta {
-                            ip: *ip,
-                            dot: ramshield_mesh::aworset::ClusterDot {
-                                node_id: *node_id,
-                                incarnation: *incarnation,
-                                counter: *counter,
-                            },
-                            removed_by: *removed_by,
-                            attestation: attestation.clone(),
-                        });
+                    let delta = ramshield_mesh::aworset::ClusterUnblockDelta {
+                        ip: *ip,
+                        dot: ramshield_mesh::aworset::ClusterDot {
+                            node_id: *node_id,
+                            incarnation: *incarnation,
+                            counter: *counter,
+                        },
+                        removed_by: *removed_by,
+                        attestation: attestation.clone(),
+                    };
+                    let merge_success = match inbound_slot.as_ref() {
+                        Some(slot) => mesh.merge_unblock_delta_reserved(&delta, slot),
+                        None => mesh.merge_unblock_delta(&delta),
+                    };
                     if !merge_success {
                         return Ok(EnforceResult {
                             decision_id: cmd.decision_id,

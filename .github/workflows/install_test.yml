@@ -12,8 +12,12 @@ jobs:
       - name: Install Prereqs
         run: apt-get update && apt-get install -y curl procps python3
       - name: Run Installer in Pipe Mode (dry-run)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           bash -s -- --dry-run < scripts/install_simple.sh || exit 1
       - name: Run Installer from Checkout (dry-run)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           bash scripts/install_simple.sh --dry-run || exit 1

@@ -152,6 +152,39 @@ mod tests {
         ))
         .expect("serde_json tuple");
         assert_eq!(unblock_payload(9, &u), expected_unblock);
+        // IPv6 fixture: Display/serde compatibility for canonical bytes.
+        let mut v6 = block();
+        v6.ip = IpAddr::V6("2001:db8::11".parse().expect("v6"));
+        let expected_v6 = serde_json::to_vec(&(
+            OP_ATTEST_DOMAIN,
+            "block",
+            v6.ip,
+            v6.dot.node_id,
+            v6.dot.incarnation,
+            v6.dot.counter,
+            v6.created_at_ms,
+            v6.expires_at_ms,
+            v6.tier,
+        ))
+        .expect("serde_json v6 tuple");
+        assert_eq!(block_payload(&v6), expected_v6);
+        let u6 = ClusterUnblockDelta {
+            ip: v6.ip,
+            dot: v6.dot,
+            removed_by: 9,
+            attestation: None,
+        };
+        let expected_u6 = serde_json::to_vec(&(
+            OP_ATTEST_DOMAIN,
+            "unblock",
+            9u32,
+            u6.ip,
+            u6.dot.node_id,
+            u6.dot.incarnation,
+            u6.dot.counter,
+        ))
+        .expect("serde_json v6 unblock tuple");
+        assert_eq!(unblock_payload(9, &u6), expected_u6);
     }
 
     #[test]

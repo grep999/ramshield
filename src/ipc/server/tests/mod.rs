@@ -410,11 +410,10 @@ async fn ipc_disconnect_does_not_cancel_queued_enforcement_command() {
     );
 }
 
-/// F-INT-04 command-level proof: with live config reloads toggling the
-/// protected-prefix policy for the target IP, every BlockIp handler call makes
-/// ONE decision from ONE version — either 403 (protected under A) with no
-/// command queued, or pending ACK (allowed under B) with the exact command
-/// queued; no mixed outcome or half command occurs.
+/// F-INT-04 command-level proof: (1) deterministic handshake — protected
+/// config yields 403 with no queued command; allowed config yields exactly one
+/// pending ACK and exactly one complete queued command; (2) concurrent reload
+/// stress — every call is 403 or pending ACK and queued commands == ACKs.
 #[tokio::test]
 async fn config_reload_command_uses_one_policy_version() {
     use crate::config::Config;
@@ -445,9 +444,51 @@ async fn config_reload_command_uses_one_policy_version() {
     let (enforcement_tx, mut enforcement_rx) = mpsc::channel::<EnforceCommand>(8192);
     let store = Store::new(8);
     let dropped = Arc::new(AtomicU64::new(0));
+    let req: Request = serde_json::from_str(
+        r#"{"type":"block_ip","ip":"203.0.113.77","reason":"reload test","ttl_secs":60}"#,
+    )
+    .expect("request");
+    let call = |cfg: Config| {
+        Arc::clone(&engine).config.store(Arc::new(cfg));
+        let ctx = RequestContext {
+            engine: &engine,
+            event_tx: &event_tx,
+            store: &store,
+            enforcement_tx: &enforcement_tx,
+            dropped_events: &dropped,
+            actor: "test".to_string(),
+        };
+        handle_block_ip(req.clone(), &ctx)
+    };
+
+    // (1) Deterministic: protected version => 403 and nothing queued.
+    match call(protected.clone()) {
+        Response::Error { code: 403, .. } => {}
+        other => panic!("protected config must reject 403, got {other:?}"),
+    }
+    assert!(
+        enforcement_rx.try_recv().is_err(),
+        "403 must queue no enforcement command"
+    );
+    // Allowed version => pending ACK and exactly one complete queued command.
+    match call(allowed.clone()) {
+        Response::Ok { state, .. } => assert_eq!(state.as_deref(), Some("pending")),
+        other => panic!("allowed config must ACK pending, got {other:?}"),
+    }
+    let first = enforcement_rx
+        .recv()
+        .await
+        .expect("allowed request must queue one command");
+    assert_eq!(first.ip.to_string(), target);
+    assert_eq!(first.ttl_seconds, 60);
+    assert!(matches!(first.action, EnforceAction::Block));
+    assert!(
+        enforcement_rx.try_recv().is_err(),
+        "allowed request must queue exactly one command"
+    );
+
+    // (2) Concurrent reload stress: no mixed outcome/overflow.
     let stop = Arc::new(AtomicBool::new(false));
-    let saw_403 = Arc::new(AtomicBool::new(false));
-    let saw_ok = Arc::new(AtomicBool::new(false));
     let writer = {
         let handle = Arc::clone(&engine.config);
         let stop = Arc::clone(&stop);
@@ -467,10 +508,6 @@ async fn config_reload_command_uses_one_policy_version() {
     };
     let mut ok_count = 0usize;
     for _ in 0..2_000 {
-        let req: Request = serde_json::from_str(
-            r#"{"type":"block_ip","ip":"203.0.113.77","reason":"reload test","ttl_secs":60}"#,
-        )
-        .expect("request");
         let ctx = RequestContext {
             engine: &engine,
             event_tx: &event_tx,
@@ -479,13 +516,10 @@ async fn config_reload_command_uses_one_policy_version() {
             dropped_events: &dropped,
             actor: "test".to_string(),
         };
-        match handle_block_ip(req, &ctx) {
-            Response::Error { code: 403, .. } => {
-                saw_403.store(true, Ordering::Release);
-            }
+        match handle_block_ip(req.clone(), &ctx) {
+            Response::Error { code: 403, .. } => {}
             Response::Ok { state, .. } => {
                 assert_eq!(state.as_deref(), Some("pending"));
-                saw_ok.store(true, Ordering::Release);
                 ok_count += 1;
             }
             other => panic!("mixed/overflow outcome under reload: {other:?}"),
@@ -493,12 +527,9 @@ async fn config_reload_command_uses_one_policy_version() {
     }
     stop.store(true, Ordering::Release);
     writer.join().expect("writer");
-    assert!(
-        saw_403.load(Ordering::Acquire),
-        "protected policy version must be observed"
-    );
     drop(enforcement_tx);
-    let mut queued = 0usize;
+    // The deterministic allowed command was already received above.
+    let mut queued = 1usize;
     while let Some(cmd) = enforcement_rx.recv().await {
         assert_eq!(cmd.ip.to_string(), target);
         assert_eq!(cmd.ttl_seconds, 60);
@@ -506,12 +537,10 @@ async fn config_reload_command_uses_one_policy_version() {
         queued += 1;
     }
     assert_eq!(
-        queued, ok_count,
-        "exactly the pending ACKs must have queued one complete command each"
+        queued,
+        ok_count + 1,
+        "deterministic allowed command + one per stress ACK"
     );
-    if ok_count > 0 {
-        assert!(saw_ok.load(Ordering::Acquire));
-    }
 }
 
 #[test]

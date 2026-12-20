@@ -43,7 +43,13 @@ esac
 # Fetch latest release info from GitHub API (no VERSION pin required)
 REPO="grep999/ramshield"
 API="https://api.github.com/repos/$REPO/releases/latest"
-LATEST=$(curl -fsSL --retry 5 -H "Accept: application/vnd.github.v3+json" "$API" | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'].lstrip('v'))") || die "failed to query latest release; set VERSION=x.y.z to pin explicitly (F-27: no silent fallback to a stale hardcoded version)"
+# Authenticate the API query when a token is provided (CI runner shared IPs
+# hit GitHub's unauth 403 rate limit; never log the token).
+CURL_AUTH=()
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+  CURL_AUTH=(-H "Authorization: Bearer $GITHUB_TOKEN")
+fi
+LATEST=$(curl -fsSL --retry 5 -H "Accept: application/vnd.github.v3+json" "${CURL_AUTH[@]}" "$API" | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'].lstrip('v'))") || die "failed to query latest release; set VERSION=x.y.z to pin explicitly (F-27: no silent fallback to a stale hardcoded version)"
 VERSION="${VERSION:-$LATEST}"
 
 if [ -z "$VERSION" ] || [ "$VERSION" = "null" ]; then

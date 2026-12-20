@@ -98,20 +98,14 @@ impl EnforcementService {
         // F-01 recurring-admission fix: reserve the exact tombstone capacity
         // delta BEFORE the durable append, like every other mesh mutation.
         let slot = match self.mesh_blocklist.as_ref() {
-            Some(mesh) => Some(
-                mesh.reserve_entry(
-                    (delta.ip, delta.dot.node_id, delta.dot.incarnation),
-                    ramshield_mesh::aworset::AdmissionKind::Unblock {
-                        counter: delta.dot.counter,
-                    },
-                )
-                .ok_or_else(|| {
-                    EnforcementError::MeshAdmissionRejected(format!(
-                        "mesh CRDT at recovery capacity: refusing unblock of {} before WAL",
-                        delta.ip
-                    ))
-                })?,
-            ),
+            Some(mesh) => Some(crate::service::enforce::admit_mesh(
+                mesh,
+                (delta.ip, delta.dot.node_id, delta.dot.incarnation),
+                ramshield_mesh::aworset::AdmissionKind::Unblock {
+                    counter: delta.dot.counter,
+                },
+                &format!("unblock of {}", delta.ip),
+            )?),
             None => None,
         };
         if let Some(wal) = self.wal.as_ref() {
@@ -141,7 +135,15 @@ impl EnforcementService {
             // F-019: journal the removal's WAL position when we appended one.
             // CONC-001: a CRDT-rejected tombstone must not proceed to release
             // the aggregate Store projection; WAL is durable, surface failure.
-            if !mesh.merge_unblock_delta_at(delta, self.last_wal_lsn.unwrap_or(0)) {
+            let merged = match slot.as_ref() {
+                Some(reservation) => mesh.merge_unblock_delta_at_reserved(
+                    delta,
+                    self.last_wal_lsn.unwrap_or(0),
+                    reservation,
+                ),
+                None => mesh.merge_unblock_delta_at(delta, self.last_wal_lsn.unwrap_or(0)),
+            };
+            if !merged {
                 return Err(EnforcementError::Crdt(
                     "CRDT merge failed for unblock tombstone".into(),
                 ));
