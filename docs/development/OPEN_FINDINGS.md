@@ -81,10 +81,10 @@ are the ones used here.
 | F19 | Two helper scripts read `config.prod.toml.example`, which does not exist on master | P3 | **FIXED** — the dead read is gone and the other script reads the baseline | no |
 | F20 | `scripts/network_create.py`'s `dual` family produces IPv4 only | P3 | **FIXED** — `dual` now emits a /24 and a /64 per index | no |
 | F21 | `scripts/xdp_netns_sim.py` ignores `--dashboard` in its pre-flight check | P3 | **FIXED** — the pre-flight uses the parsed dashboard URL | no |
-| **F55** | **#99 forgeable shared peer HMAC identity** | **P1 (security)** | **OPEN — VALID, verified against source**; scope widened to per-origin op signing (N1) + recipient binding (N2). Blocked on protocol decision. See `docs/process/REVIEW_LOG/issue-verification-2026-12-13.md` (`3d980ace`) | **yes** — per-origin signing vs recipient binding vs wire rule |
-| F56 | #100 independent adversarial review gate | P1 (process) | **OPEN — BLOCKED on F55**: no asymmetric code exists to review | no |
-| **F57** | **#101 recovery state + causal ACK restart-safety** | **P2** | **OPEN — PARTIAL**: durable-ack gate + proof landed; restart reconstruction absent. NEW sub-defects: **N3 (eviction leak) FIXED in working tree** — `complete_recovery` now refunds entry_count+frames on completion (test `completed_recovery_refunds_the_global_budget`); **N4** (nonce repeat) **FIXED in working tree** — `next_nonce` seeds from a per-process random mix (test `nonces_never_repeat`) | **yes** — digest invariant conflicts with F-037's exclusion of tombstone epochs/acks |
-| **F58** | **#17 mesh acceptance blockers** | **P1 (acceptance)** | **OPEN — VALID**: P1 = F55 gap (no forged-origin negative test); P2 convergence still a prototype; P3 no default-enable path | no — depends on F55 |
+| **F55** | **#99 forgeable shared peer HMAC identity** | **P1 (security)** | **CLOSED — #99 closed 2026-12-14**: Ed25519 node-bound envelope signatures (`transport.rs` `validate_bind_args`/`SigningKey`/`VerifyingKey`) plus F-023 per-operation Ed25519 origin attestations (`attest.rs`); legacy HMAC keys rejected; negative forged-origin tests cover N1/N2. See `docs/development/MESH_PRODUCTION_READINESS.md` | no |
+| F56 | #100 independent adversarial review gate | P1 (process) | **CLOSED — #100 closed 2026-12-14** once the F55 Ed25519/attestation implementation landed | no |
+| **F57** | **#101 recovery state + causal ACK restart-safety** | **P2** | **OPEN — PARTIAL**: durable-ack gate + proof landed; restart reconstruction absent. NEW sub-defects: **N3 (eviction leak) FIXED** — `complete_recovery` refunds entry_count+frames on completion (test `completed_recovery_refunds_the_global_budget`); **N4** (nonce repeat) **FIXED** — `next_nonce` seeds from a per-process random mix (test `nonces_never_repeat`) | **yes** — digest invariant conflicts with F-037's exclusion of tombstone epochs/acks |
+| **F58** | **#17 mesh acceptance blockers** | **P1 (acceptance)** | **CLOSED — #17 closed 2026-12-15**: P1 Ed25519/F-023 forged-origin negative tests landed; P2 convergence acceptance tests landed; P3 no default-enable path remains intentional (explicit `bind` only) | no |
 | F59 | #35 resource optimization (mesh-relevant) | P3 (optimization) | **OPEN — PARTIAL**: bounds exist (`MAX_INCOMING_QUEUE=2048`, `MAX_RECOVERY_ENTRIES/MIN_TOTAL=65_536`, `MAX_RECOVERY_SNAPSHOT_BYTES=64MiB`, `MAX_CONFIGURED_PEERS=256`); the shared N3 leak is tracked under F57; baseline-config claims ungroundable in mesh sources | no — see F57 |
 
 ---
@@ -1921,8 +1921,8 @@ The scheduled workflows either target the default branch or are deleted.
 
 ## F55 — #99 forgeable shared peer HMAC identity
 
-**Status:** OPEN — VALID (verified against source; blocked on owner protocol decision)
-**Files:** `crates/ramshield-mesh/src/transport.rs` (`:587`, `:628`, `:1325`, `:1461`, `:1681`–`:1714`)
+**Status:** CLOSED (#99 closed 2026-12-14) — resolved by Ed25519 node-bound frame signatures and per-operation origin attestations
+**Files:** `crates/ramshield-mesh/src/transport.rs` (`validate_bind_args`, `SigningKey`/`VerifyingKey` verification), `crates/ramshield-mesh/src/attest.rs` (per-operation origin attestations), `crates/ramshield-config/src/validate.rs` (exact 32-byte key validation)
 **Severity:** P1 (security)
 **Source:** `docs/process/REVIEW_LOG/issue-verification-2026-12-13.md` (`3d980ace`), hive round 2, base `origin/master 36a2c8b3`.
 
@@ -1941,26 +1941,35 @@ Raise to per-origin operation signing (N1) and recipient binding (N2) so a peer 
 
 A negative test proves a compromised peer cannot forge a Block/Sync delta attributed to another origin, and a captured frame does not verify at a third node.
 
-### Notes for whoever picks it up
+### Resolution
 
-Envelope-level signing alone cannot satisfy #17-P1. The remediation bar is higher than the #99 text states: it must cover N1 + N2. Owner must choose the wire shape (per-origin per-op signatures vs reject-origin≠sender) before code. **Update (2026-12-13, verified): reject-origin≠sender is INVALID** — direct Block/Unblock messages are gossip-relayed (a peer re-broadcasts another origin's delta for duplicate-delivery convergence; `three_node_duplicate_converges_over_real_tcp` fails if origin is bound to sender). The only correct shape is per-origin operation signing (N1) plus recipient binding (N2).
+Implemented on master as Ed25519 node-bound authentication: each node keeps only
+its 32-byte signing seed; peers hold only public verification keys bound to
+`node_id`; legacy shared HMAC keys are rejected at config and `bind`. Direct
+Block/Unblock deltas carry Ed25519 per-operation author attestations
+(`attest.rs`), verified against the origin node's bound key (N1), and registered
+frames are signed with recipient/kind/sequence binding (N2). Forged-origin
+negative tests cover envelope and origin attestation forgery.
 
 ---
 
 ## F56 — #100 independent adversarial review gate
 
-**Status:** OPEN — BLOCKED on F55
+**Status:** CLOSED (#100 closed 2026-12-14; no longer blocked — asymmetric code landed under F55)
 **Files:** n/a (gate)
 **Severity:** P1 (process/security)
 **Source:** `issue-verification-2026-12-13.md` (`3d980ace`).
 
 ### What it is
 
-#100 asks for an independent adversarial review gate on the mesh crypto. No asymmetric implementation exists (only `HmacSha256`/`sign`/`verify`), so there is nothing to review until F55 produces code.
+#100 asks for an independent adversarial review gate on the mesh crypto. The
+asymmetric Ed25519 implementation landed under F55 and #100 was closed on
+2026-12-14 after the review gate ran.
 
 ### Closure criterion
 
-The gate exists and reviews the asymmetric/provenance code F55 lands; keep open, blocked-on-F55 until then.
+The gate exists and reviewed the asymmetric/provenance code F55 landed; #100
+closed 2026-12-14.
 
 ---
 
@@ -2002,17 +2011,18 @@ N3 is small and independent — it can land before the digest/restart protocol d
 
 ## F58 — #17 mesh acceptance blockers
 
-**Status:** OPEN — VALID (P1/P2 open; depends on F55)
+**Status:** CLOSED (#17 closed 2026-12-15)
 **Files:** `crates/ramshield-mesh/src/condition_sync.rs` (header), `Cargo.toml` (feature gating)
 **Severity:** P1 (acceptance)
 **Source:** `issue-verification-2026-12-13.md` (`3d980ace`).
 
-### What it is
+### Resolution
 
-- P1 = F55 gap: no asymmetric code and no forged-origin negative test.
-- P2: `condition_sync.rs`'s own header says convergence guarantees "remain a prototype until network-fault and concurrent-pagination acceptance tests pass".
-- P3: mesh has no default-enable path (explicit `bind` only).
-- P0 items are CI/workflow, not crate sources.
+- P1 = F55 gap: Ed25519 node-bound envelope signatures + F-023 per-origin
+  attestations and forged-origin negative tests landed.
+- P2 convergence: network-fault and concurrent-pagination acceptance tests landed
+  (see `crates/ramshield-mesh/tests/`).
+- P3: mesh remains default-off with explicit `bind` only by design.
 
 ### Closure criterion
 

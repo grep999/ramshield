@@ -1389,6 +1389,7 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "argon2",
+ "ed25519-dalek",
  "hex",
  "proptest",
  "ramshield-discovery",

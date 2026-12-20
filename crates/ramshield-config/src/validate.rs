@@ -218,9 +218,12 @@ impl Config {
             }
             let key = hex::decode(self.mesh.auth_key.trim())
                 .map_err(|_| anyhow::anyhow!("mesh.auth_key must be hex"))?;
-            if key.len() < 16 {
-                anyhow::bail!("mesh.auth_key must decode to at least 16 bytes");
-            }
+            let key: [u8; 32] = key.as_slice().try_into().map_err(|_| {
+                anyhow::anyhow!(
+                    "mesh.auth_key must decode to exactly 32 bytes (Ed25519 signing seed; legacy shared HMAC keys are no longer accepted)"
+                )
+            })?;
+            let local_signing_key = ed25519_dalek::SigningKey::from_bytes(&key);
             if self.mesh.peer_node_ids.len() != self.mesh.peers.len() {
                 anyhow::bail!("mesh.peer_node_ids must have one entry per mesh.peers address");
             }
@@ -228,8 +231,11 @@ impl Config {
                 anyhow::bail!("mesh.peer_auth_keys must have one key per mesh.peers address");
             }
             let mut peer_ids = std::collections::HashSet::new();
+            // Identity reuse is checked on the Ed25519 VERIFYING key: a peer
+            // must not present the local node's public key (derived from the
+            // private seed) or another peer's public key.
             let mut auth_keys = std::collections::HashSet::new();
-            auth_keys.insert(key);
+            auth_keys.insert(local_signing_key.verifying_key().to_bytes().to_vec());
             for (index, peer_id) in self.mesh.peer_node_ids.iter().enumerate() {
                 if *peer_id == 0 || *peer_id == self.mesh.node_id {
                     anyhow::bail!(
@@ -241,10 +247,17 @@ impl Config {
                 }
                 let peer_key = hex::decode(self.mesh.peer_auth_keys[index].trim())
                     .map_err(|_| anyhow::anyhow!("mesh.peer_auth_keys[{index}] must be hex"))?;
-                if peer_key.len() < 16 {
-                    anyhow::bail!("mesh.peer_auth_keys[{index}] must decode to at least 16 bytes");
-                }
-                if !auth_keys.insert(peer_key) {
+                let peer_key: [u8; 32] = peer_key.as_slice().try_into().map_err(|_| {
+                    anyhow::anyhow!(
+                        "mesh.peer_auth_keys[{index}] must decode to exactly 32 bytes (Ed25519 public verification key)"
+                    )
+                })?;
+                ed25519_dalek::VerifyingKey::from_bytes(&peer_key).map_err(|_| {
+                    anyhow::anyhow!(
+                        "mesh.peer_auth_keys[{index}] is not a valid Ed25519 public verification key"
+                    )
+                })?;
+                if !auth_keys.insert(peer_key.to_vec()) {
                     anyhow::bail!("mesh local and peer authentication keys must all be unique");
                 }
             }
@@ -643,6 +656,18 @@ impl Config {
 mod mesh_peer_identity_tests {
     use super::*;
 
+    fn peer_pubkey_hex(seed: u8) -> String {
+        hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+                .verifying_key()
+                .to_bytes(),
+        )
+    }
+
+    fn local_pubkey_hex() -> String {
+        peer_pubkey_hex(0x11)
+    }
+
     fn configured_mesh() -> Config {
         let mut config = Config::default();
         config.mesh.enabled = true;
@@ -650,11 +675,51 @@ mod mesh_peer_identity_tests {
         config.mesh.listen_addr = "127.0.0.1:7900".into();
         config.mesh.peers = vec!["127.0.0.1:7901".into()];
         config.mesh.peer_node_ids = vec![2];
-        config.mesh.peer_auth_keys = vec!["22".repeat(32)];
+        config.mesh.peer_auth_keys = vec![peer_pubkey_hex(0x22)];
         config.mesh.auth_key = "11".repeat(32);
         // Mesh requires durable WAL (validated); enable to reach mesh checks.
         config.wal.enabled = true;
         config
+    }
+
+    #[test]
+    fn mesh_rejects_short_ed25519_keys() {
+        let mut config = configured_mesh();
+        config.mesh.auth_key = "11".repeat(16);
+        assert!(
+            config
+                .validate()
+                .expect_err("legacy 16-byte HMAC key must be rejected")
+                .to_string()
+                .contains("exactly 32 bytes")
+        );
+
+        let mut config = configured_mesh();
+        config.mesh.peer_auth_keys[0] = "22".repeat(16);
+        assert!(
+            config
+                .validate()
+                .expect_err("short peer key must be rejected")
+                .to_string()
+                .contains("exactly 32 bytes")
+        );
+    }
+
+    #[test]
+    fn mesh_rejects_invalid_peer_verifying_key() {
+        let invalid = (0u8..=255)
+            .map(|b| [b; 32])
+            .find(|k| ed25519_dalek::VerifyingKey::from_bytes(k).is_err())
+            .expect("a deterministic non-curve key must exist");
+        let mut config = configured_mesh();
+        config.mesh.peer_auth_keys[0] = hex::encode(invalid);
+        assert!(
+            config
+                .validate()
+                .expect_err("non-curve Ed25519 public key must be rejected")
+                .to_string()
+                .contains("not a valid Ed25519 public verification key")
+        );
     }
 
     #[test]
@@ -686,7 +751,7 @@ mod mesh_peer_identity_tests {
         );
 
         let mut config = configured_mesh();
-        config.mesh.peer_auth_keys[0] = config.mesh.auth_key.clone();
+        config.mesh.peer_auth_keys[0] = local_pubkey_hex();
         assert!(
             config
                 .validate()

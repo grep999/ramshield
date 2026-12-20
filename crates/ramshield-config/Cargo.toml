@@ -12,6 +12,7 @@ toml = "1"
 arc-swap = "1"
 anyhow = "1"
 argon2 = { version = "0.5", features = ["std"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 hex = "0.4"
 
 [dev-dependencies]

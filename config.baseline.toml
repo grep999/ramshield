@@ -214,7 +214,8 @@ listen_addr = "127.0.0.1:7900"
 peers = []
 peer_node_ids = []
 peer_auth_keys = []
-# Local node HMAC key (hex, >= 32 chars). Must differ from every peer key.
+# Local node Ed25519 signing seed (hex, 64 chars / 32 bytes). Its derived
+# public verifying key must differ from every peer public key.
 auth_key = ""
 
 # ─────────────────────────────────────────────────────────────────────────────
