@@ -142,6 +142,8 @@ cat > /etc/systemd/system/ramshield.service <<UNIT
 Description=RamShield Ingress Defense (safe mode: userspace, no XDP)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 Documentation=https://github.com/grep999/ramshield
 
 [Service]
@@ -151,8 +153,6 @@ Group=ramshield
 ExecStart=/usr/local/bin/ramshield --config /etc/ramshield/config.toml
 Restart=on-failure
 RestartSec=5s
-StartLimitIntervalSec=60
-StartLimitBurst=5
 LimitNOFILE=65535
 NoNewPrivileges=true
 PrivateTmp=true

@@ -103,6 +103,8 @@ Description=RamShield Autonomous Ingress Defense
 Documentation=https://github.com/${REPO}
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -111,8 +113,6 @@ Group=${GROUP_NAME}
 ExecStart=${PREFIX}/bin/ramshield --config ${CONFIG_DIR}/config.toml
 Restart=on-failure
 RestartSec=5s
-StartLimitIntervalSec=60
-StartLimitBurst=5
 LimitNOFILE=65535
 NoNewPrivileges=true
 PrivateTmp=true
