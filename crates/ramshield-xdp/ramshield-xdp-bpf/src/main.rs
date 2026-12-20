@@ -153,14 +153,6 @@ fn network_u16(ctx: &XdpContext, off: usize) -> Result<u16, ()> {
     Ok(u16::from_be_bytes([unsafe { *hi }, unsafe { *lo }]))
 }
 
-/// Frame end in bytes from data start: the declared IP length may EXCEED the
-/// captured frame (truncated capture); the classifier never reads past the
-/// real frame.
-#[inline(always)]
-fn frame_end(ctx: &XdpContext) -> usize {
-    (ctx.data_end() as usize).saturating_sub(ctx.data() as usize)
-}
-
 #[inline(always)]
 fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
     // F-025: every L4 byte classified here must lie inside the IP datagram's
@@ -172,8 +164,11 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
             Ok(v) => v as usize,
             Err(_) => return (false, false),
         };
-        // Clamp to the real frame: a declared length may exceed the capture.
-        l3_off.saturating_add(40).saturating_add(payload_len).min(frame_end(ctx))
+        // Real-frame bound is enforced by ptr_at (bounds-checked against
+        // data_end on every byte read); this scalar only bounds the declared
+        // datagram. No pointer subtraction: ctx data/data_end are
+        // PTR_TO_PACKET and pointer minus pointer fails the verifier.
+        l3_off.saturating_add(40).saturating_add(payload_len)
     } else {
         // IPv4 total_len covers the header; a value below the minimum header
         // is malformed and must not be classified from padding bytes.
@@ -184,8 +179,8 @@ fn classify_l4(ctx: &XdpContext, l3_off: usize, is_v6: bool) -> (bool, bool) {
         if total_len < 20 {
             return (false, false);
         }
-        // Clamp to the real frame (see v6 arm).
-        l3_off.saturating_add(total_len).min(frame_end(ctx))
+        // Real-frame bound via ptr_at (see v6 arm); scalar declared bound.
+        l3_off.saturating_add(total_len)
     };
     // Scalar bound: `off + len` must stay within the declared datagram.
     let fits = |off: usize, len: usize| off.saturating_add(len) <= l3_end;
