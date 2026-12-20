@@ -81,8 +81,8 @@ mode = "skb"
 enabled = true
 peers = ["127.0.0.1:7900"]
 peer_node_ids = [2]
-auth_key = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234568"
-peer_auth_keys = ["abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567"]
+auth_key = "1111111111111111111111111111111111111111111111111111111111111111"
+peer_auth_keys = ["a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0"]
 
 # NOTE: CGNAT classification is not operator-configurable — the [cgnat]
 # section that used to live here was an unknown field that failed parsing

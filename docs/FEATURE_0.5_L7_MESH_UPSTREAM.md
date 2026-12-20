@@ -95,7 +95,7 @@ peer_auth_keys = ["<node-2-hex-key>", "<node-3-hex-key>"]
 auth_key = "<node-1-hex-key>"
 ```
 
-Each node has its own HMAC key. `auth_key` is this node's signing key; `peer_auth_keys` are the trusted keys for the corresponding `peers` and `peer_node_ids` entries. All keys must be distinct and at least 16 decoded bytes. Configure the same node ID/key mapping on every peer. Do not reuse a cluster-wide shared secret: a node key must not authenticate a different node ID. The example values are placeholders, not usable credentials.
+Each node has its own Ed25519 signing seed (`auth_key`, 32 bytes / 64 hex chars); `peer_auth_keys` are the trusted Ed25519 public verification keys for the corresponding `peers` and `peer_node_ids` entries. All keys must be 32 bytes; peer public keys must be valid curve points, distinct from each other, and distinct from the local node's derived verifying key. Legacy shared HMAC keys are rejected. Configure the same node ID/public-key mapping on every peer. The example values are placeholders, not usable credentials.
 
 ## 3. Uplink saturation / upstream escalation
 

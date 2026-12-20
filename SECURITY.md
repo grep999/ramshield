@@ -84,4 +84,26 @@ Prefer:
 The repository includes property-based tests for the configuration and IPC protocol parsers. Continuous OSS-Fuzz integration is not currently enabled.
 ## Mesh peer authentication
 
-When mesh is enabled, configure a unique local HMAC key in `mesh.auth_key` and a distinct key for every configured peer in `mesh.peer_auth_keys`, aligned by index with `mesh.peers` and `mesh.peer_node_ids`. All keys must be at least 16 decoded bytes and must not be reused across node identities. A frame's claimed node ID selects the one trusted peer key allowed to authenticate it; unknown IDs and mismatched keys are rejected. Do not deploy the former cluster-wide shared-key arrangement: any holder of a shared key could forge another node's identity. Rotate peer keys in a coordinated rollout; old and new peers must agree on the trusted key mapping. **Important trust limit:** each node stores the symmetric HMAC keys for all configured peers so it can verify them. A compromised node that can read its configuration can therefore impersonate other configured peers. This is not Byzantine-peer isolation; use only where all configured nodes are mutually trusted. Asymmetric per-origin signatures remain a release blocker before claiming protection from a compromised cluster member. Mesh remains optional and must not be enabled in production until its remaining convergence, lifecycle, and bounded-state gates pass.
+Mesh is optional and disabled by default. When mesh is enabled, mesh frames are
+authenticated with Ed25519 signatures: `mesh.auth_key` is this node's 32-byte
+Ed25519 signing seed (64 hex characters) and `mesh.peer_auth_keys` holds one
+32-byte Ed25519 public verification key per peer, aligned by index with
+`mesh.peers` and `mesh.peer_node_ids`. Config validation enforces the exact
+32-byte lengths, rejects legacy 16-byte HMAC keys and non-curve public keys,
+and rejects reuse of the local verifying key (derived from the signing seed) or
+another peer's public key. A frame's claimed node ID selects the one trusted
+peer verifying key allowed to authenticate it; unknown IDs, mismatched keys,
+bad signatures, and replayed frames are rejected.
+
+Per-operation origin attestations (`ClusterBlockDelta.attestation`,
+`ClusterUnblockDelta.attestation`) are signed with the authoring node's Ed25519
+identity and verified against the key bound to the claimed origin node ID; an
+unknown origin is rejected with no fallback key. A compromised peer that knows
+only its own signing key cannot forge another node's envelope or origin
+attestation. Mesh frames and attestations are **signed, not encrypted** — a
+network observer can still read mesh traffic, so keep mesh on a private or
+encrypted network.
+
+Rotate keys in a coordinated config rollout and restart; there is no dual-verify
+window for origin attestations. Mesh remains optional and must not be enabled in
+production until the remaining recovery/acceptance gates pass.

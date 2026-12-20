@@ -11,22 +11,15 @@ loopback TCP. It is not enabled by default.
 
 Implemented on the current tree:
 
-- `ramshield-mesh`: bounded TCP framing, per-peer HMAC authentication,
-  authenticated application ACK, condition-driven anti-entropy, CRDT Aworset
-  with tombstones, snapshot export/restore, chunked sync, and receiver-confirmed
-  recovery frames.
+- `ramshield-mesh`: bounded TCP framing, Ed25519 node-bound frame signatures, per-operation Ed25519 origin attestations, authenticated application ACK, condition-driven anti-entropy, CRDT Aworset with tombstones, snapshot export/restore, chunked sync, and receiver-confirmed recovery frames.
 - `ramshield-enforcement`: mesh receive loop, durable WAL append + CRDT merge
   before ACK, per-peer WAL cursor, XDP projection, stale-repair loop, and
   recovery-proof handling.
 - `src/engine/boot.rs`: mesh startup, snapshot CRDT seed, WAL replay into CRDT,
   and fail-closed behavior when mesh is enabled and history is pruned without
   CRDT provenance.
-- `ramshield-config`: `[mesh]` validation for unique node IDs, peer IDs, and
-  per-peer keys; debug redaction for local and peer keys.
-- Tests: mesh crate unit + acceptance tests, including real TCP, forged HMAC,
-  negative application ACK, WAL cursor, recovery proof, tombstone GC, and
-  convergence cases. The multi-process fault-injection suite covers crash/ACK,
-  receiver-confirmed recovery, and duplicate/reorder convergence.
+- `ramshield-config`: `[mesh]` validation for unique node IDs, exact 32-byte Ed25519 signing seed / valid peer public verifying keys (local verifying-key reuse rejected), mesh key validation matching transport; debug redaction for local and peer keys.
+- Tests: mesh crate unit + acceptance tests, including real TCP, forged Ed25519 signatures/origin attestations, negative application ACK, WAL cursor, recovery proof, tombstone GC, and convergence cases. The multi-process fault-injection suite covers crash/ACK, receiver-confirmed recovery, and duplicate/reorder convergence.
 
 Current implementation is a production candidate, not a production rollout.
 The remaining gaps are operational evidence and explicit owner decisions, not
@@ -37,18 +30,18 @@ missing CRDT mechanics.
 B1. **Feature boundary.** Mesh stays off unless `mesh.enabled = true`. The
 default build and default config remain unchanged.
 
-B2. **Identity boundary.** Every peer has a distinct HMAC key. A frame is
-accepted only when the envelope node ID matches the configured peer key. A peer
-cannot authenticate as the local node or as another peer. The current
-implementation does not add pairwise HMAC, asymmetric signatures, or per-dot
-origin signatures. Changing that is an owner decision and is out of scope here.
+B2. **Identity boundary.** Each node holds its own 32-byte Ed25519 signing seed;
+peers hold only public verification keys bound to configured `node_id`s. A
+frame is accepted only when its node ID selects the matching trusted peer key
+and the Ed25519 signature verifies. A peer cannot authenticate as the local node
+or another peer. Legacy shared HMAC keys are rejected.
 
-B3. **Origin trust boundary.** Per-peer HMAC authenticates the sending node, not
-the originating node inside a WAL batch. A trusted but compromised peer can
-claim another origin node ID. This is bounded by trusted-peer membership and by
-WAL replay/idempotent merge; it is not prevented without an owner-approved
-per-origin cryptographic change. Mesh peers are trusted infrastructure, not
-untrusted internet clients.
+B3. **Origin trust boundary.** Envelope Ed25519 signatures authenticate the
+sending/relaying node; direct Block/Unblock deltas inside relayed batches carry
+F-023 per-operation Ed25519 author attestations verified against the origin
+node's configured key (`dot.node_id` / `removed_by`). Unknown origins are
+rejected with no fallback key. Mesh frames and attestations are signed, not
+encrypted; mesh peers remain trusted private-network infrastructure.
 
 B4. **Durability boundary.** A receiver ACK means the message was applied
 locally before the ACK was sent. The enforcement path appends the WAL event and
@@ -90,7 +83,7 @@ A mesh change is production-ready only when all of these are true:
    - `cargo deny check`
 2. Mesh acceptance tests pass, including:
    - real loopback TCP delivery;
-   - forged/mismatched HMAC never enters the receive queue;
+   - forged/mismatched Ed25519 signatures and forged origin attestations never enter the receive queue;
    - negative application ACK does not advance the WAL cursor;
    - recovery frame loss/chunk boundary is rejected or retried;
    - receiver recovery proof gates cursor advancement;
@@ -117,7 +110,7 @@ A mesh change is production-ready only when all of these are true:
 
 ### Phase M1 - close the implementation gate
 
-- Keep the current per-peer HMAC and WAL durability contract.
+- Keep the current Ed25519 node-bound authentication and WAL durability contract.
 - Add the key-redaction fix for public mesh peer debug output.
 - Run the exact-SHA gate list above.
 - Record exact SHA, command, exit code, and test counts.
