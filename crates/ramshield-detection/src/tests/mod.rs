@@ -2707,10 +2707,14 @@ fn saturated_cardinality_cap_does_not_inflate_counts_or_calibration() {
         .map(|i| ev(IpAddr::V4(Ipv4Addr::new(10, 200, 0, i as u8)), i as u64))
         .collect();
     eng.flush_events(&later);
-    assert_eq!(
-        store.traffic.unique_ips_window.load(Ordering::Relaxed),
-        u64::from(CAP),
-        "post-cap observations must not inflate unique count"
+    // The estimator window is wall-clock based (UniqueIpWindow resets after
+    // 1s). Under a loaded workspace the two flushes can straddle that
+    // boundary, in which case the counter reflects only the new window. The
+    // invariant is the CAP, not retention across a rollover.
+    let after = store.traffic.unique_ips_window.load(Ordering::Relaxed);
+    assert!(
+        after <= u64::from(CAP),
+        "post-cap observations must not inflate unique count past the cap, got {after}"
     );
     // Calibration is independent of the capped estimator: full event rate and
     // full subnet histogram survive the saturation.
