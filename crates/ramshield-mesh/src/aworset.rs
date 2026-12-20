@@ -243,9 +243,52 @@ pub struct AworsetBlocklist {
     /// here are attested at creation. OnceLock so a shared Arc can be seeded
     /// after construction (identity is fixed for the process).
     signing: std::sync::OnceLock<ed25519_dalek::SigningKey>,
+    /// A-002: capacity slots held by live-path reservations between the
+    /// pre-WAL admission check and the post-WAL CRDT merge. Merges count these
+    /// so a concurrent merge cannot consume a slot that is already journaled.
+    reserved_entries: std::sync::atomic::AtomicUsize,
+    /// Keys with an outstanding reservation, so a duplicate reservation for
+    /// the same dot does not double-count capacity.
+    reserved_keys: dashmap::DashSet<(IpAddr, u32, uuid::Uuid)>,
 }
 
-/// F-023: deterministic provenance winner for equal-counter tombstones.
+/// A-002: admission reservation for one NEW CRDT key. The live enforcement
+/// path takes this BEFORE journaling the mutation; the slot remains counted
+/// in capacity checks until the post-WAL merge succeeds or the guard drops
+/// (WAL failure). No wire/WAL schema change: a refused mutation is never
+/// journalled, so replay cannot resurrect it.
+pub struct AdmissionReservation {
+    list: std::sync::Arc<AworsetBlocklist>,
+    key: (IpAddr, u32, uuid::Uuid),
+    active: bool,
+}
+
+impl AdmissionReservation {
+    /// Called ONLY after the post-WAL merge accepted the dot: the merged
+    /// entry/tombstone now occupies the slot previously counted as reserved.
+    pub fn commit(mut self) {
+        if self.active {
+            self.list
+                .reserved_entries
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            self.list.reserved_keys.remove(&self.key);
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for AdmissionReservation {
+    fn drop(&mut self) {
+        if self.active {
+            self.list
+                .reserved_entries
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            self.list.reserved_keys.remove(&self.key);
+        }
+    }
+}
+
+/// F-023: deterministic provenance winner/// F-023: deterministic provenance winner for equal-counter tombstones.
 /// Attested proof beats unattested; then higher remover id wins. Commutative
 /// and idempotent, so arrival order cannot change the exported provenance.
 fn provenance_beats(incoming: &(u32, Option<String>), existing: &(u32, Option<String>)) -> bool {
@@ -270,6 +313,8 @@ impl AworsetBlocklist {
             entry_attest: DashMap::new(),
             tomb_attest: DashMap::new(),
             signing: std::sync::OnceLock::new(),
+            reserved_entries: std::sync::atomic::AtomicUsize::new(0),
+            reserved_keys: dashmap::DashSet::new(),
         }
     }
 
@@ -413,6 +458,46 @@ impl AworsetBlocklist {
     }
 
     /// Absorb a peer delta. True if it changed local state.
+    /// Reserve a capacity slot for a NEW dot/tombstone key before WAL append.
+    /// Returns an inactive guard when the key already exists (monotonic
+    /// updates never grow the recovery snapshot), or None at capacity.
+    pub fn reserve_entry(
+        self: &std::sync::Arc<Self>,
+        key: (IpAddr, u32, uuid::Uuid),
+    ) -> Option<AdmissionReservation> {
+        if self.entries.contains_key(&key)
+            || self.tombstones.contains_key(&key)
+            || self.reserved_keys.contains(&key)
+        {
+            return Some(AdmissionReservation {
+                list: std::sync::Arc::clone(self),
+                key,
+                active: false,
+            });
+        }
+        let occupied = self.entries.len()
+            + self.tombstones.len()
+            + self
+                .reserved_entries
+                .load(std::sync::atomic::Ordering::SeqCst);
+        if occupied >= MAX_RECOVERY_ENTRIES {
+            tracing::warn!(
+                occupied,
+                max_entries = MAX_RECOVERY_ENTRIES,
+                "mesh blocklist at recovery capacity; refusing reservation before WAL"
+            );
+            return None;
+        }
+        self.reserved_entries
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.reserved_keys.insert(key);
+        Some(AdmissionReservation {
+            list: std::sync::Arc::clone(self),
+            key,
+            active: true,
+        })
+    }
+
     pub fn merge_delta(&self, delta: &ClusterBlockDelta) -> bool {
         let _snapshot_guard = self
             .snapshot_barrier
@@ -443,7 +528,12 @@ impl AworsetBlocklist {
         // tombstone stays as the causal high-water mark), so the combined
         // count is the gate — not entries.len() alone.
         if !self.entries.contains_key(&key)
-            && self.entries.len() + self.tombstones.len() >= MAX_RECOVERY_ENTRIES
+            && self.entries.len()
+                + self.tombstones.len()
+                + self
+                    .reserved_entries
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                >= MAX_RECOVERY_ENTRIES
         {
             tracing::warn!(
                 entries = self.entries.len(),
@@ -459,7 +549,12 @@ impl AworsetBlocklist {
         // entries + tombstones is checked against MAX_RECOVERY_ENTRIES because
         // the full-recovery protocol counts them together.
         if !self.tombstones.contains_key(&key)
-            && self.entries.len() + self.tombstones.len() >= MAX_RECOVERY_ENTRIES
+            && self.entries.len()
+                + self.tombstones.len()
+                + self
+                    .reserved_entries
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                >= MAX_RECOVERY_ENTRIES
         {
             tracing::warn!(
                 entries = self.entries.len(),
@@ -3104,6 +3199,86 @@ mod gc_lsn_tests {
         assert_eq!(
             a.attestation, b.attestation,
             "proof must not vary by arrival order"
+        );
+    }
+
+    /// A-002: reservations hold capacity until commit or drop, and never
+    /// reserve a slot for an already-tracked key (monotonic updates).
+    #[test]
+    fn admission_reservation_tracks_capacity_without_overbooking() {
+        use crate::transport::MAX_RECOVERY_ENTRIES;
+        use std::net::Ipv4Addr;
+        use std::sync::Arc;
+        let mesh = Arc::new(AworsetBlocklist::new(1));
+        let ip: IpAddr = "198.51.100.61".parse().unwrap();
+        let inc = uuid::Uuid::from_u128(0x6161);
+
+        let slot = mesh
+            .reserve_entry((ip, 9, inc))
+            .expect("fresh key must be reservable");
+        // A second reservation for a different fresh key is fine while the
+        // first is held (both count against the same cap).
+        let ip2: IpAddr = "198.51.100.62".parse().unwrap();
+        let slot2 = mesh.reserve_entry((ip2, 9, inc)).expect("second slot");
+        // Same key: inactive guard, no capacity consumed.
+        let same = mesh
+            .reserve_entry((ip, 9, inc))
+            .expect("existing key is always admissible");
+        assert!(
+            !same.active,
+            "a reserved key must not consume a second slot"
+        );
+
+        // Fill remaining capacity (two slots are reserved).
+        let mut added = 0usize;
+        for n in 0..MAX_RECOVERY_ENTRIES {
+            let addr: IpAddr =
+                IpAddr::V4(Ipv4Addr::new(10, (n >> 16) as u8, (n >> 8) as u8, n as u8));
+            if mesh.merge_delta(&ClusterBlockDelta {
+                ip: addr,
+                dot: ClusterDot {
+                    node_id: 9,
+                    incarnation: inc,
+                    counter: 1,
+                },
+                created_at_ms: 0,
+                expires_at_ms: u64::MAX,
+                tier: 2,
+                attestation: None,
+            }) {
+                added += 1;
+            }
+        }
+        assert_eq!(added + 2, MAX_RECOVERY_ENTRIES);
+        assert!(
+            mesh.reserve_entry(("10.201.0.2".parse().unwrap(), 9, inc))
+                .is_none()
+        );
+
+        slot.commit();
+        assert_eq!(
+            mesh.reserved_entries
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "commit releases exactly one reservation"
+        );
+        slot2.commit();
+        assert_eq!(
+            mesh.reserved_entries
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "all committed reservations released"
+        );
+
+        // Drop without commit releases the slot as well.
+        let slot3 = mesh.reserve_entry(("10.202.0.1".parse().unwrap(), 9, inc));
+        assert!(slot3.is_some(), "commit freed the reserved slots");
+        drop(slot3);
+        assert_eq!(
+            mesh.reserved_entries
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "dropped reservation must not leak capacity"
         );
     }
 }

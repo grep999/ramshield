@@ -783,7 +783,12 @@ fn mesh_ackable(result: &Result<MeshApplyOutcome, EnforcementError>, has_wal: bo
     match result {
         Ok(MeshApplyOutcome::Ignored) => true,
         Ok(MeshApplyOutcome::Applied) => has_wal,
-        Err(EnforcementError::Wal(_) | EnforcementError::InvalidCommand(_)) => false,
+        // A-002: admission refusal happened BEFORE any durable write — no
+        // mutation to acknowledge; the origin keeps it (it was refused there
+        // too) and must not advance its cursor on this record.
+        Err(EnforcementError::MeshAdmissionRejected(_))
+        | Err(EnforcementError::Wal(_))
+        | Err(EnforcementError::InvalidCommand(_)) => false,
         // Storage/XDP failures occur after the mesh event is durable and merged;
         // the local reconciler retries the projection independently.
         Err(_) => has_wal,

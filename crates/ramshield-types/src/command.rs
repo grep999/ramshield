@@ -64,6 +64,10 @@ pub enum EnforcementError {
     Xdp(String),
     #[error("CRDT error: {0}")]
     Crdt(String),
+    /// A-002: mesh CRDT admission refused BEFORE any durable write. No WAL
+    /// record exists, no state changed; the peer must not ACK the mutation.
+    #[error("mesh admission rejected: {0}")]
+    MeshAdmissionRejected(String),
     #[error("Duplicate decision_id: {0}")]
     Duplicate(Uuid),
     #[error("Invalid command: {0}")]

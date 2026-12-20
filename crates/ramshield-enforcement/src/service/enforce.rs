@@ -47,6 +47,26 @@ pub(crate) enum PendingMeshMutation {
 }
 
 impl PendingMeshMutation {
+    /// A-002: the CRDT key this mutation would create (or remove) — used to
+    /// reserve recovery capacity before the durable append.
+    #[cfg(feature = "mesh")]
+    pub(crate) fn key(&self) -> (std::net::IpAddr, u32, uuid::Uuid) {
+        match self {
+            Self::Block {
+                ip,
+                node_id,
+                incarnation,
+                ..
+            }
+            | Self::Unblock {
+                ip,
+                node_id,
+                incarnation,
+                ..
+            } => (*ip, *node_id, *incarnation),
+        }
+    }
+
     /// Encode the mutation as a WAL entry that preserves the origin dot.
     ///
     /// Only the mesh path encodes mutations, so the helper is dead code in
@@ -714,6 +734,28 @@ impl EnforcementService {
         let local_mesh_provenance = false;
 
         #[cfg(feature = "mesh")]
+        let mut inbound_slot = match incoming_mesh_mutation.as_ref() {
+            // A-002: reserve BEFORE the durable append so a capacity refusal
+            // at the receiving node is never journaled either.
+            Some(mutation) => {
+                let mesh = self.mesh_blocklist.clone().ok_or_else(|| {
+                    EnforcementError::MeshAdmissionRejected(
+                        "mesh mutation received without a local CRDT".into(),
+                    )
+                })?;
+                let (ip, node_id, incarnation) = mutation.key();
+                Some(
+                    mesh.reserve_entry((ip, node_id, incarnation))
+                        .ok_or_else(|| {
+                            EnforcementError::MeshAdmissionRejected(format!(
+                                "mesh CRDT at recovery capacity: refusing relayed mutation for {ip} before WAL"
+                            ))
+                        })?,
+                )
+            }
+            None => None,
+        };
+        #[cfg(feature = "mesh")]
         let mut wal_lsn = match incoming_mesh_mutation.as_ref() {
             Some(mutation) => self.append_mesh_wal(mutation)?,
             // The caller states that this decision is already durable (a mesh
@@ -777,12 +819,32 @@ impl EnforcementService {
                         tier: pending_ban_delta.tier,
                         attestation: pending_ban_delta.attestation.clone(),
                     };
+                    // A-002: reserve the capacity slot BEFORE the WAL append.
+                    // A live CRDT refusal must never be journaled, otherwise
+                    // boot replay resurrects a block the live path rejected.
+                    let slot = mesh
+                        .reserve_entry((
+                            pending_ban_delta.ip,
+                            pending_ban_delta.dot.node_id,
+                            pending_ban_delta.dot.incarnation,
+                        ))
+                        .ok_or_else(|| {
+                            EnforcementError::MeshAdmissionRejected(format!(
+                                "mesh CRDT at recovery capacity: refusing block of {} before WAL",
+                                pending_ban_delta.ip
+                            ))
+                        })?;
                     // append_mesh_wal appends AND syncs before returning.
+                    // A WAL failure drops `slot`, releasing the reservation.
                     wal_lsn = self.append_mesh_wal(&mesh_mutation)?;
 
                     // Merge only after WAL durability so recovery can
-                    // reconstruct the local node's CRDT history.
+                    // reconstruct the local node's CRDT history. The held
+                    // reservation makes this merge capacity-safe.
                     let merge_success = mesh.merge_delta(&pending_ban_delta);
+                    if merge_success {
+                        slot.commit();
+                    }
                     if !merge_success {
                         // Merge failure is fatal to the durable application contract.
                         // We must not produce an accepted ACK or cursor advance on a
@@ -827,6 +889,21 @@ impl EnforcementService {
                             attestation: delta.attestation.clone(),
                         })
                         .collect();
+                    // A-002: reserve every NEW tombstone slot before the batch
+                    // append. An admission refusal is then a clean pre-WAL
+                    // error (nothing durable, nothing merged).
+                    let mut slots = Vec::with_capacity(deltas.len());
+                    for delta in &deltas {
+                        slots.push(
+                            mesh.reserve_entry((delta.ip, delta.dot.node_id, delta.dot.incarnation))
+                                .ok_or_else(|| {
+                                    EnforcementError::MeshAdmissionRejected(format!(
+                                        "mesh CRDT at recovery capacity: refusing unblock of {} before WAL",
+                                        delta.ip
+                                    ))
+                                })?,
+                        );
+                    }
                     if mutations.is_empty() {
                         // No observed dot means no CRDT tombstone to journal.
                         // The command still has to be durable: without this the
@@ -858,6 +935,9 @@ impl EnforcementService {
                             xdp_applied: false,
                             error: Some("CRDT merge failed".into()),
                         });
+                    }
+                    for slot in slots {
+                        slot.commit();
                     }
                     // Broadcast happens after the Store mutation, in the
                     // Unblock arm below, for the complete tombstone set.
@@ -939,6 +1019,9 @@ impl EnforcementService {
                         });
                     }
                 }
+            }
+            if let Some(slot) = inbound_slot.take() {
+                slot.commit();
             }
         }
 

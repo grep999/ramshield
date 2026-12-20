@@ -2305,4 +2305,78 @@ mod pending_projection_tests {
         assert!(!s.wal.as_ref().unwrap().is_poisoned());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A-002: a CRDT admission refusal at recovery capacity must NOT leave a
+    /// durable mesh mutation behind — otherwise boot replay resurrects a block
+    /// the live path rejected. The mutation must be refused BEFORE the WAL
+    /// append, with no state or cursor change.
+    #[cfg(feature = "mesh")]
+    #[tokio::test]
+    async fn mesh_capacity_rejection_is_not_journaled() {
+        use ramshield_mesh::aworset::{ClusterBlockDelta, ClusterDot};
+
+        let dir = std::env::temp_dir().join(format!("rs_enf_cap_reject_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal = Arc::new(
+            Wal::open(
+                dir.to_str().unwrap(),
+                false,
+                ramshield_types::Durability::Fsync,
+                1 << 20,
+                1 << 24,
+            )
+            .unwrap(),
+        );
+        // MAX_RECOVERY_ENTRIES is fixed at 65_536 (mesh transport). Fill the CRDT
+        // to the cap with distinct dots, one per IP, without touching the WAL.
+        let mesh = Arc::new(ramshield_mesh::aworset::AworsetBlocklist::new(7));
+        for n in 0..65_536u32 {
+            let ip: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(
+                10,
+                (n >> 16) as u8,
+                (n >> 8) as u8,
+                n as u8,
+            ));
+            assert!(mesh.merge_delta(&ClusterBlockDelta {
+                ip,
+                dot: ClusterDot {
+                    node_id: 11,
+                    incarnation: uuid::Uuid::from_u128(0xC0FFEE),
+                    counter: 1,
+                },
+                created_at_ms: 0,
+                expires_at_ms: u64::MAX,
+                tier: 2,
+                attestation: None,
+            }));
+        }
+        let mut s = svc(Box::new(RecordingApplier::new()))
+            .with_wal(Arc::clone(&wal))
+            .with_mesh_blocklist(Arc::clone(&mesh));
+
+        let target: IpAddr = "10.200.0.1".parse().unwrap();
+        let result = s.enforce(block_cmd(target, 60)).await;
+        assert!(
+            result.is_err(),
+            "admission refusal must be an error before durability, got {result:?}"
+        );
+        assert!(
+            !mesh.is_blocked(&target, 0),
+            "rejected block must not enter CRDT"
+        );
+        assert_eq!(
+            wal.durable_lsn(),
+            0,
+            "rejected mutation must not be journaled"
+        );
+        let replayed = wal.replay().unwrap();
+        assert!(
+            replayed
+                .iter()
+                .all(|e| !matches!(e, WalEntry::MeshMutation { .. })),
+            "no mesh mutation may survive to recovery for a live-rejected operation"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

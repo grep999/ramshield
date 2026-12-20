@@ -174,25 +174,32 @@ fn restore_mesh_crdt_from_wal(
                 incarnation,
                 counter: origin_counter,
             };
-            match action {
-                MeshMutationAction::Block => {
-                    mesh.merge_delta(&ClusterBlockDelta {
-                        ip,
-                        dot,
-                        created_at_ms,
-                        expires_at_ms: expires_at_ms.unwrap_or(u64::MAX),
-                        tier,
-                        attestation: signature,
-                    });
-                }
-                MeshMutationAction::Unblock => {
-                    mesh.merge_unblock_delta(&ClusterUnblockDelta {
-                        ip,
-                        dot,
-                        removed_by,
-                        attestation: signature,
-                    });
-                }
+            // A-002: a durable record the CRDT refuses must NOT be silently
+            // dropped (Store replay would keep it) nor silenced. Live
+            // enforcement reserves capacity before journaling, so a rejection
+            // here means a pre-fix/inconsistent WAL: fail startup visibly.
+            let merged = match action {
+                MeshMutationAction::Block => mesh.merge_delta(&ClusterBlockDelta {
+                    ip,
+                    dot,
+                    created_at_ms,
+                    expires_at_ms: expires_at_ms.unwrap_or(u64::MAX),
+                    tier,
+                    attestation: signature,
+                }),
+                MeshMutationAction::Unblock => mesh.merge_unblock_delta(&ClusterUnblockDelta {
+                    ip,
+                    dot,
+                    removed_by,
+                    attestation: signature,
+                }),
+            };
+            if !merged {
+                return Err(std::io::Error::other(format!(
+                    "A-002: mesh WAL record for {ip} at counter {} was refused by the CRDT \
+                     (recovery capacity); refusing to start with durable/CRDT divergence",
+                    dot.counter
+                )));
             }
             restored += 1;
         }
@@ -1280,6 +1287,82 @@ mod recovery_boundary_tests {
             "replayed blocks must not resurrect"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A-002 restart lane: a durable mesh mutation the CRDT refuses must make
+    /// boot recovery FAIL LOUDLY, never start with Store/CRDT divergence.
+    #[cfg(feature = "mesh")]
+    #[test]
+    fn mesh_restore_fails_closed_when_crdt_refuses_a_durable_record() {
+        use super::restore_mesh_crdt_from_wal;
+        use ramshield_mesh::aworset::{AworsetBlocklist, ClusterBlockDelta, ClusterDot};
+        use ramshield_storage::wal::{MeshMutationAction, Wal, WalEntry};
+        use std::net::IpAddr;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("rs_boot_{}_a002", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let wal = Arc::new(
+            Wal::open(
+                dir.to_str().expect("dir"),
+                false,
+                ramshield_types::Durability::None,
+                64 * 1024 * 1024,
+                0,
+            )
+            .expect("wal"),
+        );
+        let target: IpAddr = "10.201.0.1".parse().unwrap();
+        wal.append(&WalEntry::MeshMutation {
+            schema_version: 1,
+            origin_node_id: 9,
+            origin_incarnation: "00000000-0000-0000-0000-000000000009".into(),
+            origin_counter: 1,
+            ip: target.to_string(),
+            action: MeshMutationAction::Block,
+            created_at_ms: 0,
+            expires_at_ms: None,
+            tier: 2,
+            removed_by: 0,
+            signature: None,
+            ts_ns: 1,
+        })
+        .expect("append");
+        wal.flush().expect("flush");
+
+        // Healthy state: recovery applies it.
+        let ok = Arc::new(AworsetBlocklist::new(1));
+        restore_mesh_crdt_from_wal(&ok, &wal, 0).expect("healthy restore");
+        assert!(ok.is_blocked(&target, 0));
+
+        // Capacity-refusing state: the durable record cannot be applied, so
+        // restore must error instead of continuing with divergence.
+        let full = Arc::new(AworsetBlocklist::new(1));
+        for n in 0..65_536u32 {
+            let ip: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(
+                10,
+                (n >> 16) as u8,
+                (n >> 8) as u8,
+                n as u8,
+            ));
+            full.merge_delta(&ClusterBlockDelta {
+                ip,
+                dot: ClusterDot {
+                    node_id: 3,
+                    incarnation: uuid::Uuid::from_u128(0xFEED),
+                    counter: 1,
+                },
+                created_at_ms: 0,
+                expires_at_ms: u64::MAX,
+                tier: 2,
+                attestation: None,
+            });
+        }
+        let err = restore_mesh_crdt_from_wal(&full, &wal, 0)
+            .expect_err("refused durable record must fail restore");
+        assert!(err.to_string().contains("A-002"), "got {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
