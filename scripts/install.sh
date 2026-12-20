@@ -34,7 +34,7 @@ done
 [[ $EUID -eq 0 ]] || die 'run as root'
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'VERSION=x.y.z is required; latest/unpinned installs are forbidden'
 for c in curl tar sha256sum install systemctl useradd getent groupadd usermod od tr sed; do need "$c"; done
-need "$COSIGN_BIN"
+command -v "$COSIGN_BIN" >/dev/null 2>&1 || die "missing command: $COSIGN_BIN — install cosign (https://docs.sigstore.dev/cosign/installation/) or set COSIGN_BIN"
 case "$(uname -m)" in
   x86_64|amd64) TARGET=x86_64-unknown-linux-gnu;;
   aarch64|arm64) TARGET=aarch64-unknown-linux-gnu;;
