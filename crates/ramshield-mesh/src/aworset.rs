@@ -3008,7 +3008,8 @@ mod gc_lsn_tests {
         use crate::attest;
         let ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 77));
         let inc = uuid::Uuid::from_u128(0x7777);
-        let sk2 = ed25519_dalek::SigningKey::from_bytes(&[22u8; 32]);
+        let sk2 = ed25519_dalek::SigningKey::from_bytes(&[22u8; 32]); // node 2
+        let sk1 = ed25519_dalek::SigningKey::from_bytes(&[21u8; 32]); // node 1
         let mut block = ClusterBlockDelta {
             ip,
             dot: ClusterDot {
@@ -3028,7 +3029,21 @@ mod gc_lsn_tests {
             removed_by: 1,
             attestation: None,
         };
-        unblock.attestation = Some(attest::sign_unblock(&sk2, 1, &unblock));
+        // The REMOVER is node 1: sign with node 1's key, not the removed
+        // dot's author key. Verify the fixture before using it — a bad proof
+        // here would make this test pass on invalid provenance.
+        unblock.attestation = Some(attest::sign_unblock(&sk1, 1, &unblock));
+        assert!(attest::verify_block(
+            &sk2.verifying_key(),
+            &block,
+            block.attestation.as_deref().expect("block proof"),
+        ));
+        assert!(attest::verify_unblock(
+            &sk1.verifying_key(),
+            1,
+            &unblock,
+            unblock.attestation.as_deref().expect("removal proof"),
+        ));
         let reblock = ClusterBlockDelta {
             ip,
             dot: ClusterDot {

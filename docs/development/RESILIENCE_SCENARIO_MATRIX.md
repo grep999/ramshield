@@ -19,9 +19,28 @@ named; `NOT RUN` = no executable proof here (host/privilege/API gap). No
 | F-INT-08 | Storage disk full during mesh mutation → no false durable ACK | NOT RUN | RAMWAL corruption/torn-tail tests (WS5) prove fail-closed on malformed bytes; disk-full injection hook absent. |
 | F-INT-09 | IPC client disconnects during enforcement → unambiguous outcome | PARTIAL | Admission serialized by enforcement actor (`enforce(&mut self)`, single `run()`); WAL durable-before-ACK contract covered by F-013 tests. No socket-level disconnect test. |
 | F-INT-10 | High-cardinality flood during profile update → bounded memory, no poisoned calibration | PASS | `crates/ramshield-detection/src/tests/mod.rs::saturated_cardinality_cap_does_not_inflate_counts_or_calibration` + `incomplete_window_not_folded_into_adaptive_baseline` (WS6). |
-| F-INT-11 | Concurrent block/unblock → deterministic final state | PASS | `crates/ramshield-mesh/src/aworset.rs::block_unblock_interleavings_converge_to_same_state` (WS7). In-process admission race impossible (single actor). |
+| F-INT-11 | Concurrent block/unblock → deterministic final state | PASS (state convergence only) | `crates/ramshield-mesh/src/aworset.rs::block_unblock_interleavings_converge_to_same_state` — deterministic delivery-order coverage, signed fixtures verified (node 1 removal keyed to node 1). Not a concurrent admission stress test: admission serialization is structural (`enforce(&mut self)`, single `run()` actor). |
 | F-INT-12 | Partition + retention + peer restart → sufficient history for recovery | PARTIAL | `crates/ramshield-mesh/tests/mesh_acceptance.rs::dropped_frame_converges_after_resend_over_real_tcp`, `concurrent_mutation_while_paginating_snapshot_converges`, fault-injection restart/duplicate tests. Combined partition+retention+restart schedule NOT RUN. |
 
 Upgrading PARTIAL/NOT RUN requires either host fault injection (BGP, kernel map,
 disk-full, process kill) or a concrete API hook; do not mark them PASS from
 static reading.
+
+## Remaining gaps (combined with independent review of bbc98065)
+
+Bookkeeping model: *workflow complete* (documentation/audit activity finished),
+*disposition complete* (every item has explicit PASS/PARTIAL/NOT RUN), and
+*technical acceptance complete* are distinct. As of `f52a6432` all items are
+workflow complete; technical acceptance remains partial.
+
+| Gap | Where | Upgrade condition |
+|---|---|---|
+| WS3 process-kill mid-transfer durability; dual-direction recovery; retention-crossing-checkpoint | mesh recovery | process-level kill harness or persisted frame-accounting hook |
+| WS4 kernel matrix: map insert failure, map wipe, iface detach/reattach, restart occupancy, kernel/user counter divergence | xdp.rs | privileged host / netns test (CI xdp_netns_gate only smoke) |
+| WS5 crash during rotation / checkpoint replacement / real ENOSPC / process kill at each boundary | ramwal | existing `fail_next_*` hooks cover some; process-kill harness for the rest |
+| WS6 profile byte codec (serialize → truncate → reject → restore) | detection | API decision: add codec or document re-derivation as the only persistence |
+| WS7 concurrent admission stress (multi-process) | enforcement | host harness; structural single-actor argument stands in-process |
+| WS8 live BGP reconnect/withdrawal wire test | engine/bgp | fake BGP peer host (scripts/fake_bgp_peer.py) |
+| WS9 F-INT-03 queue-full detection accounting; F-INT-04 reload-during-enforce race; F-INT-08 disk-full during mesh mutation; F-INT-09 IPC disconnect; F-012 partition+retention+restart combined schedule | cross-module | host fault injection or API hooks; do not promote from static reading |
+| F023-06 dynamic membership_epoch | mesh wire format | owner-approved protocol bump |
+| WS2 key rotation in place without new incarnation | mesh | rejects old ops fail-closed; acceptable while mesh disabled in prod |
