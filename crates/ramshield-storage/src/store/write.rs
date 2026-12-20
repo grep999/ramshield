@@ -13,6 +13,20 @@ impl Store {
         ram_limit_bytes: usize,
     ) -> Result<()> {
         let expires_at = ttl_secs.map(|s| Instant::now() + Duration::from_secs(s));
+        self.insert_entry_exact(key, value, expires_at, ram_limit_bytes)
+    }
+
+    /// A-001: insert with an ABSOLUTE expiry. `insert` computes
+    /// `now + ttl_secs` and delegates here; rollback of a replaced record
+    /// uses this directly so the original expiry is restored without losing
+    /// up to a second to rounding.
+    pub fn insert_entry_exact(
+        &self,
+        key: IpAddr,
+        value: Value,
+        expires_at: Option<Instant>,
+        ram_limit_bytes: usize,
+    ) -> Result<()> {
         let new_has_ttl = expires_at.is_some();
         let new_entry = Entry { value, expires_at };
         let new_blocked = new_entry.value.is_blocked();

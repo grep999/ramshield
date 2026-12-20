@@ -13,12 +13,14 @@ use ramshield_storage::{
 };
 use ramshield_types::{BlockReason, IpNetwork, Result, RsError};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::IpAddr;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::time::Instant;
 
 /// Per-IP block state carried in a checkpoint.
 #[derive(Debug, Serialize, Deserialize)]
@@ -270,6 +272,34 @@ fn classify(expires_at_ns: Option<u64>, now_ns: u64) -> ExpiryVerdict {
 /// must re-arm (`restore_expirations` / `restore_cidr_blocks`), plus the
 /// snapshot LSN for the WAL tail replay. Expired snapshot entries are
 /// dropped here (they must not resurrect as live blocks).
+/// A-001: undo only what a failed restore changed. Newly created IPs are
+/// removed; IPs this restore REPLACED are put back exactly (same value and
+/// same absolute expiry). CIDRs come from the ownership-scoped Reserved list.
+/// Boot calls restore before any worker threads start, so nothing concurrent
+/// can observe or race this intermediate state.
+fn rollback_owned(
+    store: &Store,
+    owned_ips: &[IpAddr],
+    prior_ips: &HashMap<IpAddr, Option<(Value, Option<Instant>)>>,
+    owned_cidrs: &[IpNetwork],
+    ram_lim: usize,
+) {
+    for ip in owned_ips.iter().rev() {
+        // Free the snapshot slot first: the original record fit the RAM
+        // budget at baseline, so restoring it after removing its replacement
+        // cannot exceed the limit.
+        store.remove(ip);
+        if let Some((value, expires_at)) = prior_ips.get(ip).and_then(|p| p.as_ref())
+            && let Err(e) = store.insert_entry_exact(*ip, value.clone(), *expires_at, ram_lim)
+        {
+            tracing::error!(ip = %ip, error = %e, "rollback failed to restore replaced record");
+        }
+    }
+    for net in owned_cidrs {
+        store.remove_active_cidr(net);
+    }
+}
+
 pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Result<SnapshotRestore> {
     let now_ns = now_unix_ns();
     let ram_lim = store
@@ -300,24 +330,29 @@ pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Result
     let mut ip_expirations = Vec::new();
     let mut cidr_expirations = Vec::new();
     let mut cidr_states = Vec::new();
-    // A-001 (reopen): rollback removes ONLY entries this restore created.
-    // Pre-existing IP records are skipped (never clobbered, never removed),
-    // and CIDR ownership comes from CidrReservation::Reserved.
+    // A-001 (reopen): ownership-scoped rollback. owned_ips = keys this
+    // restore created or replaced (prior_ips holds the exact pre-restore
+    // entry to put back, None = key did not exist). owned_cidrs = only
+    // CidrReservation::Reserved entries. Duplicate snapshot keys: first
+    // occurrence wins for seeds and ownership.
     let mut owned_ips: Vec<IpAddr> = Vec::new();
+    let mut prior_ips: HashMap<IpAddr, Option<(Value, Option<Instant>)>> = HashMap::new();
+    let mut seen_ips: HashSet<IpAddr> = HashSet::new();
     let mut owned_cidrs: Vec<IpNetwork> = Vec::new();
+    let mut seen_cidrs: HashSet<IpNetwork> = HashSet::new();
     for snap_ip in snap.blocked_ips.iter() {
         let verdict = classify(snap_ip.expires_at_ns, now_ns);
         if let ExpiryVerdict::Expired = verdict {
             // Dead before recovery — drop entirely (never restore, never seed).
             continue;
         }
-        // A-001: a key already present is NOT owned by this restore. Keep
-        // the existing record untouched (and out of every rollback list).
-        // Fresh boot restores into an empty Store, so this only triggers for
-        // externally supplied/older state that must not be clobbered.
-        if store.get(&snap_ip.ip).is_some() {
+        // Duplicate snapshot keys: deterministic — first occurrence wins.
+        if !seen_ips.insert(snap_ip.ip) {
             continue;
         }
+        // Capture the exact pre-restore entry (None = new key) before this
+        // restore replaces it, so rollback can put it back unchanged.
+        prior_ips.insert(snap_ip.ip, store.capture_live_entry(&snap_ip.ip));
         snapshot_blocked_ips.push(snap_ip.ip);
         ip_states.push((
             snap_ip.ip,
@@ -369,16 +404,10 @@ pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Result
                 _ => None,
             };
             // RS-AUD-002/A-001: a mid-restore capacity failure must not leave
-            // partially restored snapshot records behind — boot falls back to
-            // full replay with NO seed. Roll back ONLY entries this restore
-            // created (owned_ips); pre-existing state is never touched.
+            // partial state behind — boot falls back to full replay with NO
+            // seed. undo ONLY entries this restore created/replaced.
             if let Err(e) = store.insert(snap_ip.ip, Value::IpRecord(rec), ttl_secs, ram_lim) {
-                for ip in &owned_ips {
-                    store.remove(ip);
-                }
-                for net in &owned_cidrs {
-                    store.remove_active_cidr(net);
-                }
+                rollback_owned(store, &owned_ips, &prior_ips, &owned_cidrs, ram_lim);
                 return Err(e);
             }
             owned_ips.push(snap_ip.ip);
@@ -397,19 +426,21 @@ pub fn restore_from_snapshot(store: &Store, snap: &CheckpointSnapshot) -> Result
         // silently. The bound above makes a false return unreachable for a
         // well-formed snapshot; if it still fires, refuse restore so boot does
         // not continue with an incomplete authoritative CIDR set.
-        // A-001 (reopen): ownership comes from the reservation outcome.
-        // AlreadyActive CIDRs existed before this restore and MUST NOT be
-        // removed by rollback; only Reserved entries belong to us.
+        // A-001: ownership comes from the reservation outcome. AlreadyActive
+        // CIDRs precede this restore and MUST NOT be removed by rollback.
         match store.reserve_active_cidr(c.network) {
-            crate::storage::CidrReservation::Reserved => owned_cidrs.push(c.network),
-            crate::storage::CidrReservation::AlreadyActive => {}
+            crate::storage::CidrReservation::Reserved => {
+                owned_cidrs.push(c.network);
+                seen_cidrs.insert(c.network);
+            }
+            crate::storage::CidrReservation::AlreadyActive => {
+                // Duplicate snapshot entry already handled this restore.
+                if !seen_cidrs.insert(c.network) {
+                    continue;
+                }
+            }
             crate::storage::CidrReservation::Full => {
-                for ip in &owned_ips {
-                    store.remove(ip);
-                }
-                for net in &owned_cidrs {
-                    store.remove_active_cidr(net);
-                }
+                rollback_owned(store, &owned_ips, &prior_ips, &owned_cidrs, ram_lim);
                 return Err(RsError::InvalidState(format!(
                     "CIDR admission failed during restore at {}, exceeds MAX_ACTIVE_CIDRS ({})",
                     c.network,
@@ -1046,10 +1077,15 @@ mod prune_tests {
             .insert(
                 existing_ip,
                 Value::IpRecord(baseline_rec.clone()),
-                None,
+                Some(60),
                 64 * 1024 * 1024,
             )
             .unwrap();
+        let (_, baseline_expiry) = store.capture_live_entry(&existing_ip).unwrap();
+        assert!(
+            baseline_expiry.is_some(),
+            "baseline record should carry a TTL"
+        );
 
         // Pre-existing CIDR that the snapshot will ALSO carry (AlreadyActive).
         let existing_cidr =
@@ -1143,10 +1179,17 @@ mod prune_tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             baseline_cidrs
         );
+        // Replaced IP is restored EXACTLY: same value AND same absolute expiry.
+        let (_, restored_expiry) = store.capture_live_entry(&existing_ip).unwrap();
+        assert_eq!(
+            restored_expiry, baseline_expiry,
+            "TTL expiry must be restored exactly"
+        );
         // Full accounting equal to baseline.
-        assert_eq!(store.get_stats().ips_tracked, baseline_stats.ips_tracked);
-        assert_eq!(store.get_stats().blocked, baseline_stats.blocked);
-        assert_eq!(store.get_stats().ram_bytes, baseline_stats.ram_bytes);
+        let after_stats = store.get_stats();
+        assert_eq!(after_stats.ips_tracked, baseline_stats.ips_tracked);
+        assert_eq!(after_stats.blocked, baseline_stats.blocked);
+        assert_eq!(after_stats.ram_bytes, baseline_stats.ram_bytes);
         assert_eq!(
             store
                 .active_cidrs_len
@@ -1226,7 +1269,23 @@ mod prune_tests {
         let store = Store::new(8);
         store.set_ram_limit_mb_for_testing(1);
         let room = 1024 * 1024usize;
-        let prefill = room / entry_size - 1;
+        // One pre-existing record that the snapshot REPLACES (same entry
+        // size, so the replacement itself costs zero net RAM).
+        let replaced_ip: IpAddr = "203.0.115.9".parse().unwrap();
+        let mut base_rec = blocked_record(replaced_ip, "manual", 1);
+        base_rec.request_count = 7;
+        base_rec.bytes_in = 33;
+        store
+            .insert(
+                replaced_ip,
+                Value::IpRecord(base_rec),
+                Some(60),
+                1024 * 1024,
+            )
+            .expect("baseline record");
+        let (_, baseline_expiry) = store.capture_live_entry(&replaced_ip).unwrap();
+        // Leave room for exactly ONE more fresh snapshot entry.
+        let prefill = room / entry_size - 2;
         for n in 0..prefill {
             // Distinct keys: vary the third octet across /8 blocks.
             let ip: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(
@@ -1254,6 +1313,12 @@ mod prune_tests {
             ts_ns: 1,
             blocked_ips: vec![
                 IpBlockSnapshot {
+                    ip: replaced_ip,
+                    reason: "manual".into(),
+                    since_ns: 9,
+                    expires_at_ns: None,
+                },
+                IpBlockSnapshot {
                     ip: "203.0.114.1".parse().unwrap(),
                     reason: "manual".into(),
                     since_ns: 5,
@@ -1279,10 +1344,24 @@ mod prune_tests {
             "{err}"
         );
 
-        // Both snapshot IPs gone (first was owned and rolled back), and the
-        // accounting is byte-identical to the baseline.
+        // Fresh IP that fit before the failure is rolled back; the failing
+        // one was never inserted; the REPLACED pre-existing record is put
+        // back exactly (value + absolute expiry), and accounting is
+        // byte-identical to the baseline.
         assert!(store.get(&"203.0.114.1".parse().unwrap()).is_none());
         assert!(store.get(&"203.0.114.2".parse().unwrap()).is_none());
+        match store.get(&replaced_ip) {
+            Some(Value::IpRecord(rec)) => {
+                assert_eq!(rec.request_count, 7, "replaced record clobbered");
+                assert_eq!(rec.bytes_in, 33);
+            }
+            other => panic!("replaced baseline record missing: {other:?}"),
+        }
+        let (_, restored_expiry) = store.capture_live_entry(&replaced_ip).unwrap();
+        assert_eq!(
+            restored_expiry, baseline_expiry,
+            "TTL expiry must be restored exactly"
+        );
         let after = store.get_stats();
         assert_eq!(after.ips_tracked, baseline.ips_tracked);
         assert_eq!(after.blocked, baseline.blocked);
@@ -1292,6 +1371,131 @@ mod prune_tests {
                 .active_cidrs_len
                 .load(std::sync::atomic::Ordering::Relaxed),
             baseline_cidrs
+        );
+    }
+
+    /// A-001 (reopen): duplicate snapshot keys are handled deterministically —
+    /// first occurrence wins; a later failure rolls back each key exactly once.
+    #[test]
+    fn duplicate_snapshot_keys_restore_and_roll_back_deterministically() {
+        let store = Store::new(8);
+        store.set_ram_limit_mb_for_testing(64);
+        let live_ip: IpAddr = "198.51.100.250".parse().unwrap();
+        let cidr_a = IpNetwork::new(IpAddr::V4(std::net::Ipv4Addr::new(10, 93, 0, 0)), 24).unwrap();
+        // Success path: duplicates collapse to one record and one CIDR.
+        let snap = CheckpointSnapshot {
+            lsn: 1,
+            ts_ns: 1,
+            blocked_ips: vec![
+                IpBlockSnapshot {
+                    ip: live_ip,
+                    reason: "manual".into(),
+                    since_ns: 5,
+                    expires_at_ns: None,
+                },
+                IpBlockSnapshot {
+                    ip: live_ip,
+                    reason: "scan".into(),
+                    since_ns: 6,
+                    expires_at_ns: None,
+                },
+            ],
+            active_cidrs: vec![
+                CidrSnapshot {
+                    network: cidr_a,
+                    expires_at_ns: None,
+                },
+                CidrSnapshot {
+                    network: cidr_a,
+                    expires_at_ns: None,
+                },
+            ],
+            #[cfg(feature = "mesh")]
+            mesh_state: None,
+        };
+        let restored = restore_from_snapshot(&store, &snap).expect("duplicate snapshot restores");
+        assert_eq!(restored.snapshot_blocked_ips, vec![live_ip]);
+        assert_eq!(restored.cidr_states.len(), 1);
+        assert_eq!(store.get_stats().ips_tracked, 1);
+        assert_eq!(
+            store
+                .active_cidrs_len
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        // Rollback path with duplicates: fill to the ceiling leaving one slot,
+        // snapshot repeats an existing CIDR and repeats a new CIDR whose second
+        // occurrence is refused.
+        let store2 = Store::new(8);
+        store2.set_ram_limit_mb_for_testing(64);
+        let existing_cidr =
+            IpNetwork::new(IpAddr::V4(std::net::Ipv4Addr::new(10, 94, 0, 0)), 24).unwrap();
+        assert!(store2.insert_active_cidr(existing_cidr));
+        for n in 0..(Store::MAX_ACTIVE_CIDRS - 1) {
+            let a = 0x0ae0_0000_u32.wrapping_add(n as u32);
+            let net = IpNetwork::new(IpAddr::V4(std::net::Ipv4Addr::from(a)), 32).unwrap();
+            assert!(store2.insert_active_cidr(net));
+        }
+        let baseline = store2.get_stats();
+        let new_cidr =
+            IpNetwork::new(IpAddr::V4(std::net::Ipv4Addr::new(10, 95, 0, 0)), 24).unwrap();
+        let snap2 = CheckpointSnapshot {
+            lsn: 1,
+            ts_ns: 1,
+            blocked_ips: vec![
+                IpBlockSnapshot {
+                    ip: "203.0.116.1".parse().unwrap(),
+                    reason: "manual".into(),
+                    since_ns: 5,
+                    expires_at_ns: None,
+                },
+                IpBlockSnapshot {
+                    ip: "203.0.116.1".parse().unwrap(),
+                    reason: "scan".into(),
+                    since_ns: 6,
+                    expires_at_ns: None,
+                },
+            ],
+            active_cidrs: vec![
+                CidrSnapshot {
+                    network: existing_cidr,
+                    expires_at_ns: None,
+                },
+                CidrSnapshot {
+                    network: new_cidr,
+                    expires_at_ns: None,
+                },
+                CidrSnapshot {
+                    network: new_cidr,
+                    expires_at_ns: None,
+                },
+            ],
+            #[cfg(feature = "mesh")]
+            mesh_state: None,
+        };
+        assert!(restore_from_snapshot(&store2, &snap2).is_err());
+        assert!(
+            store2.active_cidrs.contains_key(&existing_cidr),
+            "pre-existing CIDR removed"
+        );
+        assert!(
+            !store2.active_cidrs.contains_key(&new_cidr),
+            "new CIDR survived rollback"
+        );
+        assert!(
+            store2.get(&"203.0.116.1".parse().unwrap()).is_none(),
+            "fresh IP survived rollback"
+        );
+        let after = store2.get_stats();
+        assert_eq!(after.ips_tracked, baseline.ips_tracked);
+        assert_eq!(after.blocked, baseline.blocked);
+        assert_eq!(after.ram_bytes, baseline.ram_bytes);
+        assert_eq!(
+            store2
+                .active_cidrs_len
+                .load(std::sync::atomic::Ordering::Relaxed),
+            Store::MAX_ACTIVE_CIDRS
         );
     }
 }

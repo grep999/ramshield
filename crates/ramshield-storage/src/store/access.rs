@@ -9,6 +9,18 @@ impl Store {
         Some(entry.value.clone())
     }
 
+    /// A-001: capture the live raw entry (value + absolute expiry) so a
+    /// failed snapshot restore can put a replaced record back EXACTLY.
+    /// Expired entries read as absent (get() semantics): replacing a dead
+    /// entry is not a clobber.
+    pub fn capture_live_entry(&self, key: &IpAddr) -> Option<(Value, Option<Instant>)> {
+        let entry = self.inner.get(key)?;
+        if entry.is_expired() {
+            return None;
+        }
+        Some((entry.value.clone(), entry.expires_at))
+    }
+
     /// Is this IP blocked by an active CIDR rule?
     ///
     /// The CIDR decision is the block; member hosts are views of it. A member
