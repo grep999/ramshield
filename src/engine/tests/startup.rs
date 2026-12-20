@@ -197,3 +197,46 @@ fn active_blocks_emit_canonical_reason_tokens() {
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].reason, "high_rps");
 }
+
+/// F-INT-04: a config reload while enforcement keeps running exposes ONE
+/// coherent policy snapshot per load — never a torn mix of old and new fields.
+/// ArcSwap load returns a whole Arc; writer alternates two paired configs.
+#[test]
+fn config_reload_is_a_single_coherent_snapshot() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut a = Config::default();
+    a.ipc.batch_max = 111;
+    a.detection.batch_max_events = 1_111;
+    let mut b = Config::default();
+    b.ipc.batch_max = 222;
+    b.detection.batch_max_events = 2_222;
+    let a_template = a.clone();
+    let handle = Arc::new(a.into_handle());
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let handle = Arc::clone(&handle);
+        let stop = Arc::clone(&stop);
+        let a = a_template.clone();
+        let b = b.clone();
+        std::thread::spawn(move || {
+            let mut flip = false;
+            while !stop.load(Ordering::Acquire) {
+                handle.store(Arc::new(if flip { b.clone() } else { a.clone() }));
+                flip = !flip;
+            }
+        })
+    };
+    let mut saw_a = false;
+    let mut saw_b = false;
+    for _ in 0..100_000 {
+        let cfg = handle.load();
+        match (cfg.ipc.batch_max, cfg.detection.batch_max_events) {
+            (111, 1_111) => saw_a = true,
+            (222, 2_222) => saw_b = true,
+            other => panic!("torn config snapshot observed: {other:?}"),
+        }
+    }
+    stop.store(true, Ordering::Release);
+    writer.join().expect("writer");
+    assert!(saw_a && saw_b, "both policy versions must be observable");
+}

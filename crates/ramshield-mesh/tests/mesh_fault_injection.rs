@@ -54,6 +54,9 @@ struct ChildConfig {
     sender: SocketAddr,
     snapshot: PathBuf,
     slow_lsn: u64,
+    /// F-INT-05 / Q-004: delay the recovery Sync ACK after the fsynced
+    /// snapshot is published, opening a deterministic kill window mid-transfer.
+    slow_sync: bool,
     /// Marker the child writes once its listener is bound. The parent holds the
     /// same socket, so a connect-probe would succeed before the child is ready;
     /// the marker is the only honest readiness signal.
@@ -70,6 +73,7 @@ impl ChildConfig {
                 .ok()?
                 .parse()
                 .ok()?,
+            slow_sync: env::var("RAMSHIELD_MESH_FAULT_SLOW_SYNC").is_ok_and(|v| v == "1"),
             ready: PathBuf::from(env::var("RAMSHIELD_MESH_FAULT_READY").ok()?),
         })
     }
@@ -122,6 +126,10 @@ fn spawn_child(config: &ChildConfig, listener: &std::net::TcpListener) -> Child 
         .env("RAMSHIELD_MESH_FAULT_SENDER", config.sender.to_string())
         .env("RAMSHIELD_MESH_FAULT_SNAPSHOT", &config.snapshot)
         .env("RAMSHIELD_MESH_FAULT_SLOW_LSN", config.slow_lsn.to_string())
+        .env(
+            "RAMSHIELD_MESH_FAULT_SLOW_SYNC",
+            if config.slow_sync { "1" } else { "0" },
+        )
         .env("RAMSHIELD_MESH_FAULT_READY", &config.ready)
         .spawn()
         .expect("spawn mesh fault child")
@@ -277,6 +285,7 @@ async fn run_child(config: ChildConfig) -> ! {
         for frame in handle.drain_with_ack().await {
             let mut end_lsn = None;
             let mut changed = false;
+            let mut delay_sync_ack = false;
             match &frame.message {
                 MeshMessage::WalBatch {
                     end_lsn: lsn,
@@ -297,6 +306,7 @@ async fn run_child(config: ChildConfig) -> ! {
                         state.merge_unblock_delta(delta);
                     }
                     changed = true;
+                    delay_sync_ack = config.slow_sync;
                 }
                 _ => {}
             }
@@ -306,6 +316,10 @@ async fn run_child(config: ChildConfig) -> ! {
             }
             if changed {
                 persist_snapshot(&config.snapshot, &state);
+            }
+            if delay_sync_ack {
+                // F-INT-05 / Q-004 kill window: snapshot is durable, ACK not sent.
+                sleep(Duration::from_secs(1)).await;
             }
             // WAL batches report their actual durable end LSN. Snapshot and
             // recovery frames are acknowledged only after the fsynced snapshot
@@ -357,6 +371,7 @@ async fn crash_before_ack_restarts_and_converges_without_cursor_regression() {
         sender: sender_address,
         snapshot: snapshot_path.clone(),
         slow_lsn: SLOW_LSN,
+        slow_sync: false,
         ready: ready_path,
     };
 
@@ -468,6 +483,7 @@ async fn recovery_gap_requires_receiver_proof_before_cursor_release() {
         sender: sender_address,
         snapshot: snapshot_path.clone(),
         slow_lsn: 0,
+        slow_sync: false,
         ready: ready_path,
     };
 
@@ -513,6 +529,110 @@ async fn recovery_gap_requires_receiver_proof_before_cursor_release() {
     let _ = fs::remove_file(snapshot_path.with_extension("tmp"));
 }
 
+/// F-INT-05 / Q-004: kill the receiver process AFTER the recovery snapshot is
+/// durable but BEFORE its ACK is sent. The sender must not release the recovery
+/// cursor gate; after the receiver restarts from the durable snapshot, a
+/// repeated full-sync completes, the proof binds the requested boundary, and
+/// only then does the cursor gate release.
+#[tokio::test]
+async fn process_kill_during_recovery_sync_resumes_after_restart() {
+    if ChildConfig::from_env().is_some() {
+        return;
+    }
+    let receiver_listener = reserve_listener();
+    let receiver_address = receiver_listener
+        .local_addr()
+        .expect("receiver listener address");
+    let snapshot_path = temp_snapshot_path();
+    let ready_path = snapshot_path.with_extension("ready");
+    let _ = fs::remove_file(&snapshot_path);
+    let _ = fs::remove_file(&ready_path);
+
+    let sender_state = Arc::new(AworsetBlocklist::new(1));
+    let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 190));
+    sender_state.merge_delta(&ClusterBlockDelta {
+        ip,
+        dot: ClusterDot {
+            node_id: 1,
+            incarnation: Uuid::new_v4(),
+            counter: 1,
+        },
+        created_at_ms: now_ms(),
+        expires_at_ms: u64::MAX,
+        tier: 2,
+        attestation: None,
+    });
+    let sender = MeshHandle::bind(
+        1,
+        sender_state.clone(),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        vec![MeshPeer::new(2, receiver_address, receiver_keys().1)],
+        sender_keys().0,
+    )
+    .await
+    .expect("sender mesh listener");
+    let sender_address = sender.local_addr();
+
+    let mut config = ChildConfig {
+        sender: sender_address,
+        snapshot: snapshot_path.clone(),
+        slow_lsn: 0,
+        slow_sync: false,
+        ready: ready_path.clone(),
+    };
+    config.slow_sync = true;
+    let mut child = spawn_child(&config, &receiver_listener);
+    wait_for_ready(&config.ready).await;
+
+    sender
+        .request_full_sync(receiver_address, 99, sender_state.export_snapshot())
+        .await;
+    // Durable snapshot exists, but the ACK is delayed: kill mid-transfer.
+    wait_for_snapshot(&snapshot_path, ip, true).await;
+    assert!(
+        sender.recovery_completion_pending(receiver_address).await,
+        "recovery proof must not exist before the ACK"
+    );
+    child.kill().expect("kill child mid-recovery-transfer");
+    child.wait().expect("reap killed child");
+
+    // Restart the receiver process on the same listener; it reloads the
+    // durable snapshot left by the killed process.
+    config.slow_sync = false;
+    let mut child2 = spawn_child(&config, &receiver_listener);
+    wait_for_ready(&config.ready).await;
+    sender
+        .request_full_sync(receiver_address, 100, sender_state.export_snapshot())
+        .await;
+    let (generation, boundary_lsn) = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(proof) = sender.completed_recovery(receiver_address).await {
+                break proof;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("restarted receiver recovery proof");
+    assert!(
+        boundary_lsn >= 99,
+        "restarted receiver proof must carry the recovery boundary: {boundary_lsn}"
+    );
+    wait_for_snapshot(&snapshot_path, ip, true).await;
+    sender
+        .acknowledge_recovery_cursor(receiver_address, generation, boundary_lsn)
+        .await;
+    assert!(
+        !sender.recovery_completion_pending(receiver_address).await,
+        "cursor gate releases only after the restarted receiver proves the boundary"
+    );
+    child2.kill().expect("kill restarted recovery child");
+    child2.wait().expect("reap restarted recovery child");
+    sender.shutdown();
+    let _ = fs::remove_file(&snapshot_path);
+    let _ = fs::remove_file(snapshot_path.with_extension("tmp"));
+}
+
 #[tokio::test]
 async fn duplicate_and_reordered_batches_converge_without_new_ack_lsn() {
     if ChildConfig::from_env().is_some() {
@@ -543,6 +663,7 @@ async fn duplicate_and_reordered_batches_converge_without_new_ack_lsn() {
         sender: sender_address,
         snapshot: snapshot_path.clone(),
         slow_lsn: 0,
+        slow_sync: false,
         ready: ready_path,
     };
 

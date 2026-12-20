@@ -1,6 +1,10 @@
 # Metric and Dataset Contract Inventory (audit §12)
 
-Status: **PARTIAL** — v1 repository-wide inventory; trace/consumer columns for many counters are not yet independently reviewed (audit §12.11).
+Scope: audit `ramshield_independent_audit_2026-12-20_xoxo.md` §12.
+
+Reconciled counts (verified against `lib.rs` + `prometheus.rs` emit sites at `audit/2026-12-20-followup`): **102** `AtomicU64` fields = **97 exported** + **5 internal/unexported**; **99** Prometheus metrics = **97 field-backed** + **2 derived** (`ramshield_uptime_seconds`, `ramshield_bloom_fp_ppm`); **15** structured datasets.
+
+Status: **PARTIAL** — export map VERIFIED (counts above agree with source); consumer traces for many rows remain open under `M-INV-01` (audit §12.11 independent review).
 
 Scope: audit `ramshield_independent_audit_2026-12-20_xoxo.md` §12.
 
@@ -99,8 +103,8 @@ Source: `crates/ramshield-metrics/src/lib.rs` (fields, `AtomicU64`); `crates/ram
 | MS-auth_verification_wait_ms | `auth_verification_wait_ms` | `ramshield_auth_verification_wait_ms` | gauge | Latest Argon2 verification wait duration in ms. | lib.rs:221 / prometheus.rs:268 | PARTIAL |
 | MS-csrf_blocked_total | `csrf_blocked_total` | `ramshield_csrf_blocked_total` | counter | Dashboard API requests blocked by the cross-origin CSRF guard. | lib.rs:223 / prometheus.rs:616 | PARTIAL |
 | MS-csrf_allowed_total | `csrf_allowed_total` | `ramshield_csrf_allowed_total` | counter | Dashboard API requests allowed through the CSRF guard. | lib.rs:225 / prometheus.rs:622 | PARTIAL |
-| MS-bloom_bits | `bloom_bits` | (not exported) | gauge/internal | Bloom advisory-cache observability (Patch A). The bloom is a revisit cache for *promoted* IPs, not a | lib.rs:233 | PARTIAL |
-| MS-bloom_inserts_epoch | `bloom_inserts_epoch` | (not exported) | gauge/internal |  | lib.rs:234 | PARTIAL |
+| MS-bloom_bits | `bloom_bits` | `ramshield_bloom_bits` | gauge | Bloom advisory-cache observability (Patch A). The bloom is a revisit cache for *promoted* IPs, not a | lib.rs:233 | PARTIAL |
+| MS-bloom_inserts_epoch | `bloom_inserts_epoch` | `ramshield_bloom_inserts_epoch` | gauge |  | lib.rs:234 | PARTIAL |
 | MS-bloom_clears_total | `bloom_clears_total` | `ramshield_bloom_clears_total` | counter | Bloom epoch clears (advisory cache resets). | lib.rs:235 / prometheus.rs:324 | PARTIAL |
 | MS-bloom_saturation_clears_total | `bloom_saturation_clears_total` | `ramshield_bloom_saturation_clears_total` | counter | Bloom saturation-driven clears (n≥m/20). | lib.rs:236 / prometheus.rs:330 | PARTIAL |
 | MS-reconcile_age_seconds | `reconcile_age_seconds` | `ramshield_xdp_reconcile_age_seconds` | gauge | Seconds since the last successful store→XDP reconciliation (grows when reconcile is failing). | lib.rs:238 / prometheus.rs:528 | PARTIAL |
@@ -155,7 +159,7 @@ Source: `crates/ramshield-metrics/src/lib.rs` (fields, `AtomicU64`); `crates/ram
 | A. Per-flow / per-service observations | partial | service = producer host_hash (`l7`); no full flow table; PARTIAL |
 | A. IPC-provided traffic events/counters | yes | `src/ipc/server/handlers.rs` single/batch events; PARTIAL |
 | A. Mesh-received state/peer observations | yes | aworset/recovery/transport; PARTIAL |
-| A. BGP route/peer/intelligence inputs | yes | bgp + bgp-intel crates; PARTIAL (live wire NOT RUN) |
+| A. BGP route/peer/intelligence inputs | yes | bgp + bgp-intel crates; live wire fake-peer reconnect test `engine/bgp.rs::live_peer_disconnect_reconnects_and_reannounces` (F-INT-07); PARTIAL for wider BGP-intel route efficacy |
 | A. Kernel map and shared-memory observations | yes | XDP maps + ramshield-cgnat shm; PARTIAL |
 | A. Configuration-derived thresholds/parameters | yes | `ramshield-config` validated config flows into detection/forecasting; PARTIAL |
 | A. External health/webhook/upstream integration signals | yes | upstream rx counter sampling + webhook POST; PARTIAL |
@@ -189,7 +193,8 @@ Source: `crates/ramshield-metrics/src/lib.rs` (fields, `AtomicU64`); `crates/ram
 
 ## 5. Known gaps / open items for independent review (§12.11 items 6-8)
 
-- **Unexported metrics fields** (in `Metrics` but no Prometheus emit found by generator): `ipc_active_connections`, `hw_rps_bits`, `hw_z_bits`, `hw_forecast_bits`, `entropy_bits`, `numerical_calculation_failure_total`, `last_batch_events`, `last_batch_promoted`, `last_batch_blocks`, `bloom_bits`, `bloom_inserts_epoch`, `history_drops` — consumed internally/dashboard; verify deliberate non-export or orphan.
+- **Internal/unexported metrics fields (5)** (in `Metrics`, no Prometheus emit): `ipc_active_connections`, `last_batch_events`, `last_batch_promoted`, `last_batch_blocks`, `history_drops` — consumed internally/dashboard or diagnostic-only; deliberate non-export (dashboard/status paths own them).
+- **Derived Prometheus metrics (2, not `Metrics` fields)**: `ramshield_uptime_seconds` (process uptime) and `ramshield_bloom_fp_ppm` (false-positive estimate computed from `bloom_bits`/`bloom_inserts_epoch`) — exported by `prometheus.rs` alongside the 97 field-backed metrics.
 - **Conflated counter**: `events_rejected` documented as aggregate of `ipc_event_drops` + `ipc_auth_rejections` + `ipc_rejected_connections`; consumers must not sum both.
 - **Discovery drops semantics**: `ramshield_discovery_drops_total` combines producer tee overflow (A-007 counted), owner record_batch failures and flush failures; per-window health uses the producer atomic delta, not the metric total.
 - **Name/semantics**: `events_last_second` stores a RATE (events/s over the full batch window), not a count; field name retained for compatibility (`record.rs`, F7).

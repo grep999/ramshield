@@ -2178,6 +2178,73 @@ async fn unblock_only_wal_failure_reopens_without_daemon_restart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// F-INT-08: an ENOSPC write failure during a mesh mutation must not produce
+/// a false durable ACK: the command fails, no CRDT/Store mutation happens, no
+/// WAL record is durable, and the poisoned writer is reopened in-process so
+/// the next mesh mutation succeeds without restart.
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn disk_full_during_mesh_mutation_no_false_durable_ack() {
+    use ramshield_mesh::aworset::AworsetBlocklist;
+    let dir = std::env::temp_dir().join(format!("rs_enf_diskfull_mesh_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().unwrap(),
+            false,
+            ramshield_types::Durability::None,
+            64,
+            0,
+        )
+        .unwrap(),
+    );
+    let mesh = Arc::new(AworsetBlocklist::new(7));
+    let mut s = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+    let target: IpAddr = "10.63.0.1".parse().unwrap();
+    // First successful mutation creates a segment for the log.
+    let warm: IpAddr = "10.63.0.2".parse().unwrap();
+    s.enforce(block_cmd(warm, 60)).await.unwrap();
+    let journal_len_before = wal.replay().unwrap().len();
+
+    wal.fail_next_diskfull_for_testing();
+    let result = s.enforce(block_cmd(target, 60)).await;
+    assert!(result.is_err(), "disk-full append must fail the command");
+    assert!(
+        !s.blocked_ips.contains(&target),
+        "no Store mutation on a failed durable append"
+    );
+    assert!(
+        mesh.export_snapshot().blocks.is_empty()
+            || !mesh.export_snapshot().blocks.iter().any(|b| b.ip == target),
+        "no CRDT mutation on a failed durable append"
+    );
+    assert_eq!(
+        wal.replay().unwrap().len(),
+        journal_len_before,
+        "no durable record may be written for the failed mutation"
+    );
+
+    // The handler must have reopened the poisoned writer in-process.
+    let mut recovered = false;
+    for octet in 3..=5u8 {
+        let next: IpAddr = std::net::Ipv4Addr::new(10, 63, 0, octet).into();
+        if s.enforce(block_cmd(next, 60)).await.is_ok() {
+            recovered = true;
+            assert!(s.blocked_ips.contains(&next));
+            break;
+        }
+    }
+    assert!(
+        recovered,
+        "writer must recover without restart after ENOSPC"
+    );
+    assert!(!wal.is_poisoned());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "mesh")]
 #[tokio::test]
 async fn crdt_merge_failure_reports_committed_true() {
