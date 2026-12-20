@@ -468,4 +468,112 @@ mod tests {
         assert!(cfg.rtbh_authorized_prefixes[0].contains("203.0.113.5".parse().unwrap()));
         assert_eq!(cfg.max_rtbh_announcements, 16);
     }
+
+    /// F-INT-07 / Q-001: live peer disconnect during an established session
+    /// must clear the local announced set and re-announce the still-blocked
+    /// RTBH prefix on the reconnect, without any manual intervention.
+    #[tokio::test]
+    async fn live_peer_disconnect_reconnects_and_reannounces() {
+        use ramshield_storage::{BlockState, Store};
+        use std::net::Ipv4Addr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn read_frame(s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+            let mut hdr = [0u8; 19];
+            s.read_exact(&mut hdr).await?;
+            let len = u16::from_be_bytes([hdr[16], hdr[17]]) as usize;
+            let mut rest = vec![0u8; len.saturating_sub(19)];
+            s.read_exact(&mut rest).await?;
+            let mut frame = hdr.to_vec();
+            frame.extend_from_slice(&rest);
+            Ok(frame)
+        }
+        fn open_pdu(asn: u16, id: Ipv4Addr, hold: u16) -> Vec<u8> {
+            let mut f = vec![0xFFu8; 16];
+            f.extend_from_slice(&29u16.to_be_bytes());
+            f.push(1); // OPEN
+            f.push(4); // version
+            f.extend_from_slice(&asn.to_be_bytes());
+            f.extend_from_slice(&hold.to_be_bytes());
+            f.extend_from_slice(&u32::from(id).to_be_bytes());
+            f.push(0); // opt len
+            f
+        }
+        fn keepalive() -> Vec<u8> {
+            let mut f = vec![0xFFu8; 16];
+            f.extend_from_slice(&19u16.to_be_bytes());
+            f.push(4);
+            f
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let peer_updates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peer_updates_task = Arc::clone(&peer_updates);
+        let peer = tokio::spawn(async move {
+            for _round in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let first = read_frame(&mut sock).await.expect("client OPEN");
+                assert_eq!(first[18], 1, "client must send OPEN");
+                sock.write_all(&open_pdu(65002, Ipv4Addr::new(192, 0, 2, 2), 90))
+                    .await
+                    .expect("peer OPEN");
+                // Drain client KEEPALIVE after OPEN validation.
+                let ka = read_frame(&mut sock).await.expect("client KEEPALIVE");
+                assert_eq!(ka[18], 4, "client must send KEEPALIVE after OPEN");
+                // Wait past the 1s reconcile interval, then send a KEEPALIVE so
+                // the session loop's read returns and reconcile runs.
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+                sock.write_all(&keepalive()).await.expect("peer KEEPALIVE");
+                // Read until an UPDATE arrives (skip any client KEEPALIVEs).
+                loop {
+                    let f = read_frame(&mut sock).await.expect("update frame");
+                    if f[18] == 2 {
+                        // UPDATE marker+type; RTBH /32 prefix 203.0.113.5 appears
+                        // in the withdrawn/NLRI bytes; assert end-to-end presence.
+                        let has_prefix = f.ends_with(&[32, 203, 0, 113, 5]);
+                        assert!(has_prefix, "RTBH /32 for 203.0.113.5 must be announced");
+                        peer_updates_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        break;
+                    }
+                }
+                // Simulate peer disconnect: close transport. Second round only.
+                drop(sock);
+            }
+        });
+
+        let store = Arc::new(Store::new(8));
+        let target: IpAddr = "203.0.113.5".parse().expect("ip");
+        assert!(store.update_block_state(
+            target,
+            BlockState::Blocked {
+                reason: ramshield_types::BlockReason::HighRps,
+                since_ns: 0,
+            },
+            64 * 1024 * 1024
+        ));
+        let metrics = Arc::new(Metrics::new());
+        let mut cfg = section();
+        cfg.peer_ip = "127.0.0.1".into();
+        cfg.peer_port = port;
+        cfg.router_id = "192.0.2.1".into();
+        cfg.announce_prefixes = vec!["203.0.113.0/24".into()];
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let speaker = spawn(Arc::clone(&store), Arc::clone(&metrics), cfg, shutdown_rx);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        while peer_updates.load(std::sync::atomic::Ordering::SeqCst) < 2
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = shutdown_tx.send(true);
+        let _ = peer.await;
+        let _ = speaker.await;
+        assert_eq!(
+            peer_updates.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "peer must see the RTBH announcement on both the original and reconnected sessions"
+        );
+    }
 }

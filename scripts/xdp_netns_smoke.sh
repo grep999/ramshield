@@ -201,6 +201,48 @@ drop_ms=$(ip netns exec "$NS" bash -c '
 echo "post-block connect: ${drop_ms}ms (expect >=1000ms: SYN silently dropped)"
 [ "$drop_ms" -ge 1000 ] || die "connect still failed in ${drop_ms}ms — XDP map is not dropping the blocked IP"
 
+# ── Q-003 kernel map-loss lifecycle ────────────────────────────────────────
+# Wipe the blocked IP out of the live XDP BLOCKLIST map from outside the
+# daemon (simulates an external map owner/detach or accidental map clear).
+# The continuous store→XDP reconcile (every 40 ticks ≈ 10s) must re-arm the
+# entry from authoritative userspace state and the kernel must drop again.
+log "Q-003: wiping BLOCKLIST entry for $NS_IP from the live kernel map"
+MAP_LIST=$(bpftool -j map list 2>/dev/null || printf '[]')
+MAP_ID=$(printf '%s' "$MAP_LIST" | python3 -c '
+import json, sys
+try:
+    maps = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+want = []
+for m in maps:
+    n = str(m.get("name", ""))
+    if n == "BLOCKLIST":
+        want.insert(0, m)
+    elif n.startswith("BLOCKLIST") and not n.endswith("6"):
+        want.append(m)
+print(want[0]["id"] if want else "")
+')
+[ -n "$MAP_ID" ] || { printf '%s\n' "$MAP_LIST" | head -c 2000; die "Q-003: BPF map BLOCKLIST not found in bpftool map list"; }
+KHEX=$(python3 -c '
+import ipaddress, sys
+b = ipaddress.ip_address(sys.argv[1]).packed
+key = b + b"\0" * (16 - len(b))
+print(" ".join(f"{x:02x}" for x in key))
+' "$NS_IP")
+# shellcheck disable=SC2086
+bpftool map delete id "$MAP_ID" key hex $KHEX || die "Q-003: failed to delete map entry (map id $MAP_ID key $KHEX)"
+log "Q-003: entry deleted; waiting for userspace reconcile to re-arm"
+# Reconcile runs every 40 ticks (~10s at 250ms tick); allow margin.
+sleep 13
+drop_rearm_ms=$(ip netns exec "$NS" bash -c '
+  s=$(date +%s%N)
+  timeout 3 bash -c "echo > /dev/tcp/10.200.0.1/9" 2>/dev/null
+  e=$(date +%s%N); echo $(( (e - s) / 1000000 ))')
+echo "Q-003 post-wipe re-armed connect: ${drop_rearm_ms}ms (expect >=1000ms)"
+[ "$drop_rearm_ms" -ge 1000 ] || die "Q-003: kernel map wipe left IP unblocked after reconcile (${drop_rearm_ms}ms) — map-loss lifecycle failed"
+log "Q-003 PASS: kernel map-loss recovered by store→XDP reconcile"
+
 # ── Autonomous rate-limiter proof ──────────────────────────────────────────
 # Restart with NO detection/telemetry (so no blocklist can form) and a tiny
 # per-window packet budget. Any v4 drop then comes only from the autonomous

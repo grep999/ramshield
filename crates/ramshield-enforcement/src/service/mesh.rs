@@ -83,7 +83,7 @@ impl EnforcementService {
     /// another origin dot is still live. WAL append, fsync and CRDT merge are
     /// kept inside the checkpoint barrier; the aggregate Store projection stays
     /// blocked, so a concurrent checkpoint remains consistent.
-    async fn persist_and_merge_unblock_only(
+    pub(crate) async fn persist_and_merge_unblock_only(
         &mut self,
         delta: &ramshield_mesh::aworset::ClusterUnblockDelta,
     ) -> Result<(), EnforcementError> {
@@ -93,6 +93,19 @@ impl EnforcementService {
         // no await below this point, so the guard is never held across one.
         let _guard = match checkpoint_arc.as_ref() {
             Some(s) => Some(s.barrier.lock().await),
+            None => None,
+        };
+        // F-01 recurring-admission fix: reserve the exact tombstone capacity
+        // delta BEFORE the durable append, like every other mesh mutation.
+        let slot = match self.mesh_blocklist.as_ref() {
+            Some(mesh) => Some(crate::service::enforce::admit_mesh(
+                mesh,
+                (delta.ip, delta.dot.node_id, delta.dot.incarnation),
+                ramshield_mesh::aworset::AdmissionKind::Unblock {
+                    counter: delta.dot.counter,
+                },
+                &format!("unblock of {}", delta.ip),
+            )?),
             None => None,
         };
         if let Some(wal) = self.wal.as_ref() {
@@ -108,22 +121,36 @@ impl EnforcementService {
                 removed_by: delta.removed_by,
                 attestation: delta.attestation.clone(),
             };
+            // RS-AUDIT-002: route both failures through the centralized
+            // poisoned-WAL handler (attempt one reopen, alert) exactly like
+            // the block/single/batch paths. A failed command still mutates no
+            // CRDT or Store state.
             let lsn = wal
                 .append(&mutation.to_wal_entry(ts_ns))
-                .map_err(|error| EnforcementError::Wal(error.to_string()))?;
-            wal.sync()
-                .map_err(|error| EnforcementError::Wal(error.to_string()))?;
+                .map_err(|error| self.wal_failure(wal, &error))?;
+            wal.sync().map_err(|error| self.wal_failure(wal, &error))?;
             self.last_wal_lsn = Some(lsn);
         }
         if let Some(mesh) = &self.mesh_blocklist {
             // F-019: journal the removal's WAL position when we appended one.
             // CONC-001: a CRDT-rejected tombstone must not proceed to release
             // the aggregate Store projection; WAL is durable, surface failure.
-            if !mesh.merge_unblock_delta_at(delta, self.last_wal_lsn.unwrap_or(0)) {
+            let merged = match slot.as_ref() {
+                Some(reservation) => mesh.merge_unblock_delta_at_reserved(
+                    delta,
+                    self.last_wal_lsn.unwrap_or(0),
+                    reservation,
+                ),
+                None => mesh.merge_unblock_delta_at(delta, self.last_wal_lsn.unwrap_or(0)),
+            };
+            if !merged {
                 return Err(EnforcementError::Crdt(
                     "CRDT merge failed for unblock tombstone".into(),
                 ));
             }
+        }
+        if let Some(slot) = slot {
+            slot.commit();
         }
         Ok(())
     }

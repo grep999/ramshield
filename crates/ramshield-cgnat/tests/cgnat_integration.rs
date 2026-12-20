@@ -47,7 +47,9 @@ fn test_end_to_end_cgnat_shielding() {
     );
 
     shm.publish_rule(client_hash, 60_000, tier, 0, true);
-    let delta = mesh.record_ban(target_ip, 60_000, tier);
+    let delta = mesh
+        .record_ban(target_ip, 60_000, tier)
+        .expect("dot counter available");
 
     let slot =
         shm.get_slot((client_hash as usize) & (ramshield_cgnat::shm::SHM_TABLE_CAPACITY - 1));

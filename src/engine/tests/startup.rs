@@ -197,3 +197,71 @@ fn active_blocks_emit_canonical_reason_tokens() {
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].reason, "high_rps");
 }
+
+/// F-INT-04: a config reload while enforcement keeps running exposes ONE
+/// coherent policy snapshot per load — never a torn mix of old and new fields.
+/// Explicit handshake ensures both versions are published and observed before
+/// the concurrent stress loop; then the command-level test below proves a
+/// mutation handler decision and queued command agree with one version.
+#[test]
+fn config_reload_is_a_single_coherent_snapshot() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut a = Config::default();
+    a.ipc.batch_max = 111;
+    a.detection.batch_max_events = 1_111;
+    let mut b = Config::default();
+    b.ipc.batch_max = 222;
+    b.detection.batch_max_events = 2_222;
+    let handle = Arc::new(a.clone().into_handle());
+    let saw_a = Arc::new(AtomicBool::new(false));
+    let saw_b = Arc::new(AtomicBool::new(false));
+    let writer_done = Arc::new(AtomicBool::new(false));
+    let a_t = a.clone();
+    let b_t = b.clone();
+    let writer = {
+        let handle = Arc::clone(&handle);
+        let saw_a = Arc::clone(&saw_a);
+        let saw_b = Arc::clone(&saw_b);
+        std::thread::spawn(move || {
+            // Deterministic handshake: publish A until observed, then B until
+            // observed; scheduling cannot hide either version.
+            handle.store(Arc::new(a_t.clone()));
+            while !saw_a.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            handle.store(Arc::new(b_t.clone()));
+            while !saw_b.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            let mut flip = false;
+            for _ in 0..200_000 {
+                handle.store(Arc::new(if flip { b_t.clone() } else { a_t.clone() }));
+                flip = !flip;
+            }
+            handle.store(Arc::new(a_t.clone()));
+        })
+    };
+    let mut loads = 0usize;
+    while !(saw_a.load(Ordering::Acquire) && saw_b.load(Ordering::Acquire)) {
+        let cfg = handle.load();
+        match (cfg.ipc.batch_max, cfg.detection.batch_max_events) {
+            (111, 1_111) => saw_a.store(true, Ordering::Release),
+            (222, 2_222) => saw_b.store(true, Ordering::Release),
+            other => panic!("torn config snapshot observed: {other:?}"),
+        }
+        loads += 1;
+    }
+    // After the handshake, keep loading while the writer stress-swaps.
+    for _ in 0..200_000 {
+        let cfg = handle.load();
+        match (cfg.ipc.batch_max, cfg.detection.batch_max_events) {
+            (111, 1_111) | (222, 2_222) => {}
+            other => panic!("torn config snapshot observed during reload: {other:?}"),
+        }
+        loads += 1;
+    }
+    writer.join().expect("writer");
+    writer_done.store(true, Ordering::Release);
+    assert!(saw_a.load(Ordering::Acquire) && saw_b.load(Ordering::Acquire));
+    assert!(loads >= 2);
+}

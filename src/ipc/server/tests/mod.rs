@@ -271,6 +271,278 @@ fn enforcement_queue_full_maps_to_503_error_response() {
     }
 }
 
+/// F-INT-03: a full detection ingest channel must be observable end-to-end:
+/// the IPC producer answers rejected=1, increments both the local dropped
+/// counter and the operator metrics (events_rejected + ipc_event_drops), and
+/// enqueues nothing.
+#[test]
+fn detection_queue_full_is_observable_at_the_ipc_boundary() {
+    use crate::config::Config;
+    use crate::engine::Engine;
+    use crate::ipc::server::handlers::{RequestContext, handle_report_connection};
+    use ramshield_metrics::Metrics;
+    use ramshield_protocol::{Request, Response};
+    use ramshield_storage::Store;
+    use ramshield_types::ConnectionEvent;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let metrics = Arc::new(Metrics::new());
+    let engine = Arc::new(Engine::new(
+        Config::default(),
+        Arc::new(Store::new(8)),
+        Arc::clone(&metrics),
+    ));
+    let (event_tx, event_rx) = crossbeam_channel::bounded::<ConnectionEvent>(1);
+    let (enforcement_tx, _erx) = mpsc::channel(1);
+    let store = Store::new(8);
+    let dropped_events = Arc::new(AtomicU64::new(0));
+    event_tx
+        .try_send(ConnectionEvent {
+            ip: "10.0.0.9".parse().unwrap(),
+            timestamp_ns: 0,
+            bytes: 64,
+            status_code: 200,
+            proto_fingerprint: 0,
+            l7: None,
+        })
+        .expect("fill the single channel slot");
+    assert_eq!(event_tx.len(), 1, "channel must be full before the probe");
+
+    let ctx = RequestContext {
+        engine: &engine,
+        event_tx: &event_tx,
+        store: &store,
+        enforcement_tx: &enforcement_tx,
+        dropped_events: &dropped_events,
+        actor: "test".to_string(),
+    };
+    let req: Request = serde_json::from_str(
+        r#"{"type":"report_connection","ip":"10.0.0.10","bytes":512,"status_code":404,"proto_fp":1}"#,
+    )
+    .expect("request decodes");
+    match handle_report_connection(req, &ctx) {
+        Response::BatchOk { accepted, rejected } => {
+            assert_eq!(accepted, 0);
+            assert_eq!(rejected, 1, "full channel must report the event rejected");
+        }
+        other => panic!("expected BatchOk rejection, got {other:?}"),
+    }
+    assert_eq!(dropped_events.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        metrics.events_rejected.load(Ordering::Relaxed),
+        1,
+        "operator counter events_rejected must observe the loss"
+    );
+    assert_eq!(
+        metrics.ipc_event_drops.load(Ordering::Relaxed),
+        1,
+        "operator counter ipc_event_drops must observe the loss"
+    );
+    assert_eq!(event_rx.len(), 1, "no additional event may be enqueued");
+}
+
+/// F-INT-09: a client disconnect after the mutation was queued must not
+/// cancel or tear the queued enforcement command. The handler returns the
+/// pending ACK, the connection/context is dropped, and the enforcement actor
+/// (represented by the receiver) still receives the complete command.
+#[tokio::test]
+async fn ipc_disconnect_does_not_cancel_queued_enforcement_command() {
+    use crate::config::Config;
+    use crate::engine::Engine;
+    use crate::ipc::server::handlers::{RequestContext, handle_block_ip};
+    use ramshield_metrics::Metrics;
+    use ramshield_protocol::{Request, Response};
+    use ramshield_storage::Store;
+    use ramshield_types::EnforceCommand;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let metrics = Arc::new(Metrics::new());
+    let engine = Arc::new(Engine::new(
+        Config::default(),
+        Arc::new(Store::new(8)),
+        Arc::clone(&metrics),
+    ));
+    let (event_tx, _event_rx) = crossbeam_channel::bounded(4);
+    let (enforcement_tx, mut enforcement_rx) = mpsc::channel::<EnforceCommand>(4);
+    let store = Store::new(8);
+    let dropped_events = Arc::new(AtomicU64::new(0));
+    let req: Request = serde_json::from_str(
+        r#"{"type":"block_ip","ip":"203.0.113.77","reason":"disconnect test","ttl_secs":60}"#,
+    )
+    .expect("request decodes");
+    let response = {
+        let ctx = RequestContext {
+            engine: &engine,
+            event_tx: &event_tx,
+            store: &store,
+            enforcement_tx: &enforcement_tx,
+            dropped_events: &dropped_events,
+            actor: "unauthenticated".to_string(),
+        };
+        handle_block_ip(req, &ctx)
+    };
+    match response {
+        Response::Ok { state, .. } => assert_eq!(state.as_deref(), Some("pending")),
+        other => panic!("expected pending ACK, got {other:?}"),
+    }
+    // Simulate the connection dropping: all handler-side context is gone.
+    drop(enforcement_tx);
+    let queued = enforcement_rx
+        .recv()
+        .await
+        .expect("queued command must survive client disconnect");
+    assert_eq!(queued.ip.to_string(), "203.0.113.77");
+    assert_eq!(queued.ttl_seconds, 60);
+    assert!(matches!(
+        queued.action,
+        ramshield_types::EnforceAction::Block
+    ));
+    assert!(
+        enforcement_rx.recv().await.is_none(),
+        "closed queue => enforcement actor drains then observes channel end"
+    );
+    assert_eq!(
+        metrics.events_rejected.load(Ordering::Relaxed),
+        0,
+        "a disconnected client must not be counted as a rejected event"
+    );
+}
+
+/// F-INT-04 command-level proof: (1) deterministic handshake — protected
+/// config yields 403 with no queued command; allowed config yields exactly one
+/// pending ACK and exactly one complete queued command; (2) concurrent reload
+/// stress — every call is 403 or pending ACK and queued commands == ACKs.
+#[tokio::test]
+async fn config_reload_command_uses_one_policy_version() {
+    use crate::config::Config;
+    use crate::engine::Engine;
+    use crate::ipc::server::handlers::{RequestContext, handle_block_ip};
+    use ramshield_metrics::Metrics;
+    use ramshield_protocol::{Request, Response};
+    use ramshield_storage::Store;
+    use ramshield_types::{EnforceAction, EnforceCommand};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let target = "203.0.113.77";
+    let mut protected = Config::default();
+    protected.engine.protected_ips = vec![target.parse().expect("ip")];
+    let mut allowed = Config::default();
+    allowed
+        .engine
+        .protected_ips
+        .retain(|ip| ip.to_string() != target);
+
+    let metrics = Arc::new(Metrics::new());
+    let engine = Arc::new(Engine::new(
+        allowed.clone(),
+        Arc::new(Store::new(8)),
+        Arc::clone(&metrics),
+    ));
+    let (event_tx, _erx) = crossbeam_channel::bounded(4);
+    let (enforcement_tx, mut enforcement_rx) = mpsc::channel::<EnforceCommand>(8192);
+    let store = Store::new(8);
+    let dropped = Arc::new(AtomicU64::new(0));
+    let req: Request = serde_json::from_str(
+        r#"{"type":"block_ip","ip":"203.0.113.77","reason":"reload test","ttl_secs":60}"#,
+    )
+    .expect("request");
+    let call = |cfg: Config| {
+        Arc::clone(&engine).config.store(Arc::new(cfg));
+        let ctx = RequestContext {
+            engine: &engine,
+            event_tx: &event_tx,
+            store: &store,
+            enforcement_tx: &enforcement_tx,
+            dropped_events: &dropped,
+            actor: "test".to_string(),
+        };
+        handle_block_ip(req.clone(), &ctx)
+    };
+
+    // (1) Deterministic: protected version => 403 and nothing queued.
+    match call(protected.clone()) {
+        Response::Error { code: 403, .. } => {}
+        other => panic!("protected config must reject 403, got {other:?}"),
+    }
+    assert!(
+        enforcement_rx.try_recv().is_err(),
+        "403 must queue no enforcement command"
+    );
+    // Allowed version => pending ACK and exactly one complete queued command.
+    match call(allowed.clone()) {
+        Response::Ok { state, .. } => assert_eq!(state.as_deref(), Some("pending")),
+        other => panic!("allowed config must ACK pending, got {other:?}"),
+    }
+    let first = enforcement_rx
+        .recv()
+        .await
+        .expect("allowed request must queue one command");
+    assert_eq!(first.ip.to_string(), target);
+    assert_eq!(first.ttl_seconds, 60);
+    assert!(matches!(first.action, EnforceAction::Block));
+    assert!(
+        enforcement_rx.try_recv().is_err(),
+        "allowed request must queue exactly one command"
+    );
+
+    // (2) Concurrent reload stress: no mixed outcome/overflow.
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let handle = Arc::clone(&engine.config);
+        let stop = Arc::clone(&stop);
+        let protected = protected.clone();
+        let allowed = allowed.clone();
+        std::thread::spawn(move || {
+            let mut flip = false;
+            while !stop.load(Ordering::Acquire) {
+                handle.store(Arc::new(if flip {
+                    protected.clone()
+                } else {
+                    allowed.clone()
+                }));
+                flip = !flip;
+            }
+        })
+    };
+    let mut ok_count = 0usize;
+    for _ in 0..2_000 {
+        let ctx = RequestContext {
+            engine: &engine,
+            event_tx: &event_tx,
+            store: &store,
+            enforcement_tx: &enforcement_tx,
+            dropped_events: &dropped,
+            actor: "test".to_string(),
+        };
+        match handle_block_ip(req.clone(), &ctx) {
+            Response::Error { code: 403, .. } => {}
+            Response::Ok { state, .. } => {
+                assert_eq!(state.as_deref(), Some("pending"));
+                ok_count += 1;
+            }
+            other => panic!("mixed/overflow outcome under reload: {other:?}"),
+        }
+    }
+    stop.store(true, Ordering::Release);
+    writer.join().expect("writer");
+    drop(enforcement_tx);
+    // The deterministic allowed command was already received above.
+    let mut queued = 1usize;
+    while let Some(cmd) = enforcement_rx.recv().await {
+        assert_eq!(cmd.ip.to_string(), target);
+        assert_eq!(cmd.ttl_seconds, 60);
+        assert!(matches!(cmd.action, EnforceAction::Block));
+        queued += 1;
+    }
+    assert_eq!(
+        queued,
+        ok_count + 1,
+        "deterministic allowed command + one per stress ACK"
+    );
+}
+
 #[test]
 fn verify_frame_auth_rejects_replay() {
     let keys = vec![(

@@ -247,45 +247,91 @@ pub struct AworsetBlocklist {
     /// pre-WAL admission check and the post-WAL CRDT merge. Merges count these
     /// so a concurrent merge cannot consume a slot that is already journaled.
     reserved_entries: std::sync::atomic::AtomicUsize,
-    /// Keys with an outstanding reservation, so a duplicate reservation for
-    /// the same dot does not double-count capacity.
-    reserved_keys: dashmap::DashSet<(IpAddr, u32, uuid::Uuid)>,
+    /// Key -> reservation token for outstanding pre-WAL reservations.
+    /// Unique active owner per key; competitors get Busy (P1).
+    reserved_keys: DashMap<(IpAddr, u32, uuid::Uuid), u64>,
+    next_reservation_token: AtomicU64,
 }
 
-/// A-002: admission reservation for one NEW CRDT key. The live enforcement
-/// path takes this BEFORE journaling the mutation; the slot remains counted
-/// in capacity checks until the post-WAL merge succeeds or the guard drops
-/// (WAL failure). No wire/WAL schema change: a refused mutation is never
-/// journalled, so replay cannot resurrect it.
+/// A-002/F-01/P1: admission reservation for one CRDT mutation. The live
+/// enforcement path takes this BEFORE journaling the mutation; the slot stays
+/// counted in capacity checks until the post-WAL merge consumes it (commit) or
+/// the guard drops (WAL failure). A competing caller for the same key receives
+/// `ReserveOutcome::Busy` — never admission without an owned reservation.
 pub struct AdmissionReservation {
     list: std::sync::Arc<AworsetBlocklist>,
     key: (IpAddr, u32, uuid::Uuid),
+    token: Option<u64>,
     active: bool,
 }
 
 impl AdmissionReservation {
+    /// Release this reservation iff it still owns the key's token.
+    fn release(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Some(token) = self.token {
+            let _guard = self
+                .list
+                .mutation_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self
+                .list
+                .reserved_keys
+                .get(&self.key)
+                .is_some_and(|entry| *entry.value() == token)
+            {
+                self.list.reserved_keys.remove(&self.key);
+                self.list
+                    .reserved_entries
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        self.active = false;
+        self.token = None;
+    }
+
     /// Called ONLY after the post-WAL merge accepted the dot: the merged
     /// entry/tombstone now occupies the slot previously counted as reserved.
     pub fn commit(mut self) {
-        if self.active {
-            self.list
-                .reserved_entries
-                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            self.list.reserved_keys.remove(&self.key);
-            self.active = false;
-        }
+        self.release();
     }
 }
 
 impl Drop for AdmissionReservation {
     fn drop(&mut self) {
-        if self.active {
-            self.list
-                .reserved_entries
-                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            self.list.reserved_keys.remove(&self.key);
-        }
+        self.release();
     }
+}
+
+/// Result of trying to reserve admission for a mutation key.
+pub enum ReserveOutcome {
+    /// Capacity is held (active guard) or the operation grows no capacity
+    /// (inactive guard, e.g. monotonic update or net-zero unblock).
+    Admitted(AdmissionReservation),
+    /// Another in-flight operation owns the reservation for this key. The
+    /// caller must not journal or merge; retry after the peer operation ends.
+    Busy,
+    /// Combined recovery capacity is full; caller must not journal.
+    AtCapacity,
+}
+
+/// Admission operation kind: the shared capacity-delta contract used by
+/// `reserve_entry`, `merge_delta` and `merge_unblock_delta_inner`.
+/// F-01: capacity growth must be derived from the operation, not inferred from
+/// the key alone (a tombstone-only key still needs a slot for a new live block;
+/// an unblock that replaces its live entry with a tombstone is net-zero).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionKind {
+    /// A new live entry: needs a slot whenever the key has no live entry,
+    /// even if a tombstone for the key already exists (combined snapshot
+    /// entries+tombstones grows by one; F-028).
+    Block,
+    /// A tombstone at `counter`: needs a slot only when no tombstone exists
+    /// AND the live entry (if any) will not be removed by this counter.
+    Unblock { counter: u64 },
 }
 
 /// F-023: deterministic provenance winner/// F-023: deterministic provenance winner for equal-counter tombstones.
@@ -314,7 +360,8 @@ impl AworsetBlocklist {
             tomb_attest: DashMap::new(),
             signing: std::sync::OnceLock::new(),
             reserved_entries: std::sync::atomic::AtomicUsize::new(0),
-            reserved_keys: dashmap::DashSet::new(),
+            reserved_keys: DashMap::new(),
+            next_reservation_token: AtomicU64::new(1),
         }
     }
 
@@ -331,22 +378,28 @@ impl AworsetBlocklist {
     /// The caller can append this exact dot to the WAL first, then call
     /// `merge_delta` to make it visible. A failed WAL append may leave a gap
     /// in the local counter; gaps are safe, reusing a dot is not.
-    pub fn prepare_ban(&self, ip: IpAddr, ttl_ms: u64, tier: u8) -> ClusterBlockDelta {
+    pub fn prepare_ban(&self, ip: IpAddr, ttl_ms: u64, tier: u8) -> Option<ClusterBlockDelta> {
         let (created_at_ms, _) = self.hlc.tick(0, 0);
-        // Saturate at u64::MAX without panicking. Emitting dots at u64::MAX
-        // will log an error rather than crashing the thread.
-        // `try_update` reports the *previous* counter value, so the shared
-        // counter starts at 1: dot counter 0 is rejected by
-        // `AworsetSnapshot::validate` and by WAL replay in the boot engine.
-        let counter = self
+        // RS-AUDIT-003 (7.2) / F-03: the atomic stores the NEXT counter to
+        // issue and `try_update` returns the previous value. Starts at 1
+        // (dot counter 0 is rejected by `AworsetSnapshot::validate` and WAL
+        // replay). Once the stored value reaches u64::MAX, the closure returns
+        // None and refuses further mutations: the terminal value u64::MAX is
+        // RESERVED and never issued, so the highest possible dot counter is
+        // u64::MAX - 1 and every issued dot is unique.
+        let Some(counter) = self
             .next_dot_counter
             .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                Some(c.saturating_add(1))
+                // At MAX the closure returns None: no increment, no issue.
+                c.checked_add(1)
             })
-            .unwrap_or(u64::MAX);
-        if counter == u64::MAX {
-            tracing::error!("mesh dot counter saturated at u64::MAX");
-        }
+            .ok()
+        else {
+            tracing::error!(
+                "mesh dot counter exhausted (u64::MAX reserved); refusing new mutation"
+            );
+            return None;
+        };
         let expires_at_ms = if ttl_ms == 0 {
             u64::MAX
         } else {
@@ -369,15 +422,15 @@ impl AworsetBlocklist {
         if let Some(signing) = self.signing.get() {
             delta.attestation = Some(crate::attest::sign_block(signing, &delta));
         }
-        delta
+        Some(delta)
     }
 
     /// Record a local ban immediately. WAL-first callers should use
     /// `prepare_ban`, persist the returned delta, then merge it.
-    pub fn record_ban(&self, ip: IpAddr, ttl_ms: u64, tier: u8) -> ClusterBlockDelta {
-        let delta = self.prepare_ban(ip, ttl_ms, tier);
+    pub fn record_ban(&self, ip: IpAddr, ttl_ms: u64, tier: u8) -> Option<ClusterBlockDelta> {
+        let delta = self.prepare_ban(ip, ttl_ms, tier)?;
         self.merge_delta(&delta);
-        delta
+        Some(delta)
     }
 
     /// Return tombstones for all currently observed dots without mutating state.
@@ -457,48 +510,135 @@ impl AworsetBlocklist {
         tombstone_is_newer || removes_live_dot
     }
 
-    /// Absorb a peer delta. True if it changed local state.
-    /// Reserve a capacity slot for a NEW dot/tombstone key before WAL append.
-    /// Returns an inactive guard when the key already exists (monotonic
-    /// updates never grow the recovery snapshot), or None at capacity.
-    pub fn reserve_entry(
-        self: &std::sync::Arc<Self>,
-        key: (IpAddr, u32, uuid::Uuid),
-    ) -> Option<AdmissionReservation> {
-        if self.entries.contains_key(&key)
-            || self.tombstones.contains_key(&key)
-            || self.reserved_keys.contains(&key)
-        {
-            return Some(AdmissionReservation {
-                list: std::sync::Arc::clone(self),
-                key,
-                active: false,
-            });
+    /// Shared capacity-delta predicate. Callers hold `mutation_lock` (or are
+    /// the single-actor path); reserved entries are accounted by the caller.
+    fn admission_needs_slot(&self, key: (IpAddr, u32, uuid::Uuid), kind: AdmissionKind) -> bool {
+        match kind {
+            AdmissionKind::Block => !self.entries.contains_key(&key),
+            AdmissionKind::Unblock { counter } => {
+                if self.tombstones.contains_key(&key) {
+                    false
+                } else {
+                    // Replacing a live entry at/below `counter` frees its entry
+                    // slot as the tombstone is inserted: net growth is zero.
+                    !self
+                        .entries
+                        .get(&key)
+                        .is_some_and(|entry| entry.value().0 <= counter)
+                }
+            }
         }
-        let occupied = self.entries.len()
+    }
+
+    fn occupied_capacity(&self) -> usize {
+        self.entries.len()
             + self.tombstones.len()
             + self
                 .reserved_entries
-                .load(std::sync::atomic::Ordering::SeqCst);
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Capacity seen by a merge consuming its OWN pre-WAL reservation token:
+    /// the reservation slot hands off to the entry/tombstone it inserts. The
+    /// handoff is tied to the exact reservation token (not key presence), so a
+    /// competing caller can never inherit another operation's slot.
+    fn occupied_capacity_excluding_own_reservation(
+        &self,
+        key: (IpAddr, u32, uuid::Uuid),
+        reservation: Option<&AdmissionReservation>,
+    ) -> usize {
+        let own = match reservation.and_then(|res| {
+            if res.active
+                && res.key == key
+                && std::ptr::eq(
+                    std::sync::Arc::as_ptr(&res.list),
+                    self as *const AworsetBlocklist,
+                )
+            {
+                res.token
+            } else {
+                None
+            }
+        }) {
+            Some(token)
+                if self
+                    .reserved_keys
+                    .get(&key)
+                    .is_some_and(|entry| *entry.value() == token) =>
+            {
+                1usize
+            }
+            _ => 0usize,
+        };
+        self.occupied_capacity().saturating_sub(own)
+    }
+
+    /// Reserve admission for `key` according to the operation's capacity
+    /// delta. One critical section under `mutation_lock`; duplicate key is
+    /// Busy, never an admitted-but-unowned caller.
+    pub fn reserve_entry(
+        self: &std::sync::Arc<Self>,
+        key: (IpAddr, u32, uuid::Uuid),
+        kind: AdmissionKind,
+    ) -> ReserveOutcome {
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.admission_needs_slot(key, kind) {
+            return ReserveOutcome::Admitted(AdmissionReservation {
+                list: std::sync::Arc::clone(self),
+                key,
+                token: None,
+                active: false,
+            });
+        }
+        if self.reserved_keys.contains_key(&key) {
+            return ReserveOutcome::Busy;
+        }
+        let occupied = self.occupied_capacity();
         if occupied >= MAX_RECOVERY_ENTRIES {
             tracing::warn!(
                 occupied,
                 max_entries = MAX_RECOVERY_ENTRIES,
+                kind = ?kind,
                 "mesh blocklist at recovery capacity; refusing reservation before WAL"
             );
-            return None;
+            return ReserveOutcome::AtCapacity;
         }
+        let token = self
+            .next_reservation_token
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.reserved_keys.insert(key, token);
         self.reserved_entries
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.reserved_keys.insert(key);
-        Some(AdmissionReservation {
+        ReserveOutcome::Admitted(AdmissionReservation {
             list: std::sync::Arc::clone(self),
             key,
+            token: Some(token),
             active: true,
         })
     }
 
     pub fn merge_delta(&self, delta: &ClusterBlockDelta) -> bool {
+        self.merge_delta_inner(delta, None)
+    }
+
+    /// Merge a block mutation while handing off the caller's exact reservation
+    /// token (post-WAL). Without a valid token, capacity is counted normally.
+    pub fn merge_delta_reserved(
+        &self,
+        delta: &ClusterBlockDelta,
+        reservation: &AdmissionReservation,
+    ) -> bool {
+        self.merge_delta_inner(delta, Some(reservation))
+    }
+
+    fn merge_delta_inner(
+        &self,
+        delta: &ClusterBlockDelta,
+        reservation: Option<&AdmissionReservation>,
+    ) -> bool {
         let _snapshot_guard = self
             .snapshot_barrier
             .read()
@@ -519,20 +659,13 @@ impl AworsetBlocklist {
         // must not be interpreted as the HLC's 32-bit logical component.
         self.hlc.tick(delta.created_at_ms, 0);
         let key = (delta.ip, delta.dot.node_id, delta.dot.incarnation);
-        // RS-AUD-016: the recovery cap applies to NEW keys only. A monotonic
-        // update to an existing (ip, node, incarnation) key does not grow the
-        // snapshot, so it must be admitted at capacity (record_ban() uses this
-        // path too).
-        // F-028: a NEW entry grows the combined entries+tombstones snapshot
-        // even when a tombstone already exists for the same key (the
-        // tombstone stays as the causal high-water mark), so the combined
-        // count is the gate — not entries.len() alone.
-        if !self.entries.contains_key(&key)
-            && self.entries.len()
-                + self.tombstones.len()
-                + self
-                    .reserved_entries
-                    .load(std::sync::atomic::Ordering::SeqCst)
+        // F-01/RS-AUD-016/F-028: ONE shared capacity predicate for admission
+        // and merges. A monotonic update to an existing live entry never grows
+        // capacity; a new live entry grows combined entries+tombstones even
+        // when a tombstone already exists for the key. Reserved slots held by
+        // pre-WAL reservations count in the combined ceiling.
+        if self.admission_needs_slot(key, AdmissionKind::Block)
+            && self.occupied_capacity_excluding_own_reservation(key, reservation)
                 >= MAX_RECOVERY_ENTRIES
         {
             tracing::warn!(
@@ -540,27 +673,6 @@ impl AworsetBlocklist {
                 tombstones = self.tombstones.len(),
                 max_entries = MAX_RECOVERY_ENTRIES,
                 "mesh blocklist at recovery capacity; refusing new dot"
-            );
-            return false;
-        }
-        // RS-AUD-020: the recovery cap also applies to NEW tombstones only.
-        // A monotonic update to an existing tombstone does not grow the
-        // snapshot, so it must be admitted at capacity. The combined count of
-        // entries + tombstones is checked against MAX_RECOVERY_ENTRIES because
-        // the full-recovery protocol counts them together.
-        if !self.tombstones.contains_key(&key)
-            && self.entries.len()
-                + self.tombstones.len()
-                + self
-                    .reserved_entries
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                >= MAX_RECOVERY_ENTRIES
-        {
-            tracing::warn!(
-                entries = self.entries.len(),
-                tombstones = self.tombstones.len(),
-                max_entries = MAX_RECOVERY_ENTRIES,
-                "mesh tomblist at recovery capacity; refusing new tombstone"
             );
             return false;
         }
@@ -957,13 +1069,33 @@ impl AworsetBlocklist {
     /// was rejected (invalid dot, or refused at recovery capacity) — a
     /// duplicate must not fail closed the unblock path.
     pub fn merge_unblock_delta_at(&self, delta: &ClusterUnblockDelta, removal_lsn: u64) -> bool {
-        self.merge_unblock_delta_inner(delta, Some(removal_lsn))
+        self.merge_unblock_delta_inner(delta, Some(removal_lsn), None)
+    }
+
+    /// Unblock merge handing off the caller's exact reservation token.
+    pub fn merge_unblock_delta_at_reserved(
+        &self,
+        delta: &ClusterUnblockDelta,
+        removal_lsn: u64,
+        reservation: &AdmissionReservation,
+    ) -> bool {
+        self.merge_unblock_delta_inner(delta, Some(removal_lsn), Some(reservation))
+    }
+
+    /// Unblock merge handing off the caller's exact reservation token (no LSN).
+    pub fn merge_unblock_delta_reserved(
+        &self,
+        delta: &ClusterUnblockDelta,
+        reservation: &AdmissionReservation,
+    ) -> bool {
+        self.merge_unblock_delta_inner(delta, None, Some(reservation))
     }
 
     fn merge_unblock_delta_inner(
         &self,
         delta: &ClusterUnblockDelta,
         removal_lsn: Option<u64>,
+        reservation: Option<&AdmissionReservation>,
     ) -> bool {
         let _snapshot_guard = self
             .snapshot_barrier
@@ -978,10 +1110,18 @@ impl AworsetBlocklist {
         }
         self.hlc.tick(0, 0);
         let key = (delta.ip, delta.dot.node_id, delta.dot.incarnation);
-        // CF-04: same combined-capacity gate as merge_delta. Without it an
-        // unblock flood grows tombstones unbounded past MAX_RECOVERY_ENTRIES.
-        if !self.tombstones.contains_key(&key)
-            && self.entries.len() + self.tombstones.len() >= MAX_RECOVERY_ENTRIES
+        // CF-04/F-01: same shared combined-capacity predicate as merge_delta,
+        // including pre-WAL reservations. A tombstone replacing a live entry
+        // at/below its counter is net-zero; a tombstone-only/monotonic update
+        // does not grow capacity. Without this an unblock flood grows history
+        // past MAX_RECOVERY_ENTRIES.
+        if self.admission_needs_slot(
+            key,
+            AdmissionKind::Unblock {
+                counter: delta.dot.counter,
+            },
+        ) && self.occupied_capacity_excluding_own_reservation(key, reservation)
+            >= MAX_RECOVERY_ENTRIES
         {
             tracing::warn!(
                 entries = self.entries.len(),
@@ -1058,7 +1198,7 @@ impl AworsetBlocklist {
         self.tombstones.contains_key(&key)
     }
     pub fn merge_unblock_delta(&self, delta: &ClusterUnblockDelta) -> bool {
-        self.merge_unblock_delta_inner(delta, None)
+        self.merge_unblock_delta_inner(delta, None, None)
     }
 
     /// Update peer's epoch when they acknowledge our state
@@ -1299,7 +1439,9 @@ mod tests {
                 ((i >> 8) & 0xff) as u8,
                 (i & 0xff) as u8,
             ]);
-            let ban = mesh.record_ban(ip, 60_000_000, 1);
+            let ban = mesh
+                .record_ban(ip, 60_000_000, 1)
+                .expect("dot counter available");
             assert!(mesh.merge_unblock_delta(&ClusterUnblockDelta {
                 ip,
                 dot: ban.dot,
@@ -1312,9 +1454,17 @@ mod tests {
         }
         // One live entry brings the combined count to exactly MAX.
         let live = IpAddr::from([192, 0, 2, 1]);
-        assert!(mesh.merge_delta(&mesh.prepare_ban(live, 60_000_000, 1)));
+        assert!(
+            mesh.merge_delta(
+                &mesh
+                    .prepare_ban(live, 60_000_000, 1)
+                    .expect("dot counter available")
+            )
+        );
         let ip = tombstoned_ip.expect("first ip tombstoned");
-        let reblock = mesh.prepare_ban(ip, 60_000_000, 2);
+        let reblock = mesh
+            .prepare_ban(ip, 60_000_000, 2)
+            .expect("dot counter available");
         assert!(
             !mesh.merge_delta(&reblock),
             "a re-block of a tombstoned key must not push the combined snapshot past capacity"
@@ -1326,8 +1476,12 @@ mod tests {
         let source = AworsetBlocklist::new(7);
         let peer = AworsetBlocklist::new(8);
         let ip = IpAddr::from([192, 0, 2, 79]);
-        let first = source.record_ban(ip, 60_000, 1);
-        let concurrent = peer.record_ban(ip, 60_000, 2);
+        let first = source
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
+        let concurrent = peer
+            .record_ban(ip, 60_000, 2)
+            .expect("dot counter available");
         assert!(source.merge_delta(&concurrent));
         let tombstone = ClusterUnblockDelta {
             ip,
@@ -1349,7 +1503,9 @@ mod tests {
 
         // A later operation from origin 7 must still win over its old
         // checkpointed tombstone watermark.
-        let newer = source.record_ban(ip, 60_000, 3);
+        let newer = source
+            .record_ban(ip, 60_000, 3)
+            .expect("dot counter available");
         assert!(newer.dot.counter > first.dot.counter);
         let newer_snapshot = source.export_snapshot();
         restored.restore_snapshot(&newer_snapshot);
@@ -1361,7 +1517,9 @@ mod tests {
         let mesh = AworsetBlocklist::new(7);
         let ip = IpAddr::from([192, 0, 2, 77]);
 
-        let delta = mesh.prepare_ban(ip, 60_000, 2);
+        let delta = mesh
+            .prepare_ban(ip, 60_000, 2)
+            .expect("dot counter available");
         assert!(!mesh.is_blocked(&ip, delta.created_at_ms));
         assert!(mesh.needs_merge_delta(&delta));
 
@@ -1374,7 +1532,9 @@ mod tests {
     fn prepared_unblock_is_not_visible_until_committed() {
         let mesh = AworsetBlocklist::new(7);
         let ip = IpAddr::from([192, 0, 2, 78]);
-        let ban = mesh.record_ban(ip, 60_000, 2);
+        let ban = mesh
+            .record_ban(ip, 60_000, 2)
+            .expect("dot counter available");
 
         let tombstones = mesh.prepare_unban(ip);
         assert_eq!(tombstones.len(), 1);
@@ -1390,7 +1550,9 @@ mod tests {
     fn ban_lifecycle() {
         let mesh = AworsetBlocklist::new(1);
         let ip = IpAddr::from([203, 0, 113, 195]);
-        let delta = mesh.record_ban(ip, 60_000, 2);
+        let delta = mesh
+            .record_ban(ip, 60_000, 2)
+            .expect("dot counter available");
         assert_eq!(delta.tier, 2);
         assert!(mesh.is_blocked(&ip, 1_000), "ban not yet expired");
         assert!(!mesh.is_blocked(&ip, 2_000_000_000_000), "ban must expire");
@@ -1400,7 +1562,9 @@ mod tests {
     fn expired_entries_are_removed_after_tombstone_horizon() {
         let mesh = AworsetBlocklist::new(1);
         let ip = IpAddr::from([203, 0, 113, 196]);
-        let delta = mesh.record_ban(ip, 60_000, 2);
+        let delta = mesh
+            .record_ban(ip, 60_000, 2)
+            .expect("dot counter available");
         mesh.purge_expired(delta.expires_at_ms + 86_400_000);
         assert!(mesh.is_empty(), "expired mesh state must be bounded");
     }
@@ -1412,11 +1576,15 @@ mod tests {
         let permanent_ip = IpAddr::from([198, 51, 100, 11]);
         let finite_ip = IpAddr::from([198, 51, 100, 12]);
 
-        let permanent = sender.record_ban(permanent_ip, 0, 3);
+        let permanent = sender
+            .record_ban(permanent_ip, 0, 3)
+            .expect("dot counter available");
         assert_eq!(permanent.expires_at_ms, u64::MAX);
         assert!(receiver.merge_delta(&permanent));
 
-        let finite = receiver.record_ban(finite_ip, 60_000, 1);
+        let finite = receiver
+            .record_ban(finite_ip, 60_000, 1)
+            .expect("dot counter available");
         assert_ne!(finite.expires_at_ms, u64::MAX);
         assert_eq!(
             finite.expires_at_ms.saturating_sub(finite.created_at_ms),
@@ -1429,7 +1597,9 @@ mod tests {
         let sender = AworsetBlocklist::new(1);
         let receiver = AworsetBlocklist::new(2);
         let ip = IpAddr::from([198, 51, 100, 61]);
-        let old_ban = sender.record_ban(ip, 60_000, 1);
+        let old_ban = sender
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         assert!(receiver.merge_delta(&old_ban));
         let unban = receiver.record_unban(ip);
         assert_eq!(unban.len(), 1);
@@ -1444,7 +1614,7 @@ mod tests {
         let sender = AworsetBlocklist::new(1);
         let receiver = AworsetBlocklist::new(2);
         let ip = IpAddr::from([198, 51, 100, 62]);
-        let old_ban = sender.record_ban(ip, 1, 1);
+        let old_ban = sender.record_ban(ip, 1, 1).expect("dot counter available");
         assert!(receiver.merge_delta(&old_ban));
 
         receiver.purge_expired(old_ban.expires_at_ms.saturating_add(86_400_000));
@@ -1494,9 +1664,13 @@ mod tests {
     fn restarted_instance_uses_a_distinct_dot_incarnation() {
         let ip = IpAddr::from([192, 0, 2, 19]);
         let first_instance = AworsetBlocklist::new(17);
-        let old_ban = first_instance.record_ban(ip, 60_000, 1);
+        let old_ban = first_instance
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         let restarted_instance = AworsetBlocklist::new(17);
-        let new_ban = restarted_instance.record_ban(ip, 60_000, 1);
+        let new_ban = restarted_instance
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
 
         assert_eq!(old_ban.dot.node_id, new_ban.dot.node_id);
         assert_eq!(old_ban.dot.counter, new_ban.dot.counter);
@@ -1511,12 +1685,16 @@ mod tests {
     #[test]
     fn local_dot_counter_stays_monotonic_when_hlc_physical_time_advances() {
         let mesh = AworsetBlocklist::new(17);
-        let first = mesh.record_ban(IpAddr::from([192, 0, 2, 17]), 60_000, 1);
+        let first = mesh
+            .record_ban(IpAddr::from([192, 0, 2, 17]), 60_000, 1)
+            .expect("dot counter available");
 
         // Simulate the wall clock/HLC moving forward independently of the
         // operation sequence. A later ban must not reuse/reset its dot.
         mesh.hlc.tick(now_ms().saturating_add(10_000), 0);
-        let second = mesh.record_ban(IpAddr::from([192, 0, 2, 18]), 60_000, 1);
+        let second = mesh
+            .record_ban(IpAddr::from([192, 0, 2, 18]), 60_000, 1)
+            .expect("dot counter available");
 
         assert!(second.dot.counter > first.dot.counter);
         assert_eq!(first.dot.node_id, second.dot.node_id);
@@ -1527,7 +1705,7 @@ mod tests {
         let a = AworsetBlocklist::new(1);
         let ip = IpAddr::from([198, 51, 100, 7]);
         // Fresh delta at ttl 60s.
-        let d1 = a.record_ban(ip, 60_000, 1);
+        let d1 = a.record_ban(ip, 60_000, 1).expect("dot counter available");
 
         // Peer node 2 sees it and re-bans with a longer TTL.
         let mut d2 = d1.clone();
@@ -1599,8 +1777,12 @@ mod tests {
         let node_a = AworsetBlocklist::new(1);
         let node_b = AworsetBlocklist::new(2);
         let ip = IpAddr::from([198, 51, 100, 44]);
-        let a = node_a.record_ban(ip, 60_000, 1);
-        let b = node_b.record_ban(ip, 90_000, 2);
+        let a = node_a
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
+        let b = node_b
+            .record_ban(ip, 90_000, 2)
+            .expect("dot counter available");
 
         let left = AworsetBlocklist::new(3);
         let right = AworsetBlocklist::new(4);
@@ -1628,8 +1810,12 @@ mod tests {
         let sender = AworsetBlocklist::new(1);
         let receiver = AworsetBlocklist::new(2);
         let ip = IpAddr::from([198, 51, 100, 45]);
-        let old = sender.record_ban(ip, 60_000, 1);
-        let mut newer = sender.record_ban(ip, 90_000, 2);
+        let old = sender
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
+        let mut newer = sender
+            .record_ban(ip, 90_000, 2)
+            .expect("dot counter available");
         newer.dot.counter = old.dot.counter + 1;
 
         assert!(receiver.merge_delta(&newer));
@@ -1657,7 +1843,9 @@ mod tests {
 
         let mesh = Arc::new(AworsetBlocklist::new(1));
         let ip = IpAddr::from([198, 51, 100, 40]);
-        let ban = mesh.record_ban(ip, 60_000, 1);
+        let ban = mesh
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         let unblock = ClusterUnblockDelta {
             ip,
             dot: ban.dot,
@@ -1699,7 +1887,9 @@ mod tests {
     fn unban_tombstone_rejects_delayed_old_ban() {
         let peer = AworsetBlocklist::new(2);
         let ip = IpAddr::from([198, 51, 100, 42]);
-        let ban = peer.record_ban(ip, 60_000, 1);
+        let ban = peer
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         let local = AworsetBlocklist::new(1);
         assert!(local.merge_delta(&ban));
         let unbans = local.record_unban(ip);
@@ -1717,7 +1907,9 @@ mod tests {
         let receiver = AworsetBlocklist::new(2);
         let ip = IpAddr::from([198, 51, 100, 43]);
 
-        let first = sender.record_ban(ip, 60_000, 1);
+        let first = sender
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         assert!(receiver.merge_delta(&first));
 
         let unblocks = sender.record_unban(ip);
@@ -1725,7 +1917,9 @@ mod tests {
         assert!(receiver.merge_unblock_delta(&unblocks[0]));
         assert!(!receiver.is_blocked(&ip, now_ms().saturating_add(1)));
 
-        let rebanned = sender.record_ban(ip, 60_000, 1);
+        let rebanned = sender
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         assert!(rebanned.dot.counter > first.dot.counter);
         assert!(receiver.merge_delta(&rebanned));
         assert!(receiver.is_blocked(&ip, now_ms()));
@@ -1799,13 +1993,15 @@ mod tests {
         let mesh = AworsetBlocklist::new(7);
         let ip_a = IpAddr::from([192, 0, 2, 70]);
         let ip_b = IpAddr::from([192, 0, 2, 71]);
-        mesh.record_ban(ip_a, 60_000, 1);
+        mesh.record_ban(ip_a, 60_000, 1)
+            .expect("dot counter available");
 
         let captured = mesh.export_snapshot();
         let captured_bytes = serde_json::to_vec(&captured).expect("serialize captured snapshot");
 
         mesh.record_unban(ip_a);
-        mesh.record_ban(ip_b, 60_000, 2);
+        mesh.record_ban(ip_b, 60_000, 2)
+            .expect("dot counter available");
 
         assert_eq!(
             serde_json::to_vec(&captured).expect("serialize captured snapshot again"),
@@ -1821,7 +2017,9 @@ mod tests {
     fn snapshot_carries_active_dot_and_tombstone() {
         let mesh = AworsetBlocklist::new(7);
         let ip = IpAddr::from([192, 0, 2, 7]);
-        let ban = mesh.record_ban(ip, 60_000, 3);
+        let ban = mesh
+            .record_ban(ip, 60_000, 3)
+            .expect("dot counter available");
         let snapshot = mesh.export_snapshot();
         let blocks = snapshot.blocks;
         assert_eq!(blocks.len(), 1);
@@ -1846,7 +2044,9 @@ mod tests {
         node1.set_expected_peers([2, 3]);
 
         let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-        let ban_delta = node2.record_ban(ip, 60_000, 1);
+        let ban_delta = node2
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         assert!(node1.merge_delta(&ban_delta));
 
         // Both peers acknowledge *before* the removal exists. Those
@@ -1892,7 +2092,9 @@ mod tests {
         node1.set_expected_peers([2]);
 
         let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
-        let ban_delta = node2.record_ban(ip, 60_000, 1);
+        let ban_delta = node2
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         assert!(node1.merge_delta(&ban_delta));
 
         let unblock_deltas = node1.record_unban(ip);
@@ -1927,7 +2129,9 @@ mod tests {
         }
         node1.peer_acknowledged(3, 1);
         let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
-        let ban = node2.record_ban(ip, 60_000, 1);
+        let ban = node2
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         assert!(node1.merge_delta(&ban));
         assert_eq!(node1.record_unban(ip).len(), 1);
 
@@ -2049,7 +2253,9 @@ mod tests {
         node1.peer_acknowledged(3, 1);
 
         let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-        let ban_delta = node2.record_ban(ip, 60_000, 1);
+        let ban_delta = node2
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         assert!(node1.merge_delta(&ban_delta));
         assert_eq!(node1.record_unban(ip).len(), 1);
         assert_eq!(node1.tombstones.len(), 1);
@@ -2103,7 +2309,9 @@ mod tests {
         node1.set_expected_peers([2]);
         let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
 
-        node1.record_ban(ip, 60_000, 1);
+        node1
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         let unblocks = node1.record_unban(ip);
         assert_eq!(unblocks.len(), 1);
         assert_eq!(
@@ -2137,10 +2345,14 @@ mod tests {
         let node = AworsetBlocklist::new(1);
         let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
         let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-        let _ban1 = node.record_ban(ip1, 60_000, 1);
+        let _ban1 = node
+            .record_ban(ip1, 60_000, 1)
+            .expect("dot counter available");
         let unblock1 = node.record_unban(ip1);
         assert_eq!(unblock1.len(), 1);
-        let _ban2 = node.record_ban(ip2, 60_000, 1);
+        let _ban2 = node
+            .record_ban(ip2, 60_000, 1)
+            .expect("dot counter available");
         let unblock2 = node.record_unban(ip2);
         assert_eq!(unblock2.len(), 1);
         assert_eq!(node.tombstones.len(), 2);
@@ -2159,8 +2371,12 @@ mod tests {
         let ip2 = IpAddr::from([10, 0, 0, 2]);
 
         // Independent operations
-        node1.record_ban(ip1, 60_000, 1);
-        node2.record_ban(ip2, 60_000, 1);
+        node1
+            .record_ban(ip1, 60_000, 1)
+            .expect("dot counter available");
+        node2
+            .record_ban(ip2, 60_000, 1)
+            .expect("dot counter available");
 
         // Merge in order 1->2
         let delta1 = node1.export_snapshot();
@@ -2189,7 +2405,9 @@ mod tests {
         let _node2 = AworsetBlocklist::new(2);
 
         let ip = IpAddr::from([10, 0, 0, 1]);
-        node1.record_ban(ip, 60_000, 1);
+        node1
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
 
         let snapshot = node1.export_snapshot();
 
@@ -2215,9 +2433,15 @@ mod tests {
         let ip2 = IpAddr::from([10, 0, 0, 2]);
         let ip3 = IpAddr::from([10, 0, 0, 3]);
 
-        node1.record_ban(ip1, 60_000, 1);
-        node2.record_ban(ip2, 60_000, 1);
-        node3.record_ban(ip3, 60_000, 1);
+        node1
+            .record_ban(ip1, 60_000, 1)
+            .expect("dot counter available");
+        node2
+            .record_ban(ip2, 60_000, 1)
+            .expect("dot counter available");
+        node3
+            .record_ban(ip3, 60_000, 1)
+            .expect("dot counter available");
 
         let snap1 = node1.export_snapshot();
         let snap2 = node2.export_snapshot();
@@ -2252,13 +2476,19 @@ mod tests {
         let ip_b_only = IpAddr::from([10, 0, 0, 102]);
 
         // Initial state: both agree on ip_shared
-        node_a.record_ban(ip_shared, 60_000, 1);
+        node_a
+            .record_ban(ip_shared, 60_000, 1)
+            .expect("dot counter available");
         let delta = node_a.export_snapshot();
         node_b.restore_snapshot(&delta);
 
         // Network partition: nodes diverge
-        node_a.record_ban(ip_a_only, 60_000, 1);
-        node_b.record_ban(ip_b_only, 60_000, 1);
+        node_a
+            .record_ban(ip_a_only, 60_000, 1)
+            .expect("dot counter available");
+        node_b
+            .record_ban(ip_b_only, 60_000, 1)
+            .expect("dot counter available");
 
         // Also: node_a unbans ip_shared during partition
         let unblocks = node_a.record_unban(ip_shared);
@@ -2294,8 +2524,12 @@ mod tests {
         let ip2 = IpAddr::from([10, 0, 0, 2]);
 
         // Concurrent bans from different nodes
-        let delta1 = node1.record_ban(ip1, 60_000, 1);
-        let delta2 = node2.record_ban(ip2, 60_000, 1);
+        let delta1 = node1
+            .record_ban(ip1, 60_000, 1)
+            .expect("dot counter available");
+        let delta2 = node2
+            .record_ban(ip2, 60_000, 1)
+            .expect("dot counter available");
 
         // Exchange deltas
         node1.merge_delta(&delta2);
@@ -2317,12 +2551,16 @@ mod tests {
         let ip = IpAddr::from([10, 0, 0, 1]);
 
         // Node1 has existing ban, Node2 tries to unban concurrently
-        node1.record_ban(ip, 60_000, 1);
+        node1
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         let initial = node1.export_snapshot();
         node2.restore_snapshot(&initial);
 
         // Node1 refreshes ban (add), Node2 unbans (remove) - concurrent
-        let new_ban = node1.record_ban(ip, 60_000, 2);
+        let new_ban = node1
+            .record_ban(ip, 60_000, 2)
+            .expect("dot counter available");
         let unblocks = node2.record_unban(ip);
         assert_eq!(unblocks.len(), 1);
 
@@ -2349,7 +2587,8 @@ mod tests {
 
         // Each node makes independent operation
         for (idx, node) in nodes.iter().enumerate() {
-            node.record_ban(ip, 60_000, (idx + 1) as u8);
+            node.record_ban(ip, 60_000, (idx + 1) as u8)
+                .expect("dot counter available");
         }
 
         // Gather all snapshots
@@ -2376,7 +2615,9 @@ mod tests {
     fn frame_boundary_split_delimiter() {
         let mesh = AworsetBlocklist::new(7);
         let ip = IpAddr::from([192, 0, 2, 7]);
-        let ban = mesh.record_ban(ip, 60_000, 1);
+        let ban = mesh
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         let snapshot = mesh.export_snapshot();
         let blocks = snapshot.blocks;
         let node1 = AworsetBlocklist::new(1);
@@ -2396,7 +2637,9 @@ mod tests {
     fn frame_boundary_split_across_block_key() {
         let mesh = AworsetBlocklist::new(7);
         let ip = IpAddr::from([192, 0, 2, 7]);
-        let ban = mesh.record_ban(ip, 60_000, 3);
+        let ban = mesh
+            .record_ban(ip, 60_000, 3)
+            .expect("dot counter available");
         let snapshot = mesh.export_snapshot();
         let blocks = snapshot.blocks;
 
@@ -2413,7 +2656,9 @@ mod tests {
     fn frame_boundary_clean_eof() {
         let mesh = AworsetBlocklist::new(7);
         let ip = IpAddr::from([192, 0, 2, 7]);
-        let ban = mesh.record_ban(ip, 60_000, 3);
+        let ban = mesh
+            .record_ban(ip, 60_000, 3)
+            .expect("dot counter available");
 
         // Clean EOF: full frame delivery
         let blocks = mesh.export_snapshot().blocks;
@@ -2426,7 +2671,9 @@ mod tests {
     fn frame_boundary_partial_eof() {
         let mesh = AworsetBlocklist::new(7);
         let ip = IpAddr::from([192, 0, 2, 7]);
-        let ban = mesh.record_ban(ip, 60_000, 3);
+        let ban = mesh
+            .record_ban(ip, 60_000, 3)
+            .expect("dot counter available");
 
         // Partial EOF: verify state preservation after partial frame
         let snapshot = mesh.export_snapshot();
@@ -2442,7 +2689,8 @@ mod tests {
         // Multiple bans should fit in frames correctly
         for i in 0..10 {
             let ip = IpAddr::from([192, 0, 2, (i + 7) as u8]);
-            mesh.record_ban(ip, 60_000, (i + 1) as u8);
+            mesh.record_ban(ip, 60_000, (i + 1) as u8)
+                .expect("dot counter available");
         }
 
         let snapshot = mesh.export_snapshot();
@@ -2461,7 +2709,9 @@ mod tests {
         let ip = IpAddr::from([198, 51, 100, 45]);
 
         // Create a ban that would require larger frame
-        let _ban = mesh.record_ban(ip, 60_000, 1);
+        let _ban = mesh
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
 
         // Verify it works within the frame limits
         let snapshot = mesh.export_snapshot();
@@ -2499,7 +2749,9 @@ mod tests {
     #[test]
     fn snapshot_roundtrip_preserves_tombstone_created_at_epoch() {
         let peer = AworsetBlocklist::new(2);
-        let ban = peer.record_ban(IpAddr::from([192, 0, 2, 90]), 60_000, 1);
+        let ban = peer
+            .record_ban(IpAddr::from([192, 0, 2, 90]), 60_000, 1)
+            .expect("dot counter available");
         let node = AworsetBlocklist::new(1);
         node.set_expected_peers([2]);
         assert!(node.merge_delta(&ban));
@@ -2644,8 +2896,11 @@ mod tests {
         node.set_expected_peers([2]);
         let expired_ip = IpAddr::from([192, 0, 2, 91]);
         let removed_ip = IpAddr::from([192, 0, 2, 92]);
-        let expired = node.record_ban(expired_ip, 1, 1);
-        node.record_ban(removed_ip, 60_000, 1);
+        let expired = node
+            .record_ban(expired_ip, 1, 1)
+            .expect("dot counter available");
+        node.record_ban(removed_ip, 60_000, 1)
+            .expect("dot counter available");
         node.peer_acks.insert(
             2,
             PeerEpoch {
@@ -2723,7 +2978,9 @@ mod gc_lsn_tests {
         let mesh = AworsetBlocklist::new(1);
         mesh.set_expected_peers([2]);
         let ip: IpAddr = "198.51.100.9".parse().unwrap();
-        let ban = mesh.record_ban(ip, 60_000, 1);
+        let ban = mesh
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         let unblock = ClusterUnblockDelta {
             ip,
             dot: ban.dot,
@@ -2797,7 +3054,9 @@ mod gc_lsn_tests {
         mesh.set_signing_seed(seed1);
         let ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 9));
 
-        let ban = mesh.record_ban(ip, 60_000, 2);
+        let ban = mesh
+            .record_ban(ip, 60_000, 2)
+            .expect("dot counter available");
         let snap = mesh.export_snapshot();
         let exported = snap
             .blocks
@@ -3202,6 +3461,112 @@ mod gc_lsn_tests {
         );
     }
 
+    /// F-01: a tombstone-only key still needs a NEW entry slot on re-block
+    /// (F-028 combined capacity). At the cap admission must refuse BEFORE WAL;
+    /// with one free slot admission is active and merge accepts the re-block.
+    #[test]
+    fn tombstone_only_reblock_requires_capacity_slot_at_limit() {
+        use crate::transport::MAX_RECOVERY_ENTRIES;
+        use std::net::Ipv4Addr;
+        use std::sync::Arc;
+        let mk_mesh = || Arc::new(AworsetBlocklist::new(1));
+        let inc = uuid::Uuid::from_u128(0x7171);
+        let ip: IpAddr = "198.51.100.71".parse().unwrap();
+        let key = (ip, 9, inc);
+        let fill = |mesh: &Arc<AworsetBlocklist>, count: usize| {
+            let mut added = 0usize;
+            let mut n = 0u32;
+            while added < count {
+                let addr: IpAddr =
+                    IpAddr::V4(Ipv4Addr::new(10, (n >> 16) as u8, (n >> 8) as u8, n as u8));
+                n += 1;
+                if mesh.merge_delta(&ClusterBlockDelta {
+                    ip: addr,
+                    dot: ClusterDot {
+                        node_id: 9,
+                        incarnation: inc,
+                        counter: 1,
+                    },
+                    created_at_ms: 0,
+                    expires_at_ms: u64::MAX,
+                    tier: 2,
+                    attestation: None,
+                }) {
+                    added += 1;
+                }
+            }
+        };
+        let block = |counter: u64| ClusterBlockDelta {
+            ip,
+            dot: ClusterDot {
+                node_id: 9,
+                incarnation: inc,
+                counter,
+            },
+            created_at_ms: 0,
+            expires_at_ms: u64::MAX,
+            tier: 2,
+            attestation: None,
+        };
+        let unblock = |counter: u64| ClusterUnblockDelta {
+            ip,
+            dot: ClusterDot {
+                node_id: 9,
+                incarnation: inc,
+                counter,
+            },
+            removed_by: 9,
+            attestation: None,
+        };
+        // Produce a tombstone-only key (block then unblock leaves tombstone).
+        let mesh = mk_mesh();
+        assert!(mesh.merge_delta(&block(1)));
+        assert!(mesh.merge_unblock_delta(&unblock(1)));
+        assert!(mesh.entries.get(&key).is_none());
+        assert!(mesh.tombstones.contains_key(&key));
+        // Combined capacity = 1 tombstone + (MAX-1) live entries = MAX.
+        fill(&mesh, MAX_RECOVERY_ENTRIES - 1);
+        assert_eq!(mesh.occupied_capacity(), MAX_RECOVERY_ENTRIES);
+        assert!(
+            matches!(
+                mesh.reserve_entry(key, AdmissionKind::Block),
+                ReserveOutcome::AtCapacity
+            ),
+            "tombstone-only re-block must be refused at capacity before WAL"
+        );
+        assert!(
+            !mesh.merge_delta(&block(2)),
+            "merge must agree with admission: new entry at capacity refused"
+        );
+
+        // With one slot free, admission is active and the re-block merges.
+        let mesh2 = mk_mesh();
+        assert!(mesh2.merge_delta(&block(1)));
+        assert!(mesh2.merge_unblock_delta(&unblock(1)));
+        fill(&mesh2, MAX_RECOVERY_ENTRIES - 2);
+        assert_eq!(mesh2.occupied_capacity(), MAX_RECOVERY_ENTRIES - 1);
+        let slot = match mesh2.reserve_entry(key, AdmissionKind::Block) {
+            ReserveOutcome::Admitted(slot) => slot,
+            ReserveOutcome::Busy => panic!("unexpected Busy"),
+            ReserveOutcome::AtCapacity => panic!("one free slot must admit re-block"),
+        };
+        assert!(slot.active);
+        // Plain merge has no ownership token: handoff must be tied to token,
+        // so it is refused at the ceiling (reservation counts in capacity).
+        assert!(!mesh2.merge_delta(&block(2)));
+        assert!(mesh2.merge_delta_reserved(&block(2), &slot));
+        slot.commit();
+        assert_eq!(mesh2.occupied_capacity(), MAX_RECOVERY_ENTRIES);
+    }
+
+    fn admitted(out: ReserveOutcome) -> AdmissionReservation {
+        match out {
+            ReserveOutcome::Admitted(slot) => slot,
+            ReserveOutcome::Busy => panic!("unexpected Busy"),
+            ReserveOutcome::AtCapacity => panic!("unexpected AtCapacity"),
+        }
+    }
+
     /// A-002: reservations hold capacity until commit or drop, and never
     /// reserve a slot for an already-tracked key (monotonic updates).
     #[test]
@@ -3213,21 +3578,16 @@ mod gc_lsn_tests {
         let ip: IpAddr = "198.51.100.61".parse().unwrap();
         let inc = uuid::Uuid::from_u128(0x6161);
 
-        let slot = mesh
-            .reserve_entry((ip, 9, inc))
-            .expect("fresh key must be reservable");
+        let slot = admitted(mesh.reserve_entry((ip, 9, inc), AdmissionKind::Block));
         // A second reservation for a different fresh key is fine while the
         // first is held (both count against the same cap).
         let ip2: IpAddr = "198.51.100.62".parse().unwrap();
-        let slot2 = mesh.reserve_entry((ip2, 9, inc)).expect("second slot");
-        // Same key: inactive guard, no capacity consumed.
-        let same = mesh
-            .reserve_entry((ip, 9, inc))
-            .expect("existing key is always admissible");
-        assert!(
-            !same.active,
-            "a reserved key must not consume a second slot"
-        );
+        let slot2 = admitted(mesh.reserve_entry((ip2, 9, inc), AdmissionKind::Block));
+        // Same key while owner holds it: Busy (never admitted unowned).
+        assert!(matches!(
+            mesh.reserve_entry((ip, 9, inc), AdmissionKind::Block),
+            ReserveOutcome::Busy
+        ));
 
         // Fill remaining capacity (two slots are reserved).
         let mut added = 0usize;
@@ -3250,10 +3610,13 @@ mod gc_lsn_tests {
             }
         }
         assert_eq!(added + 2, MAX_RECOVERY_ENTRIES);
-        assert!(
-            mesh.reserve_entry(("10.201.0.2".parse().unwrap(), 9, inc))
-                .is_none()
-        );
+        assert!(matches!(
+            mesh.reserve_entry(
+                ("10.201.0.2".parse().unwrap(), 9, inc),
+                AdmissionKind::Block
+            ),
+            ReserveOutcome::AtCapacity
+        ));
 
         slot.commit();
         assert_eq!(
@@ -3271,8 +3634,10 @@ mod gc_lsn_tests {
         );
 
         // Drop without commit releases the slot as well.
-        let slot3 = mesh.reserve_entry(("10.202.0.1".parse().unwrap(), 9, inc));
-        assert!(slot3.is_some(), "commit freed the reserved slots");
+        let slot3 = admitted(mesh.reserve_entry(
+            ("10.202.0.1".parse().unwrap(), 9, inc),
+            AdmissionKind::Block,
+        ));
         drop(slot3);
         assert_eq!(
             mesh.reserved_entries
@@ -3280,5 +3645,191 @@ mod gc_lsn_tests {
             0,
             "dropped reservation must not leak capacity"
         );
+    }
+
+    /// RS-AUDIT-003 + P1: concurrent callers reserving the SAME key yield
+    /// exactly one active owner; all competitors get Busy (never admitted
+    /// without owning capacity). reserved_entries matches active owners.
+    #[test]
+    fn concurrent_same_key_reservation_has_single_owner() {
+        use std::sync::{Arc, Barrier};
+        let mesh = Arc::new(AworsetBlocklist::new(5));
+        let key = (
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 210, 0, 1)),
+            5u32,
+            Uuid::from_u128(0x5A5A),
+        );
+        let n = 16;
+        let barrier = Arc::new(Barrier::new(n));
+        let handles: Vec<_> = (0..n)
+            .map(|_| {
+                let mesh = Arc::clone(&mesh);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    mesh.reserve_entry(key, AdmissionKind::Block)
+                })
+            })
+            .collect();
+        let outcomes: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().expect("join"))
+            .collect();
+        let mut active = Vec::new();
+        let mut busy = 0usize;
+        for out in outcomes {
+            match out {
+                ReserveOutcome::Admitted(g) => {
+                    assert!(g.active);
+                    active.push(g);
+                }
+                ReserveOutcome::Busy => busy += 1,
+                ReserveOutcome::AtCapacity => panic!("unexpected capacity refusal"),
+            }
+        }
+        assert_eq!(active.len(), 1, "one key => at most one active owner");
+        assert_eq!(busy, n - 1, "all competitors must be Busy, not admitted");
+        assert_eq!(
+            mesh.reserved_entries.load(Ordering::SeqCst),
+            1,
+            "global reservation count must match active unique reservations"
+        );
+        assert_eq!(mesh.reserved_keys.len(), 1);
+        active.pop().expect("owner").commit();
+        assert_eq!(mesh.reserved_entries.load(Ordering::SeqCst), 0);
+        assert_eq!(mesh.reserved_keys.len(), 0);
+
+        // Sustained concurrent reserve/commit on distinct keys never
+        // underflows and always settles to zero.
+        let mesh2 = Arc::new(AworsetBlocklist::new(6));
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let mesh = Arc::clone(&mesh2);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for round in 0..100u32 {
+                        let key = (
+                            std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                                10,
+                                211,
+                                (i * 16 + round / 16) as u8,
+                                (round % 16) as u8,
+                            )),
+                            6u32,
+                            Uuid::from_u128(round as u128),
+                        );
+                        match mesh.reserve_entry(key, AdmissionKind::Block) {
+                            ReserveOutcome::Admitted(g) if g.active => g.commit(),
+                            ReserveOutcome::Admitted(_) | ReserveOutcome::Busy => {}
+                            ReserveOutcome::AtCapacity => panic!("unexpected capacity"),
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("join2");
+        }
+        assert_eq!(mesh2.reserved_entries.load(Ordering::SeqCst), 0);
+        assert_eq!(mesh2.reserved_keys.len(), 0);
+    }
+
+    /// Reviewer P1 deterministic reproduction: with one free slot, owner A
+    /// reserves K; competitor B gets Busy (never admitted unowned); A drops
+    /// (WAL failed); C consumes the slot; B cannot have journalled or merged.
+    #[test]
+    fn competing_reservation_busy_prevents_wal_crdt_divergence() {
+        use crate::transport::MAX_RECOVERY_ENTRIES;
+        use std::net::Ipv4Addr;
+        use std::sync::Arc;
+        let mesh = Arc::new(AworsetBlocklist::new(1));
+        let inc = Uuid::from_u128(0x8181);
+        let mut n = 0u32;
+        let mut added = 0usize;
+        while added < MAX_RECOVERY_ENTRIES - 1 {
+            let addr: IpAddr =
+                IpAddr::V4(Ipv4Addr::new(10, (n >> 16) as u8, (n >> 8) as u8, n as u8));
+            n += 1;
+            if mesh.merge_delta(&ClusterBlockDelta {
+                ip: addr,
+                dot: ClusterDot {
+                    node_id: 9,
+                    incarnation: inc,
+                    counter: 1,
+                },
+                created_at_ms: 0,
+                expires_at_ms: u64::MAX,
+                tier: 2,
+                attestation: None,
+            }) {
+                added += 1;
+            }
+        }
+        let k1 = ("198.51.100.81".parse().unwrap(), 9, inc);
+        let k2 = ("198.51.100.82".parse().unwrap(), 9, inc);
+        let a = admitted(mesh.reserve_entry(k1, AdmissionKind::Block));
+        assert!(a.active);
+        assert!(
+            matches!(
+                mesh.reserve_entry(k1, AdmissionKind::Block),
+                ReserveOutcome::Busy
+            ),
+            "B must not be admitted without owning a reservation"
+        );
+        drop(a); // A's WAL failed: slot freed.
+        let c = admitted(mesh.reserve_entry(k2, AdmissionKind::Block));
+        let delta_c = ClusterBlockDelta {
+            ip: k2.0,
+            dot: ClusterDot {
+                node_id: 9,
+                incarnation: inc,
+                counter: 1,
+            },
+            created_at_ms: 0,
+            expires_at_ms: u64::MAX,
+            tier: 2,
+            attestation: None,
+        };
+        assert!(mesh.merge_delta_reserved(&delta_c, &c));
+        c.commit();
+        assert_eq!(mesh.occupied_capacity(), MAX_RECOVERY_ENTRIES);
+        // B never admitted; if it had proceeded, merge would have failed now.
+        assert!(!mesh.merge_delta(&ClusterBlockDelta {
+            ip: k1.0,
+            dot: ClusterDot {
+                node_id: 9,
+                incarnation: inc,
+                counter: 1,
+            },
+            created_at_ms: 0,
+            expires_at_ms: u64::MAX,
+            tier: 2,
+            attestation: None,
+        }));
+        assert_eq!(mesh.reserved_entries.load(Ordering::SeqCst), 0);
+        assert_eq!(mesh.reserved_keys.len(), 0);
+    }
+
+    /// RS-AUDIT-003 (7.2) / F-03: the terminal dot counter value u64::MAX is
+    /// reserved and never issued; the highest issued dot is u64::MAX - 1, and
+    /// further mutations are refused instead of reusing duplicate identities.
+    #[test]
+    fn dot_counter_exhaustion_refuses_mutation() {
+        let mesh = AworsetBlocklist::new(5);
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 212, 0, 1));
+        mesh.next_dot_counter.store(u64::MAX - 1, Ordering::SeqCst);
+        let last = mesh.prepare_ban(ip, 60_000, 1).expect("last dot available");
+        assert_eq!(
+            last.dot.counter,
+            u64::MAX - 1,
+            "u64::MAX is reserved; the final issued dot is u64::MAX - 1"
+        );
+        assert!(
+            mesh.prepare_ban(ip, 60_000, 1).is_none(),
+            "exhausted counter must refuse, not duplicate u64::MAX"
+        );
+        assert!(mesh.record_ban(ip, 60_000, 1).is_none());
     }
 }

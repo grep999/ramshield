@@ -641,7 +641,7 @@ fn handle_get_status(req: Request, ctx: &RequestContext<'_>) -> Response {
     }
 }
 
-fn handle_report_connection(req: Request, ctx: &RequestContext<'_>) -> Response {
+pub(crate) fn handle_report_connection(req: Request, ctx: &RequestContext<'_>) -> Response {
     let RequestContext {
         engine,
         event_tx,

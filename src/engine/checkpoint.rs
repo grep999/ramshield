@@ -694,9 +694,13 @@ mod tests {
     fn checkpoint_roundtrip_preserves_mesh_dots_and_tombstones() {
         let mesh = ramshield_mesh::aworset::AworsetBlocklist::new(7);
         let ip = IpAddr::from([192, 0, 2, 101]);
-        let first = mesh.record_ban(ip, 60_000, 1);
+        let first = mesh
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         let peer = ramshield_mesh::aworset::AworsetBlocklist::new(8);
-        let concurrent = peer.record_ban(ip, 60_000, 2);
+        let concurrent = peer
+            .record_ban(ip, 60_000, 2)
+            .expect("dot counter available");
         mesh.merge_delta(&concurrent);
         mesh.merge_unblock_delta(&ramshield_mesh::aworset::ClusterUnblockDelta {
             ip,

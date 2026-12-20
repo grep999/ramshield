@@ -246,6 +246,17 @@ impl Wal {
         Ok(())
     }
 
+    /// Test seam (F-INT-08): make the next `append` fail with injected ENOSPC
+    /// and poison the writer. Compiled only for storage unit tests or the
+    /// opt-in `test-support` feature (never in the production default API).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_next_diskfull_for_testing(&self) {
+        let guard = self.guard.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(inner) = guard.as_ref() {
+            inner.fail_next_diskfull();
+        }
+    }
+
     /// True if the underlying handle is poisoned (rotation failure etc.).
     pub fn is_poisoned(&self) -> bool {
         self.guard

@@ -20,5 +20,9 @@ tempfile = "3"
 proptest = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 
+[features]
+# Opt-in fault-injection seam for dependent crates' tests only.
+test-support = []
+
 [lints]
 workspace = true

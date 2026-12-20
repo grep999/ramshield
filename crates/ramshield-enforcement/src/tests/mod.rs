@@ -2114,6 +2114,185 @@ async fn cidr_refresh_at_ceiling_is_accepted() {
 /// F-INV-013: CRDT merge failure after WAL sync must report committed=true.
 /// The WAL record is durable (append_mesh_wal already synced), so the result
 /// must say committed=true, applied=false, with an error — not committed=false.
+/// RS-AUDIT-002 / F-06: the unblock-only path (tombstone for one origin while
+/// another origin dot still blocks the IP) routes WAL append/sync failures
+/// through wal_failure(): a failed command mutates no CRDT or Store state,
+/// the surviving origin remains effective, the writer reopens in-process, and
+/// later successful unblocks update the effective state correctly.
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn unblock_only_wal_failure_reopens_without_daemon_restart() {
+    use ramshield_mesh::aworset::{
+        AworsetBlocklist, ClusterBlockDelta, ClusterDot, ClusterUnblockDelta,
+    };
+    let dir =
+        std::env::temp_dir().join(format!("rs_enf_unblock_only_poison_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mesh = Arc::new(AworsetBlocklist::new(7));
+    let mut s = svc_with_tiny_wal(&dir).with_mesh_blocklist(Arc::clone(&mesh));
+    let target: IpAddr = "10.62.0.2".parse().unwrap();
+    // Local block creates origin dot 1 (node 7) and active Store/blocked state.
+    s.enforce(block_cmd(target, 60)).await.unwrap();
+    assert!(s.blocked_ips.contains(&target));
+    assert!(s.store.get_all_blocked_ips().contains(&target));
+    // Second independent origin dot for the same IP, then remove only that one.
+    let foreign_dot = ClusterDot {
+        node_id: 8,
+        incarnation: Uuid::new_v4(),
+        counter: 1,
+    };
+    assert!(mesh.merge_delta(&ClusterBlockDelta {
+        ip: target,
+        dot: foreign_dot,
+        created_at_ms: 1,
+        expires_at_ms: u64::MAX,
+        tier: 2,
+        attestation: None,
+    }));
+    let delta = ClusterUnblockDelta {
+        ip: target,
+        dot: foreign_dot,
+        removed_by: 9,
+        attestation: None,
+    };
+    assert!(
+        mesh.would_be_blocked_after_unblock(&delta, 0),
+        "the surviving origin must still block the IP"
+    );
+
+    // Poison the next rotation target: the unblock-only append will fail.
+    let next_seg = next_segment_path(&dir);
+    std::fs::create_dir_all(&next_seg).unwrap();
+    let result = s.persist_and_merge_unblock_only(&delta).await;
+    assert!(result.is_err(), "poisoned WAL append must fail");
+    assert!(
+        mesh.needs_merge_unblock(&delta),
+        "failed command must not merge a tombstone"
+    );
+    assert!(
+        mesh.export_snapshot().unblocks.is_empty(),
+        "failed command must leave tombstone list empty"
+    );
+    assert!(
+        mesh.is_blocked(&target, 0),
+        "surviving origin must remain effective in the CRDT"
+    );
+    assert!(
+        s.blocked_ips.contains(&target) && s.store.get_all_blocked_ips().contains(&target),
+        "failed command must not release Store projection"
+    );
+    assert!(s.wal.as_ref().unwrap().is_poisoned());
+
+    // Clear the obstruction; the failure handler must reopen in-process. The
+    // next retry either completes the reopen-failed command attempt or succeeds.
+    std::fs::remove_dir_all(&next_seg).unwrap();
+    let mut merged = false;
+    for _ in 0..4 {
+        if s.persist_and_merge_unblock_only(&delta).await.is_ok() {
+            merged = true;
+            break;
+        }
+    }
+    assert!(merged, "writer must recover without restart after poison");
+    assert!(!s.wal.as_ref().unwrap().is_poisoned());
+    assert!(s.store.get_all_blocked_ips().contains(&target));
+    let snap = mesh.export_snapshot();
+    assert_eq!(snap.unblocks.len(), 1, "one origin tombstone merged");
+    assert!(
+        snap.blocks.iter().any(|b| b.ip == target),
+        "surviving origin entry still blocks the IP"
+    );
+    assert!(
+        mesh.is_blocked(&target, 0),
+        "effective state remains blocked while one origin survives"
+    );
+
+    // Later successful unblocks: remove the surviving origin through the
+    // normal unblock path; the effective CRDT and Store state must clear.
+    s.enforce(unblock_cmd(target)).await.unwrap();
+    assert!(
+        !mesh.is_blocked(&target, 0),
+        "after all origins are removed the CRDT is no longer blocked"
+    );
+    assert!(
+        !s.blocked_ips.contains(&target),
+        "after all origins are removed the projection is released"
+    );
+    assert!(
+        !s.store.get_all_blocked_ips().contains(&target),
+        "after all origins are removed the Store is no longer blocked"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// F-INT-08: an ENOSPC write failure during a mesh mutation must not produce
+/// a false durable ACK: the command fails, no CRDT/Store mutation happens, no
+/// WAL record is durable, and the poisoned writer is reopened in-process so
+/// the next mesh mutation succeeds without restart.
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn disk_full_during_mesh_mutation_no_false_durable_ack() {
+    use ramshield_mesh::aworset::AworsetBlocklist;
+    let dir = std::env::temp_dir().join(format!("rs_enf_diskfull_mesh_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().unwrap(),
+            false,
+            ramshield_types::Durability::None,
+            64,
+            0,
+        )
+        .unwrap(),
+    );
+    let mesh = Arc::new(AworsetBlocklist::new(7));
+    let mut s = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+    let target: IpAddr = "10.63.0.1".parse().unwrap();
+    // First successful mutation creates a segment for the log.
+    let warm: IpAddr = "10.63.0.2".parse().unwrap();
+    s.enforce(block_cmd(warm, 60)).await.unwrap();
+    let journal_len_before = wal.replay().unwrap().len();
+
+    wal.fail_next_diskfull_for_testing();
+    let result = s.enforce(block_cmd(target, 60)).await;
+    assert!(result.is_err(), "disk-full append must fail the command");
+    assert!(
+        !s.blocked_ips.contains(&target),
+        "no Store mutation on a failed durable append"
+    );
+    assert!(
+        mesh.export_snapshot().blocks.is_empty()
+            || !mesh.export_snapshot().blocks.iter().any(|b| b.ip == target),
+        "no CRDT mutation on a failed durable append"
+    );
+    assert_eq!(
+        wal.replay().unwrap().len(),
+        journal_len_before,
+        "no durable record may be written for the failed mutation"
+    );
+
+    // The handler must have reopened the poisoned writer in-process.
+    let mut recovered = false;
+    for octet in 3..=5u8 {
+        let next: IpAddr = std::net::Ipv4Addr::new(10, 63, 0, octet).into();
+        if s.enforce(block_cmd(next, 60)).await.is_ok() {
+            recovered = true;
+            assert!(s.blocked_ips.contains(&next));
+            break;
+        }
+    }
+    assert!(
+        recovered,
+        "writer must recover without restart after ENOSPC"
+    );
+    assert!(!wal.is_poisoned());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "mesh")]
 #[tokio::test]
 async fn crdt_merge_failure_reports_committed_true() {

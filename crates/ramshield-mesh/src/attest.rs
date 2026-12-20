@@ -24,10 +24,15 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 pub const OP_ATTEST_DOMAIN: &str = "ramshield-mesh-op-attest-v1";
 
 /// Canonical bytes a `Block` attestation signs.
+///
+/// F-09/RS-AUDIT-001: hand-written infallible JSON-array encoding (same bytes
+/// as the previous serde_json tuple serialization; asserted by golden test
+/// `payload_bytes_match_serde_json_golden`). No Result, no panic, no shared
+/// empty fallback on a serialization error path.
 pub fn block_payload(delta: &ClusterBlockDelta) -> Vec<u8> {
-    serde_json::to_vec(&(
+    format!(
+        "[\"{}\",\"block\",\"{}\",{},\"{}\",{},{},{},{}]",
         OP_ATTEST_DOMAIN,
-        "block",
         delta.ip,
         delta.dot.node_id,
         delta.dot.incarnation,
@@ -35,8 +40,8 @@ pub fn block_payload(delta: &ClusterBlockDelta) -> Vec<u8> {
         delta.created_at_ms,
         delta.expires_at_ms,
         delta.tier,
-    ))
-    .expect("primitive tuple serialization cannot fail")
+    )
+    .into_bytes()
 }
 
 /// Canonical bytes an `Unblock` attestation signs.
@@ -44,16 +49,16 @@ pub fn block_payload(delta: &ClusterBlockDelta) -> Vec<u8> {
 /// The signer is the node PERFORMING the removal (`removed_by`), not the
 /// author of the removed dot: `dot` is the observed-remove high-water mark.
 pub fn unblock_payload(removed_by: u32, delta: &ClusterUnblockDelta) -> Vec<u8> {
-    serde_json::to_vec(&(
+    format!(
+        "[\"{}\",\"unblock\",{},\"{}\",{},\"{}\",{}]",
         OP_ATTEST_DOMAIN,
-        "unblock",
         removed_by,
         delta.ip,
         delta.dot.node_id,
         delta.dot.incarnation,
         delta.dot.counter,
-    ))
-    .expect("primitive tuple serialization cannot fail")
+    )
+    .into_bytes()
 }
 
 pub fn sign_block(signing: &SigningKey, delta: &ClusterBlockDelta) -> String {
@@ -112,6 +117,74 @@ mod tests {
             tier: 2,
             attestation: None,
         }
+    }
+
+    #[test]
+    fn payload_bytes_match_serde_json_golden() {
+        let b = block();
+        let expected_block = serde_json::to_vec(&(
+            OP_ATTEST_DOMAIN,
+            "block",
+            b.ip,
+            b.dot.node_id,
+            b.dot.incarnation,
+            b.dot.counter,
+            b.created_at_ms,
+            b.expires_at_ms,
+            b.tier,
+        ))
+        .expect("serde_json tuple");
+        assert_eq!(block_payload(&b), expected_block);
+        let u = ClusterUnblockDelta {
+            ip: b.ip,
+            dot: b.dot,
+            removed_by: 9,
+            attestation: None,
+        };
+        let expected_unblock = serde_json::to_vec(&(
+            OP_ATTEST_DOMAIN,
+            "unblock",
+            9u32,
+            u.ip,
+            u.dot.node_id,
+            u.dot.incarnation,
+            u.dot.counter,
+        ))
+        .expect("serde_json tuple");
+        assert_eq!(unblock_payload(9, &u), expected_unblock);
+        // IPv6 fixture: Display/serde compatibility for canonical bytes.
+        let mut v6 = block();
+        v6.ip = IpAddr::V6("2001:db8::11".parse().expect("v6"));
+        let expected_v6 = serde_json::to_vec(&(
+            OP_ATTEST_DOMAIN,
+            "block",
+            v6.ip,
+            v6.dot.node_id,
+            v6.dot.incarnation,
+            v6.dot.counter,
+            v6.created_at_ms,
+            v6.expires_at_ms,
+            v6.tier,
+        ))
+        .expect("serde_json v6 tuple");
+        assert_eq!(block_payload(&v6), expected_v6);
+        let u6 = ClusterUnblockDelta {
+            ip: v6.ip,
+            dot: v6.dot,
+            removed_by: 9,
+            attestation: None,
+        };
+        let expected_u6 = serde_json::to_vec(&(
+            OP_ATTEST_DOMAIN,
+            "unblock",
+            9u32,
+            u6.ip,
+            u6.dot.node_id,
+            u6.dot.incarnation,
+            u6.dot.counter,
+        ))
+        .expect("serde_json v6 unblock tuple");
+        assert_eq!(unblock_payload(9, &u6), expected_u6);
     }
 
     #[test]
