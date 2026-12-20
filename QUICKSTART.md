@@ -11,6 +11,23 @@ Install RamShield and have it actively mitigating attacks in under 30 minutes.
 
 No kernel capabilities or XDP setup needed — safe mode runs entirely in userspace.
 
+## Step 0: Install cosign (1 minute)
+
+The installer verifies the release's Sigstore signature before unpacking. Install
+the `cosign` CLI once (full instructions:
+[Sigstore docs](https://docs.sigstore.dev/cosign/system_config/installation/)):
+
+```bash
+case "$(uname -m)" in
+  x86_64|amd64) COSIGN_ARCH=amd64 ;;
+  aarch64|arm64) COSIGN_ARCH=arm64 ;;
+  *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+curl -fsSL -o /tmp/cosign "https://github.com/sigstore/cosign/releases/latest/download/cosign-linux-${COSIGN_ARCH}"
+SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" install -m 0755 /tmp/cosign /usr/local/bin/cosign && rm /tmp/cosign
+cosign version
+```
+
 ## Step 1: One-Command Install (2 minutes)
 
 ```bash
