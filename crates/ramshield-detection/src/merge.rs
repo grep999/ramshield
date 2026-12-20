@@ -270,7 +270,9 @@ impl DetectionEngine {
         // so a ghost in subnet_index would leak forever — no eviction path
         // will ever clean it.  Gate on stored to prevent the leak.
         if stored {
-            self.store.update_subnet_index(ip, sk, false);
+            // A-009: serialized against eviction (inner shard lock held while
+            // the membership is inserted); no ghost after a concurrent remove.
+            self.store.index_subnet_if_present(ip, sk);
         }
         // block emitted even when already blocked: caller relies on the
         // enforcement dedup to refresh TTL (semantics preserved from pre-fix).

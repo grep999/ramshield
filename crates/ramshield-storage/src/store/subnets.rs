@@ -141,6 +141,25 @@ impl Store {
             .count() as u64
     }
 
+    /// A-009: add IP to the reverse index ONLY while its primary Store record
+    /// is live, serialized against removal by holding the inner shard read
+    /// guard across the index update. Removal/eviction holds the inner shard
+    /// write guard and then updates the index (lock order inner -> index);
+    /// this matches that order, so a delayed writer either indexes before the
+    /// eviction removes the membership, or observes the record gone and skips.
+    /// No ghost membership can survive an eviction.
+    pub fn index_subnet_if_present(&self, ip_key: IpAddr, subnet_key: Option<SubnetKey>) {
+        let Some(sk) = subnet_key else { return };
+        let Some(record) = self.inner.get(&ip_key) else {
+            return;
+        };
+        if record.is_expired() {
+            return;
+        }
+        // Inner shard guard is still held: same shard as remove()/evict().
+        self.update_subnet_index(ip_key, Some(sk), false);
+    }
+
     /// Update the reverse index for subnet lookups. Call after inserting/updating an IP record.
     pub const MAX_SUBNET_INDEX_KEYS: usize = 131_072;
 
@@ -312,6 +331,45 @@ mod window_tests {
             1,
             "the refused key must be counted, not dropped silently"
         );
+    }
+
+    /// A-009: a delayed reverse-index insertion after eviction must leave no
+    /// ghost; a live record gets its membership.
+    #[test]
+    fn delayed_index_insert_after_eviction_leaves_no_ghost() {
+        let store = Store::new(4);
+        let ip: std::net::IpAddr = "198.51.100.9".parse().unwrap();
+        let sk = crate::subnet_key_u128(ip).unwrap();
+        // 1) Primary published, then evicted before the index write resumes.
+        store
+            .insert(ip, Value::Counter(1), None, 1024 * 1024)
+            .unwrap();
+        store.remove(&ip);
+        store.index_subnet_if_present(ip, Some(sk));
+        assert_eq!(store.subnet_member_count(sk), 0, "ghost membership");
+        assert_eq!(
+            store
+                .subnet_index_len
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "ghost subnet key leaked into the index"
+        );
+        // 2) Live record: membership is added.
+        store
+            .insert(ip, Value::Counter(1), None, 1024 * 1024)
+            .unwrap();
+        store.index_subnet_if_present(ip, Some(sk));
+        assert_eq!(store.subnet_member_count(sk), 1);
+        // 3) Eviction of that live record clears the membership (no ghost).
+        store.remove(&ip);
+        assert_eq!(store.subnet_member_count(sk), 0);
+        // 4) Expired primary reads as absent: no membership.
+        store
+            .insert(ip, Value::Counter(1), Some(0), 1024 * 1024)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        store.index_subnet_if_present(ip, Some(sk));
+        assert_eq!(store.subnet_member_count(sk), 0);
     }
 
     /// A-003: the reverse index must keep 0.0.0.0/24 and ::/64 membership
