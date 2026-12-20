@@ -57,3 +57,37 @@ Rules:
 ## Compatibility decision
 
 Wire version bump is required; old HMAC frames are rejected. No plaintext private keys in peer config.
+## F-023 per-operation attestation: rotation and revocation policy (implemented scope)
+
+Envelope identity and per-operation origin authorship are separate proofs:
+the envelope authenticates the relaying peer; `ClusterBlockDelta.attestation`
+and `ClusterUnblockDelta.attestation` authenticate the authoring node. The
+attestation key is the Ed25519 seed in `mesh.auth_key`, the same identity the
+transport uses (boot seeds `AworsetBlocklist` from it before binding the mesh
+handle). Verification resolves the key by `dot.node_id` (Block) or
+`removed_by` (Unblock); an unknown node id is rejected — no fallback key, no
+self-asserted identity.
+
+- Rotation: change the peer's `node_id`/`incarnation` together with the new
+  auth_key on EVERY peer in one config rollout, then restart. Operations
+  authored under the old identity are stale: their origin id is no longer a
+  configured peer, so wire verification fails closed (fail-safe, not
+  fail-open). There is no dual-verify window for author attestations; this
+  is deliberate — a dual key window would let a revoked node keep authoring
+  valid operations.
+- Revocation: remove the peer (or its key) from all configs and restart.
+  Queued/relayed frames from the revoked id are rejected on ingress; stored
+  attestations in local WAL/CRDT remain as historical evidence but cannot
+  grant new authority.
+- Key rotation WITHIN one node_id (without a new incarnation) is NOT
+  supported by the current wire format: an old operation signed by the old
+  key and replayed after the key change fails verification, which is safe but
+  loses those operations. Use a new incarnation/node_id for clean rotation.
+- Revocation epoch (explicit `membership_epoch` bound into every operation)
+  is NOT implemented — the configured peer-key set is the membership list.
+  Add it only with owner approval when dynamic membership without restarts
+  is required.
+
+ponytail: config-level membership is enough while mesh is optional and
+disabled in production; a dynamic epoch needs a wire-format bump and
+cross-node rollout design.
