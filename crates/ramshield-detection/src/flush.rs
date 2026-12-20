@@ -60,7 +60,10 @@ impl DetectionEngine {
                 // (v4) or /64 (v6) network from the subnet key itself.
                 // ponytail: v6 keys carry the full /64 in low 64 bits; a
                 // from_key constructor on IpNetwork would avoid this branch.
-                if sk <= 0xFFFF_FFFF {
+                // A-003: IPv4 keys carry SUBNET_KEY_V4_TAG (bit 32) above
+                // the /24; IPv6 keys have low 64 = 0. Test the tag, not the
+                // magnitude (a tagged 0.0.0.0/24 or any /24 exceeds u32::MAX).
+                if sk & ramshield_storage::SUBNET_KEY_V4_TAG != 0 {
                     let o = [
                         (sk >> 24) as u8,
                         (sk >> 16) as u8,

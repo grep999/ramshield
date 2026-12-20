@@ -124,6 +124,10 @@ impl DetectionEngine {
     /// fanout). Revisit if pre_aggs_max_size tuning becomes an SLO.
     pub(crate) fn batch_processor_loop_from(&self, rx: Arc<Receiver<ConnectionEvent>>) {
         let mut local: HashMap<IpAddr, IpAgg> = HashMap::new();
+        // A-005: monotonic time the first event of the current local batch
+        // was collected; carried into merge_local so the rate window covers
+        // worker-local buffering time.
+        let mut local_start_ns: u64 = 0;
         loop {
             if self.shutdown.load(Ordering::Acquire) {
                 // P2 fix (F9): events sitting in pre_aggs at exit (up to one
@@ -131,7 +135,7 @@ impl DetectionEngine {
                 // store; WAL persists blocks, not counts. Final flush on the
                 // way out; the single-flusher CAS gate makes N concurrent
                 // exit-flushes safe (one drains, others no-op).
-                self.merge_local(&mut local);
+                self.merge_local_started(&mut local, local_start_ns);
                 self.flush_pre_aggs_to_store();
                 info!("Batch processor shutting down");
                 break;
@@ -145,11 +149,16 @@ impl DetectionEngine {
 
             // Drain events into the worker-local buffer — no shared lock.
             match rx.recv_timeout(window) {
-                Ok(ev) => self.absorb_or_emergency(&mut local, &ev, emergency_threshold),
+                Ok(ev) => {
+                    if local.is_empty() {
+                        local_start_ns = mono_ns();
+                    }
+                    self.absorb_or_emergency(&mut local, &ev, emergency_threshold)
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     // Senders all gone: deliver what we hold, then exit.
-                    self.merge_local(&mut local);
+                    self.merge_local_started(&mut local, local_start_ns);
                     self.flush_pre_aggs_to_store();
                     break;
                 }
@@ -164,7 +173,12 @@ impl DetectionEngine {
                     break;
                 }
                 match rx.try_recv() {
-                    Ok(ev) => self.absorb_or_emergency(&mut local, &ev, emergency_threshold),
+                    Ok(ev) => {
+                        if local.is_empty() {
+                            local_start_ns = mono_ns();
+                        }
+                        self.absorb_or_emergency(&mut local, &ev, emergency_threshold)
+                    }
                     Err(_) => break,
                 }
             }
@@ -175,7 +189,8 @@ impl DetectionEngine {
                 || self
                     .pre_aggs_needs_flush_due_to_timeout(cfg.detection.pre_aggs_flush_interval_ms)
             {
-                self.merge_local(&mut local);
+                self.merge_local_started(&mut local, local_start_ns);
+                local_start_ns = 0;
                 self.flush_pre_aggs_to_store();
             }
         }

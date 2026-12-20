@@ -6,11 +6,29 @@ impl DetectionEngine {
     /// consolidation across workers uses IpAgg::merge_with, so the batch
     /// that reaches flush_batch keeps the exact old cross-worker semantics
     /// (one entry per IP per flush window, summed counts).
+    #[cfg(test)]
     pub(crate) fn merge_local(&self, local: &mut HashMap<IpAddr, IpAgg>) {
+        // Legacy/direct callers have no worker-local start.
+        self.merge_local_started(local, 0);
+    }
+
+    /// A-005: merge a worker-local buffer whose earliest event was collected
+    /// at `start_ns` (monotonic). The batch rate window opens when the FIRST
+    /// event entered worker-local storage, not when the buffer reached the
+    /// shared map: worker-local collection time is part of the measured
+    /// interval. `start_ns == 0` falls back to mono_ns() at merge (legacy
+    /// callers/tests with no local window).
+    ///
+    /// Multi-worker: the shared start is the EARLIEST local start still
+    /// contributing to the current batch (min-combine), i.e. the union window
+    /// of all workers' events in the batch.
+    pub(crate) fn merge_local_started(&self, local: &mut HashMap<IpAddr, IpAgg>, start_ns: u64) {
         if local.is_empty() {
             return;
         }
         let max_entries = self.config.load().detection.pre_aggs_max_size;
+        // 0 = unknown local start: never lower an existing shared start.
+        let local_start = (start_ns != 0).then_some(start_ns);
 
         // ONE lock acquisition for the whole drain.
         //
@@ -29,15 +47,10 @@ impl DetectionEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        // Open/extend the rate observation window from the worker-local
+        // collection start (A-005): earliest contributor wins.
+        self.note_batch_start(local_start);
         for (ip, agg) in local.drain() {
-            // Open the rate observation window at the FIRST event that lands
-            // in an empty shared map: the batch's window is measured from its
-            // first event, never from flush scheduling.
-            if self.pre_aggs.is_empty() {
-                self.pre_aggs_batch_start_ns
-                    .compare_exchange(0, mono_ns(), Ordering::Relaxed, Ordering::Relaxed)
-                    .ok();
-            }
             // The shared map is full and this is a new key: flush to make
             // room. The current aggregate remains owned locally until there
             // is room, so pressure never drops counts.
@@ -64,12 +77,9 @@ impl DetectionEngine {
                 // instead of letting the tail re-stamp "now" and dividing a
                 // full count by a microsecond window.
                 if let Some(consumed) = self.flush_pre_aggs_locked() {
-                    let _ = self.pre_aggs_batch_start_ns.compare_exchange(
-                        0,
-                        consumed,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    );
+                    // The tail keys of this drain accumulated over the same
+                    // span as the flushed aggregates: restore the window.
+                    self.note_batch_start(Some(consumed));
                 }
             }
         }
@@ -93,6 +103,24 @@ impl DetectionEngine {
                 a.absorb(&ev);
                 a
             });
+    }
+
+    /// A-005: combine a candidate batch start with the active shared start.
+    /// 0 = no active batch; otherwise earliest (min) start wins so the window
+    /// covers the union of all contributing workers' local collection spans.
+    fn note_batch_start(&self, start_ns: Option<u64>) {
+        let _ =
+            self.pre_aggs_batch_start_ns
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(match (start_ns, cur) {
+                        // Known worker-local start: earliest contributor wins.
+                        (Some(s), c) if c == 0 || s < c => s,
+                        (Some(_), c) => c,
+                        // Unknown start (legacy caller): only stamp if no batch.
+                        (None, 0) => mono_ns(),
+                        (None, c) => c,
+                    })
+                });
     }
 
     pub(crate) fn pre_aggs_needs_flush_due_to_timeout(&self, interval_ms: u64) -> bool {

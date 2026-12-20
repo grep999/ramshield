@@ -1244,16 +1244,19 @@ fn swarm_hint_promotes_sparse_hosts_in_one_slash24() {
     assert_eq!(rec.unique_ips(), 65, "65 distinct hosts in the /24 bitmap");
 }
 
-/// A-003 end-to-end: IPv4 0.0.0.1 (0.0.0.0/24) and IPv6 ::1 (::/64) are
-/// valid non-unspecified hosts that must stay disjoint through aggregation,
-/// flush and the Store subnet table + reverse index.
+/// A-003 end-to-end through the PRODUCTION pre-aggregation path (flush_batch
+/// is given an empty networks map and must reconstruct the network from the
+/// subnet key): IPv4 0.0.0.1 (0.0.0.0/24) and IPv6 ::1 (::/64) stay disjoint.
 #[test]
 fn zero_prefix_dual_stack_subnets_stay_distinct_through_flush() {
     let store = Arc::new(Store::new(16));
     let eng = engine_with(store.clone(), Config::default());
     let v4: IpAddr = "0.0.0.1".parse().unwrap();
     let v6: IpAddr = "::1".parse().unwrap();
-    eng.flush_events(&[ev_at(v4, 1), ev_at(v4, 2), ev_at(v6, 3)]);
+    eng.absorb_shared(ev_at(v4, 1));
+    eng.absorb_shared(ev_at(v4, 2));
+    eng.absorb_shared(ev_at(v6, 3));
+    eng.flush_pre_aggs_to_store();
     let k4 = subnet_key_u128(v4).unwrap();
     let k6 = subnet_key_u128(v6).unwrap();
     assert_ne!(k4, k6, "family keys must not collide");
@@ -2604,6 +2607,81 @@ fn distributed_lo_dos_subnet_swarm_blocks_subnet() {
 }
 
 // ── WS6: learning-integrity guarantees ──────────────────────────────────────
+
+/// A-005: the rate window opens when the first event entered worker-local
+/// storage, not when the buffer reached the shared map. 100 events collected
+/// over ~250ms must report ~400/s, not events/microseconds.
+#[test]
+fn worker_local_collection_time_is_included_in_rate_window() {
+    let store = Arc::new(Store::new(16));
+    let eng = engine_with(store.clone(), Config::default());
+    let ip: IpAddr = "203.0.113.9".parse().unwrap();
+    let mut local: HashMap<IpAddr, IpAgg> = HashMap::new();
+    for n in 0..100u64 {
+        local.entry(ip).or_default().absorb(&ev_at(ip, n));
+    }
+    // mono_ns() is elapsed since process start; warm it past the backdated
+    // span so the synthetic local start is representable (nonzero).
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let start = mono_ns().saturating_sub(250_000_000);
+    assert!(start > 0);
+    eng.merge_local_started(&mut local, start);
+    eng.flush_pre_aggs_to_store();
+    let rate = store
+        .traffic
+        .events_last_second
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        (50..=2000).contains(&rate),
+        "rate {rate} must reflect the ~250ms collection window (~400/s)"
+    );
+}
+
+/// A-005 multi-worker: overlapping worker-local windows combine by EARLIEST
+/// start (union window). 100 events, earliest start 300ms ago => ~333/s.
+#[test]
+fn multi_worker_batch_start_uses_earliest_local_start() {
+    let store = Arc::new(Store::new(16));
+    let eng = engine_with(store.clone(), Config::default());
+    let ip_a: IpAddr = "203.0.113.10".parse().unwrap();
+    let ip_b: IpAddr = "203.0.113.11".parse().unwrap();
+    let mut local_a: HashMap<IpAddr, IpAgg> = HashMap::new();
+    let mut local_b: HashMap<IpAddr, IpAgg> = HashMap::new();
+    for n in 0..50u64 {
+        local_a.entry(ip_a).or_default().absorb(&ev_at(ip_a, n));
+        local_b.entry(ip_b).or_default().absorb(&ev_at(ip_b, n));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let now = mono_ns();
+    assert!(now > 300_000_000);
+    eng.merge_local_started(&mut local_a, now.saturating_sub(300_000_000));
+    eng.merge_local_started(&mut local_b, now.saturating_sub(100_000_000));
+    eng.flush_pre_aggs_to_store();
+    let rate = store
+        .traffic
+        .events_last_second
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        (150..=800).contains(&rate),
+        "rate {rate} must use the earliest worker start (~333/s)"
+    );
+    // A fresh batch after the flush opens its own window (not the consumed one).
+    let ip_c: IpAddr = "203.0.113.12".parse().unwrap();
+    let mut local_c: HashMap<IpAddr, IpAgg> = HashMap::new();
+    for n in 0..50u64 {
+        local_c.entry(ip_c).or_default().absorb(&ev_at(ip_c, n));
+    }
+    eng.merge_local_started(&mut local_c, mono_ns().saturating_sub(50_000_000));
+    eng.flush_pre_aggs_to_store();
+    let rate2 = store
+        .traffic
+        .events_last_second
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        (400..=3000).contains(&rate2),
+        "fresh batch rate {rate2} must reflect its own 50ms window (~1000/s)"
+    );
+}
 
 fn engine_with(store: Arc<Store>, cfg: Config) -> Arc<DetectionEngine> {
     let (etx, erx) = mpsc::channel(4096);
