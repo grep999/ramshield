@@ -1321,6 +1321,32 @@ mod tests {
         BlocklistKey(raw)
     }
 
+    /// WS4: capacity admission and release must be exact at the boundary —
+    /// a net-new insert at capacity is refused (never silently evicts a live
+    /// block), an existing-key refresh is admitted, and a failed insert's
+    /// release is saturating (no underflow, no counter drift).
+    #[test]
+    fn resident_admission_is_exact_at_capacity() {
+        let mut resident = 3usize;
+        let capacity = 3usize;
+        assert!(admit_resident(&mut resident, false, capacity).is_err());
+        assert_eq!(resident, capacity, "refused insert must not consume a slot");
+        // Refresh of an already-resident key is not a new slot.
+        admit_resident(&mut resident, true, capacity).expect("refresh at capacity");
+        assert_eq!(resident, capacity);
+        // A failed insert releases its reservation exactly once.
+        let mut speculative = 3usize;
+        admit_resident(&mut speculative, false, 4).expect("reserve last slot");
+        release_resident(&mut speculative, false);
+        assert_eq!(speculative, 3);
+        // Release on a refresh is a no-op; underflow cannot wrap.
+        release_resident(&mut resident, true);
+        assert_eq!(resident, capacity);
+        let mut zero = 0usize;
+        release_resident(&mut zero, false);
+        assert_eq!(zero, 0);
+    }
+
     /// P0: the reconcile enumeration must terminate when the map holds a key
     /// that is not in the expected set.
     ///
