@@ -331,22 +331,25 @@ impl AworsetBlocklist {
     /// The caller can append this exact dot to the WAL first, then call
     /// `merge_delta` to make it visible. A failed WAL append may leave a gap
     /// in the local counter; gaps are safe, reusing a dot is not.
-    pub fn prepare_ban(&self, ip: IpAddr, ttl_ms: u64, tier: u8) -> ClusterBlockDelta {
+    pub fn prepare_ban(&self, ip: IpAddr, ttl_ms: u64, tier: u8) -> Option<ClusterBlockDelta> {
         let (created_at_ms, _) = self.hlc.tick(0, 0);
-        // Saturate at u64::MAX without panicking. Emitting dots at u64::MAX
-        // will log an error rather than crashing the thread.
+        // RS-AUDIT-003 (7.2): the dot counter is bounded at u64::MAX. The
+        // final value u64::MAX is issued ONCE; once exhausted, refuse the
+        // mutation (None) instead of reusing a duplicate operation identity.
         // `try_update` reports the *previous* counter value, so the shared
         // counter starts at 1: dot counter 0 is rejected by
         // `AworsetSnapshot::validate` and by WAL replay in the boot engine.
-        let counter = self
+        let Some(counter) = self
             .next_dot_counter
             .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                Some(c.saturating_add(1))
+                // At MAX the closure returns None: no increment, no issue.
+                c.checked_add(1)
             })
-            .unwrap_or(u64::MAX);
-        if counter == u64::MAX {
-            tracing::error!("mesh dot counter saturated at u64::MAX");
-        }
+            .ok()
+        else {
+            tracing::error!("mesh dot counter exhausted at u64::MAX; refusing new mutation");
+            return None;
+        };
         let expires_at_ms = if ttl_ms == 0 {
             u64::MAX
         } else {
@@ -369,15 +372,15 @@ impl AworsetBlocklist {
         if let Some(signing) = self.signing.get() {
             delta.attestation = Some(crate::attest::sign_block(signing, &delta));
         }
-        delta
+        Some(delta)
     }
 
     /// Record a local ban immediately. WAL-first callers should use
     /// `prepare_ban`, persist the returned delta, then merge it.
-    pub fn record_ban(&self, ip: IpAddr, ttl_ms: u64, tier: u8) -> ClusterBlockDelta {
-        let delta = self.prepare_ban(ip, ttl_ms, tier);
+    pub fn record_ban(&self, ip: IpAddr, ttl_ms: u64, tier: u8) -> Option<ClusterBlockDelta> {
+        let delta = self.prepare_ban(ip, ttl_ms, tier)?;
         self.merge_delta(&delta);
-        delta
+        Some(delta)
     }
 
     /// Return tombstones for all currently observed dots without mutating state.
@@ -465,10 +468,24 @@ impl AworsetBlocklist {
         self: &std::sync::Arc<Self>,
         key: (IpAddr, u32, uuid::Uuid),
     ) -> Option<AdmissionReservation> {
-        if self.entries.contains_key(&key)
-            || self.tombstones.contains_key(&key)
-            || self.reserved_keys.contains(&key)
-        {
+        // RS-AUDIT-003: reservation ownership + capacity admission is one
+        // critical section. DashSet::insert is the atomic test-and-set for
+        // key ownership; mutation_lock excludes concurrent merges so the
+        // combined capacity check cannot be raced by a merge consuming the
+        // same last slot.
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.entries.contains_key(&key) || self.tombstones.contains_key(&key) {
+            return Some(AdmissionReservation {
+                list: std::sync::Arc::clone(self),
+                key,
+                active: false,
+            });
+        }
+        if !self.reserved_keys.insert(key) {
+            // Another caller owns the one active reservation for this key.
             return Some(AdmissionReservation {
                 list: std::sync::Arc::clone(self),
                 key,
@@ -481,6 +498,7 @@ impl AworsetBlocklist {
                 .reserved_entries
                 .load(std::sync::atomic::Ordering::SeqCst);
         if occupied >= MAX_RECOVERY_ENTRIES {
+            self.reserved_keys.remove(&key);
             tracing::warn!(
                 occupied,
                 max_entries = MAX_RECOVERY_ENTRIES,
@@ -490,7 +508,6 @@ impl AworsetBlocklist {
         }
         self.reserved_entries
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.reserved_keys.insert(key);
         Some(AdmissionReservation {
             list: std::sync::Arc::clone(self),
             key,
@@ -1299,7 +1316,9 @@ mod tests {
                 ((i >> 8) & 0xff) as u8,
                 (i & 0xff) as u8,
             ]);
-            let ban = mesh.record_ban(ip, 60_000_000, 1);
+            let ban = mesh
+                .record_ban(ip, 60_000_000, 1)
+                .expect("dot counter available");
             assert!(mesh.merge_unblock_delta(&ClusterUnblockDelta {
                 ip,
                 dot: ban.dot,
@@ -1312,9 +1331,17 @@ mod tests {
         }
         // One live entry brings the combined count to exactly MAX.
         let live = IpAddr::from([192, 0, 2, 1]);
-        assert!(mesh.merge_delta(&mesh.prepare_ban(live, 60_000_000, 1)));
+        assert!(
+            mesh.merge_delta(
+                &mesh
+                    .prepare_ban(live, 60_000_000, 1)
+                    .expect("dot counter available")
+            )
+        );
         let ip = tombstoned_ip.expect("first ip tombstoned");
-        let reblock = mesh.prepare_ban(ip, 60_000_000, 2);
+        let reblock = mesh
+            .prepare_ban(ip, 60_000_000, 2)
+            .expect("dot counter available");
         assert!(
             !mesh.merge_delta(&reblock),
             "a re-block of a tombstoned key must not push the combined snapshot past capacity"
@@ -1326,8 +1353,12 @@ mod tests {
         let source = AworsetBlocklist::new(7);
         let peer = AworsetBlocklist::new(8);
         let ip = IpAddr::from([192, 0, 2, 79]);
-        let first = source.record_ban(ip, 60_000, 1);
-        let concurrent = peer.record_ban(ip, 60_000, 2);
+        let first = source
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
+        let concurrent = peer
+            .record_ban(ip, 60_000, 2)
+            .expect("dot counter available");
         assert!(source.merge_delta(&concurrent));
         let tombstone = ClusterUnblockDelta {
             ip,
@@ -1349,7 +1380,9 @@ mod tests {
 
         // A later operation from origin 7 must still win over its old
         // checkpointed tombstone watermark.
-        let newer = source.record_ban(ip, 60_000, 3);
+        let newer = source
+            .record_ban(ip, 60_000, 3)
+            .expect("dot counter available");
         assert!(newer.dot.counter > first.dot.counter);
         let newer_snapshot = source.export_snapshot();
         restored.restore_snapshot(&newer_snapshot);
@@ -1361,7 +1394,9 @@ mod tests {
         let mesh = AworsetBlocklist::new(7);
         let ip = IpAddr::from([192, 0, 2, 77]);
 
-        let delta = mesh.prepare_ban(ip, 60_000, 2);
+        let delta = mesh
+            .prepare_ban(ip, 60_000, 2)
+            .expect("dot counter available");
         assert!(!mesh.is_blocked(&ip, delta.created_at_ms));
         assert!(mesh.needs_merge_delta(&delta));
 
@@ -1374,7 +1409,9 @@ mod tests {
     fn prepared_unblock_is_not_visible_until_committed() {
         let mesh = AworsetBlocklist::new(7);
         let ip = IpAddr::from([192, 0, 2, 78]);
-        let ban = mesh.record_ban(ip, 60_000, 2);
+        let ban = mesh
+            .record_ban(ip, 60_000, 2)
+            .expect("dot counter available");
 
         let tombstones = mesh.prepare_unban(ip);
         assert_eq!(tombstones.len(), 1);
@@ -1390,7 +1427,9 @@ mod tests {
     fn ban_lifecycle() {
         let mesh = AworsetBlocklist::new(1);
         let ip = IpAddr::from([203, 0, 113, 195]);
-        let delta = mesh.record_ban(ip, 60_000, 2);
+        let delta = mesh
+            .record_ban(ip, 60_000, 2)
+            .expect("dot counter available");
         assert_eq!(delta.tier, 2);
         assert!(mesh.is_blocked(&ip, 1_000), "ban not yet expired");
         assert!(!mesh.is_blocked(&ip, 2_000_000_000_000), "ban must expire");
@@ -1400,7 +1439,9 @@ mod tests {
     fn expired_entries_are_removed_after_tombstone_horizon() {
         let mesh = AworsetBlocklist::new(1);
         let ip = IpAddr::from([203, 0, 113, 196]);
-        let delta = mesh.record_ban(ip, 60_000, 2);
+        let delta = mesh
+            .record_ban(ip, 60_000, 2)
+            .expect("dot counter available");
         mesh.purge_expired(delta.expires_at_ms + 86_400_000);
         assert!(mesh.is_empty(), "expired mesh state must be bounded");
     }
@@ -1412,11 +1453,15 @@ mod tests {
         let permanent_ip = IpAddr::from([198, 51, 100, 11]);
         let finite_ip = IpAddr::from([198, 51, 100, 12]);
 
-        let permanent = sender.record_ban(permanent_ip, 0, 3);
+        let permanent = sender
+            .record_ban(permanent_ip, 0, 3)
+            .expect("dot counter available");
         assert_eq!(permanent.expires_at_ms, u64::MAX);
         assert!(receiver.merge_delta(&permanent));
 
-        let finite = receiver.record_ban(finite_ip, 60_000, 1);
+        let finite = receiver
+            .record_ban(finite_ip, 60_000, 1)
+            .expect("dot counter available");
         assert_ne!(finite.expires_at_ms, u64::MAX);
         assert_eq!(
             finite.expires_at_ms.saturating_sub(finite.created_at_ms),
@@ -1429,7 +1474,9 @@ mod tests {
         let sender = AworsetBlocklist::new(1);
         let receiver = AworsetBlocklist::new(2);
         let ip = IpAddr::from([198, 51, 100, 61]);
-        let old_ban = sender.record_ban(ip, 60_000, 1);
+        let old_ban = sender
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         assert!(receiver.merge_delta(&old_ban));
         let unban = receiver.record_unban(ip);
         assert_eq!(unban.len(), 1);
@@ -1444,7 +1491,7 @@ mod tests {
         let sender = AworsetBlocklist::new(1);
         let receiver = AworsetBlocklist::new(2);
         let ip = IpAddr::from([198, 51, 100, 62]);
-        let old_ban = sender.record_ban(ip, 1, 1);
+        let old_ban = sender.record_ban(ip, 1, 1).expect("dot counter available");
         assert!(receiver.merge_delta(&old_ban));
 
         receiver.purge_expired(old_ban.expires_at_ms.saturating_add(86_400_000));
@@ -1494,9 +1541,13 @@ mod tests {
     fn restarted_instance_uses_a_distinct_dot_incarnation() {
         let ip = IpAddr::from([192, 0, 2, 19]);
         let first_instance = AworsetBlocklist::new(17);
-        let old_ban = first_instance.record_ban(ip, 60_000, 1);
+        let old_ban = first_instance
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         let restarted_instance = AworsetBlocklist::new(17);
-        let new_ban = restarted_instance.record_ban(ip, 60_000, 1);
+        let new_ban = restarted_instance
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
 
         assert_eq!(old_ban.dot.node_id, new_ban.dot.node_id);
         assert_eq!(old_ban.dot.counter, new_ban.dot.counter);
@@ -1511,12 +1562,16 @@ mod tests {
     #[test]
     fn local_dot_counter_stays_monotonic_when_hlc_physical_time_advances() {
         let mesh = AworsetBlocklist::new(17);
-        let first = mesh.record_ban(IpAddr::from([192, 0, 2, 17]), 60_000, 1);
+        let first = mesh
+            .record_ban(IpAddr::from([192, 0, 2, 17]), 60_000, 1)
+            .expect("dot counter available");
 
         // Simulate the wall clock/HLC moving forward independently of the
         // operation sequence. A later ban must not reuse/reset its dot.
         mesh.hlc.tick(now_ms().saturating_add(10_000), 0);
-        let second = mesh.record_ban(IpAddr::from([192, 0, 2, 18]), 60_000, 1);
+        let second = mesh
+            .record_ban(IpAddr::from([192, 0, 2, 18]), 60_000, 1)
+            .expect("dot counter available");
 
         assert!(second.dot.counter > first.dot.counter);
         assert_eq!(first.dot.node_id, second.dot.node_id);
@@ -1527,7 +1582,7 @@ mod tests {
         let a = AworsetBlocklist::new(1);
         let ip = IpAddr::from([198, 51, 100, 7]);
         // Fresh delta at ttl 60s.
-        let d1 = a.record_ban(ip, 60_000, 1);
+        let d1 = a.record_ban(ip, 60_000, 1).expect("dot counter available");
 
         // Peer node 2 sees it and re-bans with a longer TTL.
         let mut d2 = d1.clone();
@@ -1599,8 +1654,12 @@ mod tests {
         let node_a = AworsetBlocklist::new(1);
         let node_b = AworsetBlocklist::new(2);
         let ip = IpAddr::from([198, 51, 100, 44]);
-        let a = node_a.record_ban(ip, 60_000, 1);
-        let b = node_b.record_ban(ip, 90_000, 2);
+        let a = node_a
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
+        let b = node_b
+            .record_ban(ip, 90_000, 2)
+            .expect("dot counter available");
 
         let left = AworsetBlocklist::new(3);
         let right = AworsetBlocklist::new(4);
@@ -1628,8 +1687,12 @@ mod tests {
         let sender = AworsetBlocklist::new(1);
         let receiver = AworsetBlocklist::new(2);
         let ip = IpAddr::from([198, 51, 100, 45]);
-        let old = sender.record_ban(ip, 60_000, 1);
-        let mut newer = sender.record_ban(ip, 90_000, 2);
+        let old = sender
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
+        let mut newer = sender
+            .record_ban(ip, 90_000, 2)
+            .expect("dot counter available");
         newer.dot.counter = old.dot.counter + 1;
 
         assert!(receiver.merge_delta(&newer));
@@ -1657,7 +1720,9 @@ mod tests {
 
         let mesh = Arc::new(AworsetBlocklist::new(1));
         let ip = IpAddr::from([198, 51, 100, 40]);
-        let ban = mesh.record_ban(ip, 60_000, 1);
+        let ban = mesh
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         let unblock = ClusterUnblockDelta {
             ip,
             dot: ban.dot,
@@ -1699,7 +1764,9 @@ mod tests {
     fn unban_tombstone_rejects_delayed_old_ban() {
         let peer = AworsetBlocklist::new(2);
         let ip = IpAddr::from([198, 51, 100, 42]);
-        let ban = peer.record_ban(ip, 60_000, 1);
+        let ban = peer
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         let local = AworsetBlocklist::new(1);
         assert!(local.merge_delta(&ban));
         let unbans = local.record_unban(ip);
@@ -1717,7 +1784,9 @@ mod tests {
         let receiver = AworsetBlocklist::new(2);
         let ip = IpAddr::from([198, 51, 100, 43]);
 
-        let first = sender.record_ban(ip, 60_000, 1);
+        let first = sender
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         assert!(receiver.merge_delta(&first));
 
         let unblocks = sender.record_unban(ip);
@@ -1725,7 +1794,9 @@ mod tests {
         assert!(receiver.merge_unblock_delta(&unblocks[0]));
         assert!(!receiver.is_blocked(&ip, now_ms().saturating_add(1)));
 
-        let rebanned = sender.record_ban(ip, 60_000, 1);
+        let rebanned = sender
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         assert!(rebanned.dot.counter > first.dot.counter);
         assert!(receiver.merge_delta(&rebanned));
         assert!(receiver.is_blocked(&ip, now_ms()));
@@ -1799,13 +1870,15 @@ mod tests {
         let mesh = AworsetBlocklist::new(7);
         let ip_a = IpAddr::from([192, 0, 2, 70]);
         let ip_b = IpAddr::from([192, 0, 2, 71]);
-        mesh.record_ban(ip_a, 60_000, 1);
+        mesh.record_ban(ip_a, 60_000, 1)
+            .expect("dot counter available");
 
         let captured = mesh.export_snapshot();
         let captured_bytes = serde_json::to_vec(&captured).expect("serialize captured snapshot");
 
         mesh.record_unban(ip_a);
-        mesh.record_ban(ip_b, 60_000, 2);
+        mesh.record_ban(ip_b, 60_000, 2)
+            .expect("dot counter available");
 
         assert_eq!(
             serde_json::to_vec(&captured).expect("serialize captured snapshot again"),
@@ -1821,7 +1894,9 @@ mod tests {
     fn snapshot_carries_active_dot_and_tombstone() {
         let mesh = AworsetBlocklist::new(7);
         let ip = IpAddr::from([192, 0, 2, 7]);
-        let ban = mesh.record_ban(ip, 60_000, 3);
+        let ban = mesh
+            .record_ban(ip, 60_000, 3)
+            .expect("dot counter available");
         let snapshot = mesh.export_snapshot();
         let blocks = snapshot.blocks;
         assert_eq!(blocks.len(), 1);
@@ -1846,7 +1921,9 @@ mod tests {
         node1.set_expected_peers([2, 3]);
 
         let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-        let ban_delta = node2.record_ban(ip, 60_000, 1);
+        let ban_delta = node2
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         assert!(node1.merge_delta(&ban_delta));
 
         // Both peers acknowledge *before* the removal exists. Those
@@ -1892,7 +1969,9 @@ mod tests {
         node1.set_expected_peers([2]);
 
         let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
-        let ban_delta = node2.record_ban(ip, 60_000, 1);
+        let ban_delta = node2
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         assert!(node1.merge_delta(&ban_delta));
 
         let unblock_deltas = node1.record_unban(ip);
@@ -1927,7 +2006,9 @@ mod tests {
         }
         node1.peer_acknowledged(3, 1);
         let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
-        let ban = node2.record_ban(ip, 60_000, 1);
+        let ban = node2
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         assert!(node1.merge_delta(&ban));
         assert_eq!(node1.record_unban(ip).len(), 1);
 
@@ -2049,7 +2130,9 @@ mod tests {
         node1.peer_acknowledged(3, 1);
 
         let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-        let ban_delta = node2.record_ban(ip, 60_000, 1);
+        let ban_delta = node2
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         assert!(node1.merge_delta(&ban_delta));
         assert_eq!(node1.record_unban(ip).len(), 1);
         assert_eq!(node1.tombstones.len(), 1);
@@ -2103,7 +2186,9 @@ mod tests {
         node1.set_expected_peers([2]);
         let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
 
-        node1.record_ban(ip, 60_000, 1);
+        node1
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         let unblocks = node1.record_unban(ip);
         assert_eq!(unblocks.len(), 1);
         assert_eq!(
@@ -2137,10 +2222,14 @@ mod tests {
         let node = AworsetBlocklist::new(1);
         let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
         let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-        let _ban1 = node.record_ban(ip1, 60_000, 1);
+        let _ban1 = node
+            .record_ban(ip1, 60_000, 1)
+            .expect("dot counter available");
         let unblock1 = node.record_unban(ip1);
         assert_eq!(unblock1.len(), 1);
-        let _ban2 = node.record_ban(ip2, 60_000, 1);
+        let _ban2 = node
+            .record_ban(ip2, 60_000, 1)
+            .expect("dot counter available");
         let unblock2 = node.record_unban(ip2);
         assert_eq!(unblock2.len(), 1);
         assert_eq!(node.tombstones.len(), 2);
@@ -2159,8 +2248,12 @@ mod tests {
         let ip2 = IpAddr::from([10, 0, 0, 2]);
 
         // Independent operations
-        node1.record_ban(ip1, 60_000, 1);
-        node2.record_ban(ip2, 60_000, 1);
+        node1
+            .record_ban(ip1, 60_000, 1)
+            .expect("dot counter available");
+        node2
+            .record_ban(ip2, 60_000, 1)
+            .expect("dot counter available");
 
         // Merge in order 1->2
         let delta1 = node1.export_snapshot();
@@ -2189,7 +2282,9 @@ mod tests {
         let _node2 = AworsetBlocklist::new(2);
 
         let ip = IpAddr::from([10, 0, 0, 1]);
-        node1.record_ban(ip, 60_000, 1);
+        node1
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
 
         let snapshot = node1.export_snapshot();
 
@@ -2215,9 +2310,15 @@ mod tests {
         let ip2 = IpAddr::from([10, 0, 0, 2]);
         let ip3 = IpAddr::from([10, 0, 0, 3]);
 
-        node1.record_ban(ip1, 60_000, 1);
-        node2.record_ban(ip2, 60_000, 1);
-        node3.record_ban(ip3, 60_000, 1);
+        node1
+            .record_ban(ip1, 60_000, 1)
+            .expect("dot counter available");
+        node2
+            .record_ban(ip2, 60_000, 1)
+            .expect("dot counter available");
+        node3
+            .record_ban(ip3, 60_000, 1)
+            .expect("dot counter available");
 
         let snap1 = node1.export_snapshot();
         let snap2 = node2.export_snapshot();
@@ -2252,13 +2353,19 @@ mod tests {
         let ip_b_only = IpAddr::from([10, 0, 0, 102]);
 
         // Initial state: both agree on ip_shared
-        node_a.record_ban(ip_shared, 60_000, 1);
+        node_a
+            .record_ban(ip_shared, 60_000, 1)
+            .expect("dot counter available");
         let delta = node_a.export_snapshot();
         node_b.restore_snapshot(&delta);
 
         // Network partition: nodes diverge
-        node_a.record_ban(ip_a_only, 60_000, 1);
-        node_b.record_ban(ip_b_only, 60_000, 1);
+        node_a
+            .record_ban(ip_a_only, 60_000, 1)
+            .expect("dot counter available");
+        node_b
+            .record_ban(ip_b_only, 60_000, 1)
+            .expect("dot counter available");
 
         // Also: node_a unbans ip_shared during partition
         let unblocks = node_a.record_unban(ip_shared);
@@ -2294,8 +2401,12 @@ mod tests {
         let ip2 = IpAddr::from([10, 0, 0, 2]);
 
         // Concurrent bans from different nodes
-        let delta1 = node1.record_ban(ip1, 60_000, 1);
-        let delta2 = node2.record_ban(ip2, 60_000, 1);
+        let delta1 = node1
+            .record_ban(ip1, 60_000, 1)
+            .expect("dot counter available");
+        let delta2 = node2
+            .record_ban(ip2, 60_000, 1)
+            .expect("dot counter available");
 
         // Exchange deltas
         node1.merge_delta(&delta2);
@@ -2317,12 +2428,16 @@ mod tests {
         let ip = IpAddr::from([10, 0, 0, 1]);
 
         // Node1 has existing ban, Node2 tries to unban concurrently
-        node1.record_ban(ip, 60_000, 1);
+        node1
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         let initial = node1.export_snapshot();
         node2.restore_snapshot(&initial);
 
         // Node1 refreshes ban (add), Node2 unbans (remove) - concurrent
-        let new_ban = node1.record_ban(ip, 60_000, 2);
+        let new_ban = node1
+            .record_ban(ip, 60_000, 2)
+            .expect("dot counter available");
         let unblocks = node2.record_unban(ip);
         assert_eq!(unblocks.len(), 1);
 
@@ -2349,7 +2464,8 @@ mod tests {
 
         // Each node makes independent operation
         for (idx, node) in nodes.iter().enumerate() {
-            node.record_ban(ip, 60_000, (idx + 1) as u8);
+            node.record_ban(ip, 60_000, (idx + 1) as u8)
+                .expect("dot counter available");
         }
 
         // Gather all snapshots
@@ -2376,7 +2492,9 @@ mod tests {
     fn frame_boundary_split_delimiter() {
         let mesh = AworsetBlocklist::new(7);
         let ip = IpAddr::from([192, 0, 2, 7]);
-        let ban = mesh.record_ban(ip, 60_000, 1);
+        let ban = mesh
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         let snapshot = mesh.export_snapshot();
         let blocks = snapshot.blocks;
         let node1 = AworsetBlocklist::new(1);
@@ -2396,7 +2514,9 @@ mod tests {
     fn frame_boundary_split_across_block_key() {
         let mesh = AworsetBlocklist::new(7);
         let ip = IpAddr::from([192, 0, 2, 7]);
-        let ban = mesh.record_ban(ip, 60_000, 3);
+        let ban = mesh
+            .record_ban(ip, 60_000, 3)
+            .expect("dot counter available");
         let snapshot = mesh.export_snapshot();
         let blocks = snapshot.blocks;
 
@@ -2413,7 +2533,9 @@ mod tests {
     fn frame_boundary_clean_eof() {
         let mesh = AworsetBlocklist::new(7);
         let ip = IpAddr::from([192, 0, 2, 7]);
-        let ban = mesh.record_ban(ip, 60_000, 3);
+        let ban = mesh
+            .record_ban(ip, 60_000, 3)
+            .expect("dot counter available");
 
         // Clean EOF: full frame delivery
         let blocks = mesh.export_snapshot().blocks;
@@ -2426,7 +2548,9 @@ mod tests {
     fn frame_boundary_partial_eof() {
         let mesh = AworsetBlocklist::new(7);
         let ip = IpAddr::from([192, 0, 2, 7]);
-        let ban = mesh.record_ban(ip, 60_000, 3);
+        let ban = mesh
+            .record_ban(ip, 60_000, 3)
+            .expect("dot counter available");
 
         // Partial EOF: verify state preservation after partial frame
         let snapshot = mesh.export_snapshot();
@@ -2442,7 +2566,8 @@ mod tests {
         // Multiple bans should fit in frames correctly
         for i in 0..10 {
             let ip = IpAddr::from([192, 0, 2, (i + 7) as u8]);
-            mesh.record_ban(ip, 60_000, (i + 1) as u8);
+            mesh.record_ban(ip, 60_000, (i + 1) as u8)
+                .expect("dot counter available");
         }
 
         let snapshot = mesh.export_snapshot();
@@ -2461,7 +2586,9 @@ mod tests {
         let ip = IpAddr::from([198, 51, 100, 45]);
 
         // Create a ban that would require larger frame
-        let _ban = mesh.record_ban(ip, 60_000, 1);
+        let _ban = mesh
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
 
         // Verify it works within the frame limits
         let snapshot = mesh.export_snapshot();
@@ -2499,7 +2626,9 @@ mod tests {
     #[test]
     fn snapshot_roundtrip_preserves_tombstone_created_at_epoch() {
         let peer = AworsetBlocklist::new(2);
-        let ban = peer.record_ban(IpAddr::from([192, 0, 2, 90]), 60_000, 1);
+        let ban = peer
+            .record_ban(IpAddr::from([192, 0, 2, 90]), 60_000, 1)
+            .expect("dot counter available");
         let node = AworsetBlocklist::new(1);
         node.set_expected_peers([2]);
         assert!(node.merge_delta(&ban));
@@ -2644,8 +2773,11 @@ mod tests {
         node.set_expected_peers([2]);
         let expired_ip = IpAddr::from([192, 0, 2, 91]);
         let removed_ip = IpAddr::from([192, 0, 2, 92]);
-        let expired = node.record_ban(expired_ip, 1, 1);
-        node.record_ban(removed_ip, 60_000, 1);
+        let expired = node
+            .record_ban(expired_ip, 1, 1)
+            .expect("dot counter available");
+        node.record_ban(removed_ip, 60_000, 1)
+            .expect("dot counter available");
         node.peer_acks.insert(
             2,
             PeerEpoch {
@@ -2723,7 +2855,9 @@ mod gc_lsn_tests {
         let mesh = AworsetBlocklist::new(1);
         mesh.set_expected_peers([2]);
         let ip: IpAddr = "198.51.100.9".parse().unwrap();
-        let ban = mesh.record_ban(ip, 60_000, 1);
+        let ban = mesh
+            .record_ban(ip, 60_000, 1)
+            .expect("dot counter available");
         let unblock = ClusterUnblockDelta {
             ip,
             dot: ban.dot,
@@ -2797,7 +2931,9 @@ mod gc_lsn_tests {
         mesh.set_signing_seed(seed1);
         let ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 9));
 
-        let ban = mesh.record_ban(ip, 60_000, 2);
+        let ban = mesh
+            .record_ban(ip, 60_000, 2)
+            .expect("dot counter available");
         let snap = mesh.export_snapshot();
         let exported = snap
             .blocks
@@ -3280,5 +3416,111 @@ mod gc_lsn_tests {
             0,
             "dropped reservation must not leak capacity"
         );
+    }
+
+    /// RS-AUDIT-003: concurrent callers reserving the SAME key must yield at
+    /// most one active reservation owner, and reserved_entries must equal the
+    /// number of active unique reservations (no underflow, no double-release).
+    #[test]
+    fn concurrent_same_key_reservation_has_single_owner() {
+        use std::sync::{Arc, Barrier};
+        let mesh = Arc::new(AworsetBlocklist::new(5));
+        let key = (
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 210, 0, 1)),
+            5u32,
+            Uuid::from_u128(0x5A5A),
+        );
+        let n = 16;
+        let barrier = Arc::new(Barrier::new(n));
+        let handles: Vec<_> = (0..n)
+            .map(|_| {
+                let mesh = Arc::clone(&mesh);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    mesh.reserve_entry(key)
+                })
+            })
+            .collect();
+        let guards: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().expect("join"))
+            .collect();
+        let active: Vec<_> = guards
+            .iter()
+            .filter(|g| g.as_ref().is_some_and(|r| r.active))
+            .collect();
+        assert_eq!(active.len(), 1, "one key => at most one active owner");
+        assert_eq!(
+            mesh.reserved_entries.load(Ordering::SeqCst),
+            1,
+            "global reservation count must match active unique reservations"
+        );
+        assert_eq!(mesh.reserved_keys.len(), 1);
+        // Mixed release: commit the owner, drop the inactive guards.
+        let mut committed = false;
+        for guard in guards {
+            if let Some(res) = guard
+                && res.active
+            {
+                res.commit();
+                committed = true;
+            }
+        }
+        assert!(committed);
+        assert_eq!(mesh.reserved_entries.load(Ordering::SeqCst), 0);
+        assert_eq!(mesh.reserved_keys.len(), 0);
+
+        // Sustained concurrent reserve/drop on the same key never underflows
+        // and always settles to zero.
+        let mesh2 = Arc::new(AworsetBlocklist::new(6));
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let mesh = Arc::clone(&mesh2);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for round in 0..100u32 {
+                        let key = (
+                            std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                                10,
+                                211,
+                                (i * 16 + round / 16) as u8,
+                                (round % 16) as u8,
+                            )),
+                            6u32,
+                            Uuid::from_u128(round as u128),
+                        );
+                        if let Some(g) = mesh.reserve_entry(key)
+                            && g.active
+                        {
+                            g.commit();
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("join2");
+        }
+        assert_eq!(mesh2.reserved_entries.load(Ordering::SeqCst), 0);
+        assert_eq!(mesh2.reserved_keys.len(), 0);
+    }
+
+    /// RS-AUDIT-003 (7.2): the terminal dot counter value is issued once; once
+    /// exhausted, mutations are refused instead of reusing duplicate identities.
+    #[test]
+    fn dot_counter_exhaustion_refuses_mutation() {
+        let mesh = AworsetBlocklist::new(5);
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 212, 0, 1));
+        mesh.next_dot_counter.store(u64::MAX - 1, Ordering::SeqCst);
+        let last = mesh.prepare_ban(ip, 60_000, 1).expect("last dot available");
+        assert_eq!(last.dot.counter, u64::MAX - 1);
+        assert!(
+            mesh.prepare_ban(ip, 60_000, 1).is_none(),
+            "exhausted counter must refuse, not duplicate u64::MAX"
+        );
+        assert!(mesh.record_ban(ip, 60_000, 1).is_none());
     }
 }

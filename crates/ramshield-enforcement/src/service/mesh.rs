@@ -83,7 +83,7 @@ impl EnforcementService {
     /// another origin dot is still live. WAL append, fsync and CRDT merge are
     /// kept inside the checkpoint barrier; the aggregate Store projection stays
     /// blocked, so a concurrent checkpoint remains consistent.
-    async fn persist_and_merge_unblock_only(
+    pub(crate) async fn persist_and_merge_unblock_only(
         &mut self,
         delta: &ramshield_mesh::aworset::ClusterUnblockDelta,
     ) -> Result<(), EnforcementError> {
@@ -108,11 +108,14 @@ impl EnforcementService {
                 removed_by: delta.removed_by,
                 attestation: delta.attestation.clone(),
             };
+            // RS-AUDIT-002: route both failures through the centralized
+            // poisoned-WAL handler (attempt one reopen, alert) exactly like
+            // the block/single/batch paths. A failed command still mutates no
+            // CRDT or Store state.
             let lsn = wal
                 .append(&mutation.to_wal_entry(ts_ns))
-                .map_err(|error| EnforcementError::Wal(error.to_string()))?;
-            wal.sync()
-                .map_err(|error| EnforcementError::Wal(error.to_string()))?;
+                .map_err(|error| self.wal_failure(wal, &error))?;
+            wal.sync().map_err(|error| self.wal_failure(wal, &error))?;
             self.last_wal_lsn = Some(lsn);
         }
         if let Some(mesh) = &self.mesh_blocklist {

@@ -3426,7 +3426,9 @@ mod frame_tests {
             let (a, b, _addr_a, addr_b) = bind_pair(blocklist_a.clone(), blocklist_b.clone()).await;
 
             let ip_a = IpAddr::V6(Ipv6Addr::from(0xabcdu128));
-            let delta_a = blocklist_a.record_ban(ip_a, 60_000, 1);
+            let delta_a = blocklist_a
+                .record_ban(ip_a, 60_000, 1)
+                .expect("dot counter available");
             let sender = {
                 let a = a.clone();
                 tokio::spawn(async move { a.broadcast(MeshMessage::Block(delta_a)).await })
@@ -3469,7 +3471,9 @@ mod frame_tests {
             );
 
             let ip_b = IpAddr::V6(Ipv6Addr::from(0xdef01234u128));
-            blocklist_b.record_ban(ip_b, 60_000, 2);
+            blocklist_b
+                .record_ban(ip_b, 60_000, 2)
+                .expect("dot counter available");
             // The transport must be notified only after the service merges
             // incoming CRDT messages. This condition should schedule repair.
             b.notify_remote_state_applied().await;
@@ -4050,7 +4054,9 @@ mod frame_tests {
             sender_state.set_signing_seed(node_keys(TAG_A).0.try_into().expect("seed"));
             receiver_state.set_signing_seed(node_keys(TAG_B).0.try_into().expect("seed"));
             let ip = IpAddr::V6(Ipv6Addr::from(0xfeedbeefu128));
-            sender_state.record_ban(ip, 60_000, 2);
+            sender_state
+                .record_ban(ip, 60_000, 2)
+                .expect("dot counter available");
             // F-037: an unblock creates tombstone metadata and a peer
             // acknowledgment. The completion digest must still match, because
             // that metadata is local and never travels on the wire.

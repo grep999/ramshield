@@ -2114,6 +2114,70 @@ async fn cidr_refresh_at_ceiling_is_accepted() {
 /// F-INV-013: CRDT merge failure after WAL sync must report committed=true.
 /// The WAL record is durable (append_mesh_wal already synced), so the result
 /// must say committed=true, applied=false, with an error — not committed=false.
+/// RS-AUDIT-002: the unblock-only path (tombstone for one origin while
+/// another origin dot still blocks the IP) must route WAL append/sync
+/// failures through wal_failure() exactly like the normal paths: reopen the
+/// poisoned writer in-process, mutate no CRDT/Store state, and let a later
+/// enforcement operation succeed without a daemon restart.
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn unblock_only_wal_failure_reopens_without_daemon_restart() {
+    use ramshield_mesh::aworset::{AworsetBlocklist, ClusterDot, ClusterUnblockDelta};
+    let dir =
+        std::env::temp_dir().join(format!("rs_enf_unblock_only_poison_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mesh = Arc::new(AworsetBlocklist::new(7));
+    let mut s = svc_with_tiny_wal(&dir).with_mesh_blocklist(Arc::clone(&mesh));
+    let first: IpAddr = "10.62.0.1".parse().unwrap();
+    s.enforce(block_cmd(first, 1)).await.unwrap();
+
+    // Poison the next rotation target: the unblock-only append will fail.
+    let next_seg = next_segment_path(&dir);
+    std::fs::create_dir_all(&next_seg).unwrap();
+    let target: IpAddr = "10.62.0.2".parse().unwrap();
+    let delta = ClusterUnblockDelta {
+        ip: target,
+        dot: ClusterDot {
+            node_id: 9,
+            incarnation: Uuid::new_v4(),
+            counter: 1,
+        },
+        removed_by: 9,
+        attestation: None,
+    };
+    let result = s.persist_and_merge_unblock_only(&delta).await;
+    assert!(result.is_err(), "poisoned WAL append must fail");
+    assert!(
+        mesh.needs_merge_unblock(&delta),
+        "failed command must not mutate the CRDT"
+    );
+    assert!(
+        !s.blocked_ips.contains(&target),
+        "failed command must not mutate Store state"
+    );
+    assert!(s.wal.as_ref().unwrap().is_poisoned());
+
+    // Clear the obstruction; the failure handler must reopen in-process so
+    // the next enforcement operation succeeds without restart.
+    std::fs::remove_dir_all(&next_seg).unwrap();
+    let mut recovered = false;
+    for octet in 3..=5u8 {
+        let next: IpAddr = std::net::Ipv4Addr::new(10, 62, 0, octet).into();
+        if s.enforce(block_cmd(next, 1)).await.is_ok() {
+            recovered = true;
+            assert!(s.blocked_ips.contains(&next));
+            break;
+        }
+    }
+    assert!(
+        recovered,
+        "WAL poisoned via the unblock-only path must recover in-process"
+    );
+    assert!(!s.wal.as_ref().unwrap().is_poisoned());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "mesh")]
 #[tokio::test]
 async fn crdt_merge_failure_reports_committed_true() {

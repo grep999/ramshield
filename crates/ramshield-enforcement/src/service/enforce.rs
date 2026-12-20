@@ -208,7 +208,7 @@ impl EnforcementService {
     /// On a poisoned handle, attempt ONE reopen (recovery re-reads disk; the
     /// failed command still returns Err and mutates nothing) and emit the
     /// alert-level log. If reopen itself fails, log and stay failed.
-    fn wal_failure(
+    pub(crate) fn wal_failure(
         &self,
         wal: &ramshield_storage::wal::Wal,
         err: &dyn std::fmt::Display,
@@ -808,7 +808,13 @@ impl EnforcementService {
                         // with expires_at_ms = u64::MAX.
                         (u64::MAX, 0u8)
                     };
-                    let pending_ban_delta = mesh.prepare_ban(cmd.ip, ttl_ms, tier);
+                    let pending_ban_delta =
+                        mesh.prepare_ban(cmd.ip, ttl_ms, tier).ok_or_else(|| {
+                            EnforcementError::MeshAdmissionRejected(
+                                "mesh dot counter exhausted at u64::MAX: refusing block before WAL"
+                                    .into(),
+                            )
+                        })?;
                     let mesh_mutation = PendingMeshMutation::Block {
                         ip: cmd.ip,
                         node_id: pending_ban_delta.dot.node_id,

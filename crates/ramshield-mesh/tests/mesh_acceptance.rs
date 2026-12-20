@@ -204,7 +204,9 @@ async fn three_node_duplicate_converges_over_real_tcp() {
     }
 
     let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 93));
-    let delta = states[0].record_ban(ip, 60_000, 2);
+    let delta = states[0]
+        .record_ban(ip, 60_000, 2)
+        .expect("dot counter available");
     let sender = handles[0].clone();
     let sent_delta = delta.clone();
     let broadcast =
@@ -398,7 +400,9 @@ async fn dropped_frame_converges_after_resend_over_real_tcp() {
     .expect("bind sender");
 
     let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 121));
-    let delta = sender_state.record_ban(ip, 60_000, 2);
+    let delta = sender_state
+        .record_ban(ip, 60_000, 2)
+        .expect("dot counter available");
 
     // Receiver not listening yet: the write is dropped (reported, not hidden).
     let lost = sender.broadcast(MeshMessage::Block(delta.clone())).await;
@@ -466,7 +470,9 @@ async fn concurrent_mutation_while_paginating_snapshot_converges() {
     let mut ips = Vec::new();
     for octet in 1..=5u8 {
         let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 130 + octet));
-        sender_state.record_ban(ip, 60_000, 2);
+        sender_state
+            .record_ban(ip, 60_000, 2)
+            .expect("dot counter available");
         ips.push(ip);
     }
     let snapshot_blocks: Vec<_> = sender_state.export_snapshot().blocks.into_iter().collect();
@@ -520,7 +526,9 @@ async fn concurrent_mutation_while_paginating_snapshot_converges() {
     .await;
     // Concurrent mutation lands between page 1 and page 2.
     let concurrent = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 199));
-    let live_delta = sender_state.record_ban(concurrent, 60_000, 2);
+    let live_delta = sender_state
+        .record_ban(concurrent, 60_000, 2)
+        .expect("dot counter available");
     deliver(
         &sender,
         &receiver,

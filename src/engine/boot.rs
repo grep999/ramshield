@@ -552,16 +552,14 @@ pub(crate) async fn boot_pipeline(engine: Arc<Engine>) -> std::io::Result<()> {
                                     }
                                     true
                                 }
-                                Err(ref e) if fatal_snapshot_restore_error(e).is_some() => {
-                                    // A-001-R1: the failed restore could not undo
-                                    // its own writes; the Store is NOT at
-                                    // baseline. Never replay the WAL on top of it.
-                                    return Err(std::io::Error::other(
-                                        fatal_snapshot_restore_error(e)
-                                            .expect("guard checked is_some"),
-                                    ));
-                                }
-                                Err(_) => {
+                                Err(e) => {
+                                    if let Some(message) = fatal_snapshot_restore_error(&e) {
+                                        // A-001-R1: the failed restore could not
+                                        // undo its own writes; the Store is NOT
+                                        // at baseline. Never replay the WAL on
+                                        // top of it.
+                                        return Err(std::io::Error::other(message));
+                                    }
                                     snapshot_seed = None;
                                     false
                                 }

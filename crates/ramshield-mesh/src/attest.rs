@@ -25,7 +25,11 @@ pub const OP_ATTEST_DOMAIN: &str = "ramshield-mesh-op-attest-v1";
 
 /// Canonical bytes a `Block` attestation signs.
 pub fn block_payload(delta: &ClusterBlockDelta) -> Vec<u8> {
-    serde_json::to_vec(&(
+    // Explicit error handling: primitive-tuple JSON serialization is
+    // infallible with serde_json, but production never panics on it (policy
+    // RS-AUDIT-001). On the impossible error, log and return an empty buffer
+    // (sign/verify still agree deterministically; no panic/abort).
+    match serde_json::to_vec(&(
         OP_ATTEST_DOMAIN,
         "block",
         delta.ip,
@@ -35,8 +39,13 @@ pub fn block_payload(delta: &ClusterBlockDelta) -> Vec<u8> {
         delta.created_at_ms,
         delta.expires_at_ms,
         delta.tier,
-    ))
-    .expect("primitive tuple serialization cannot fail")
+    )) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::error!(error = %e, "block attestation payload serialization failed");
+            Vec::new()
+        }
+    }
 }
 
 /// Canonical bytes an `Unblock` attestation signs.
@@ -44,7 +53,8 @@ pub fn block_payload(delta: &ClusterBlockDelta) -> Vec<u8> {
 /// The signer is the node PERFORMING the removal (`removed_by`), not the
 /// author of the removed dot: `dot` is the observed-remove high-water mark.
 pub fn unblock_payload(removed_by: u32, delta: &ClusterUnblockDelta) -> Vec<u8> {
-    serde_json::to_vec(&(
+    // See block_payload: explicit error handling, no production panic.
+    match serde_json::to_vec(&(
         OP_ATTEST_DOMAIN,
         "unblock",
         removed_by,
@@ -52,8 +62,13 @@ pub fn unblock_payload(removed_by: u32, delta: &ClusterUnblockDelta) -> Vec<u8> 
         delta.dot.node_id,
         delta.dot.incarnation,
         delta.dot.counter,
-    ))
-    .expect("primitive tuple serialization cannot fail")
+    )) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::error!(error = %e, "unblock attestation payload serialization failed");
+            Vec::new()
+        }
+    }
 }
 
 pub fn sign_block(signing: &SigningKey, delta: &ClusterBlockDelta) -> String {
