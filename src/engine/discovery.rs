@@ -386,7 +386,10 @@ fn seal_closed_window(
                 packets,
                 bytes,
                 quality,
-                source_key: Some(0x5EED_0001),
+                // A-008: no producer-supplied stable source identity exists
+                // yet. Keep the feature unavailable (None) rather than
+                // inventing a constant key that would fake cardinality.
+                source_key: None,
                 dest_key: None,
             },
             now / 3_600,
@@ -715,5 +718,88 @@ mod tests {
             }
             other => panic!("clean window inherited old degradation: {other:?}"),
         }
+    }
+
+    /// A-008: a completed window without a producer source identity must
+    /// leave source cardinality unavailable — no fabricated source_key.
+    #[test]
+    fn completed_window_without_source_identity_reports_unavailable() {
+        let dir = std::env::temp_dir().join(format!("discovery-a008-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let data_path = dir.join("discovery.json");
+        let config = DiscoveryConfig {
+            observation_days: 2,
+            max_ports_per_hour: 8,
+            max_metric_memory_bytes: 64 * 1024 * 1024,
+        };
+        let mut discovery = Discovery::open(&data_path, config).expect("open");
+        let now = unix_secs();
+        let hour = now / 3_600;
+        let service = ServiceId(0x77);
+        let ctx = |h: u64, source: Option<u64>| RecordCompletedWindowCtx {
+            service_id: service,
+            direction: TrafficDirection::Ingress,
+            hour_utc: h,
+            packets: 10,
+            bytes: 1_000,
+            quality: ObservationQuality::Clean,
+            source_key: source,
+            dest_key: None,
+        };
+        // Baseline + current windows as the glue records them: source None.
+        discovery.record_completed_window(ctx(hour - 1, None), hour);
+        discovery.record_completed_window(ctx(hour, None), hour);
+        let assessment = discovery
+            .assess_service(service, TrafficDirection::Ingress, hour)
+            .expect("assessable");
+        assert_eq!(
+            assessment.source_cardinality,
+            ramshield_discovery::DistributionAssessment::InsufficientData,
+            "no source identity => source cardinality unavailable, not a fake constant"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A-008 complement: when the producer DOES supply a stable source key,
+    /// the observation path preserves it (source_distribution populated);
+    /// samples without one leave it untouched.
+    #[test]
+    fn observed_source_distribution_preserves_producer_key() {
+        let dir = std::env::temp_dir().join(format!("discovery-a008-real-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let data_path = dir.join("discovery.json");
+        let config = DiscoveryConfig {
+            observation_days: 1,
+            max_ports_per_hour: 8,
+            max_metric_memory_bytes: 64 * 1024 * 1024,
+        };
+        let mut discovery = Discovery::open(&data_path, config).expect("open");
+        let hour = unix_secs() / 3_600;
+        let sample = |source: Option<u64>| TrafficSample {
+            timestamp_secs: hour * 3_600 + 60,
+            packets: 1,
+            bytes: 100,
+            protocol: Protocol::Other,
+            destination_port: None,
+            source_key: source,
+            destination_key: None,
+            service_id: Some(ServiceId(0x78)),
+            direction: TrafficDirection::Ingress,
+        };
+        discovery.observe(sample(None));
+        let snap = discovery.snapshot();
+        let h = snap.hours.iter().find(|h| h.hour == hour).expect("hour");
+        assert!(
+            h.source_distribution.iter().all(|&v| v == 0),
+            "no source key => no source distribution"
+        );
+        discovery.observe(sample(Some(42)));
+        let snap = discovery.snapshot();
+        let h = snap.hours.iter().find(|h| h.hour == hour).expect("hour");
+        assert!(
+            h.source_distribution.iter().any(|&v| v != 0),
+            "producer-supplied source key must be preserved"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
