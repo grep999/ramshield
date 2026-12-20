@@ -147,7 +147,7 @@ All crates include comprehensive test suites:
 
 ### Monitoring
 - **Metrics**: LSN progression, segment lag, WAL flush latency
-- **Alerts**: Poisoned WAL, checkpoint delays > 30s, memory growth > 10GB
+- **Alerts**: Poisoned WAL, checkpoint delays > 30s, memory growth > 10GB, any growth of `ramshield_xdp_apply_failures_total` (a failed map update is a live enforcement hole, same tier as a poisoned WAL; also flips `xdp_projection_stale` -> Degraded/Failed health)
 - **Health checks**: Endpoint liveness, XDP throughput, storage I/O
 
 ### Rollback
