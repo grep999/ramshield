@@ -207,7 +207,8 @@ echo "post-block connect: ${drop_ms}ms (expect >=1000ms: SYN silently dropped)"
 # The continuous store→XDP reconcile (every 40 ticks ≈ 10s) must re-arm the
 # entry from authoritative userspace state and the kernel must drop again.
 log "Q-003: wiping BLOCKLIST entry for $NS_IP from the live kernel map"
-MAP_ID=$(bpftool -j map list | python3 - <<'PY'
+MAP_LIST=$(bpftool -j map list 2>/dev/null || printf '[]')
+MAP_ID=$(printf '%s' "$MAP_LIST" | python3 -c '
 import json, sys
 try:
     maps = json.load(sys.stdin)
@@ -221,20 +222,14 @@ for m in maps:
     elif n.startswith("BLOCKLIST") and not n.endswith("6"):
         want.append(m)
 print(want[0]["id"] if want else "")
-PY
-)
-[ -n "$MAP_ID" ] || { bpftool -j map list 2>/dev/null || true; die "Q-003: BPF map BLOCKLIST not found in bpftool map list"; }
-KHEX=$(python3 - "$NS_IP" <<'PY'
+')
+[ -n "$MAP_ID" ] || { printf '%s\n' "$MAP_LIST" | head -c 2000; die "Q-003: BPF map BLOCKLIST not found in bpftool map list"; }
+KHEX=$(python3 -c '
 import ipaddress, sys
-try:
-    b = ipaddress.ip_address(sys.argv[1]).packed
-except Exception as exc:
-    sys.stderr.write(f"bad NS_IP: {exc}\n")
-    sys.exit(1)
+b = ipaddress.ip_address(sys.argv[1]).packed
 key = b + b"\0" * (16 - len(b))
 print(" ".join(f"{x:02x}" for x in key))
-PY
-)
+' "$NS_IP")
 # shellcheck disable=SC2086
 bpftool map delete id "$MAP_ID" key hex $KHEX || die "Q-003: failed to delete map entry (map id $MAP_ID key $KHEX)"
 log "Q-003: entry deleted; waiting for userspace reconcile to re-arm"
