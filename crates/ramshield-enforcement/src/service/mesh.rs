@@ -95,6 +95,25 @@ impl EnforcementService {
             Some(s) => Some(s.barrier.lock().await),
             None => None,
         };
+        // F-01 recurring-admission fix: reserve the exact tombstone capacity
+        // delta BEFORE the durable append, like every other mesh mutation.
+        let slot = match self.mesh_blocklist.as_ref() {
+            Some(mesh) => Some(
+                mesh.reserve_entry(
+                    (delta.ip, delta.dot.node_id, delta.dot.incarnation),
+                    ramshield_mesh::aworset::AdmissionKind::Unblock {
+                        counter: delta.dot.counter,
+                    },
+                )
+                .ok_or_else(|| {
+                    EnforcementError::MeshAdmissionRejected(format!(
+                        "mesh CRDT at recovery capacity: refusing unblock of {} before WAL",
+                        delta.ip
+                    ))
+                })?,
+            ),
+            None => None,
+        };
         if let Some(wal) = self.wal.as_ref() {
             let ts_ns = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -127,6 +146,9 @@ impl EnforcementService {
                     "CRDT merge failed for unblock tombstone".into(),
                 ));
             }
+        }
+        if let Some(slot) = slot {
+            slot.commit();
         }
         Ok(())
     }

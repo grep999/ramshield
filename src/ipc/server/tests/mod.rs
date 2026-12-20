@@ -410,6 +410,110 @@ async fn ipc_disconnect_does_not_cancel_queued_enforcement_command() {
     );
 }
 
+/// F-INT-04 command-level proof: with live config reloads toggling the
+/// protected-prefix policy for the target IP, every BlockIp handler call makes
+/// ONE decision from ONE version — either 403 (protected under A) with no
+/// command queued, or pending ACK (allowed under B) with the exact command
+/// queued; no mixed outcome or half command occurs.
+#[tokio::test]
+async fn config_reload_command_uses_one_policy_version() {
+    use crate::config::Config;
+    use crate::engine::Engine;
+    use crate::ipc::server::handlers::{RequestContext, handle_block_ip};
+    use ramshield_metrics::Metrics;
+    use ramshield_protocol::{Request, Response};
+    use ramshield_storage::Store;
+    use ramshield_types::{EnforceAction, EnforceCommand};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let target = "203.0.113.77";
+    let mut protected = Config::default();
+    protected.engine.protected_ips = vec![target.parse().expect("ip")];
+    let mut allowed = Config::default();
+    allowed
+        .engine
+        .protected_ips
+        .retain(|ip| ip.to_string() != target);
+
+    let metrics = Arc::new(Metrics::new());
+    let engine = Arc::new(Engine::new(
+        allowed.clone(),
+        Arc::new(Store::new(8)),
+        Arc::clone(&metrics),
+    ));
+    let (event_tx, _erx) = crossbeam_channel::bounded(4);
+    let (enforcement_tx, mut enforcement_rx) = mpsc::channel::<EnforceCommand>(8192);
+    let store = Store::new(8);
+    let dropped = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let saw_403 = Arc::new(AtomicBool::new(false));
+    let saw_ok = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let handle = Arc::clone(&engine.config);
+        let stop = Arc::clone(&stop);
+        let protected = protected.clone();
+        let allowed = allowed.clone();
+        std::thread::spawn(move || {
+            let mut flip = false;
+            while !stop.load(Ordering::Acquire) {
+                handle.store(Arc::new(if flip {
+                    protected.clone()
+                } else {
+                    allowed.clone()
+                }));
+                flip = !flip;
+            }
+        })
+    };
+    let mut ok_count = 0usize;
+    for _ in 0..2_000 {
+        let req: Request = serde_json::from_str(
+            r#"{"type":"block_ip","ip":"203.0.113.77","reason":"reload test","ttl_secs":60}"#,
+        )
+        .expect("request");
+        let ctx = RequestContext {
+            engine: &engine,
+            event_tx: &event_tx,
+            store: &store,
+            enforcement_tx: &enforcement_tx,
+            dropped_events: &dropped,
+            actor: "test".to_string(),
+        };
+        match handle_block_ip(req, &ctx) {
+            Response::Error { code: 403, .. } => {
+                saw_403.store(true, Ordering::Release);
+            }
+            Response::Ok { state, .. } => {
+                assert_eq!(state.as_deref(), Some("pending"));
+                saw_ok.store(true, Ordering::Release);
+                ok_count += 1;
+            }
+            other => panic!("mixed/overflow outcome under reload: {other:?}"),
+        }
+    }
+    stop.store(true, Ordering::Release);
+    writer.join().expect("writer");
+    assert!(
+        saw_403.load(Ordering::Acquire),
+        "protected policy version must be observed"
+    );
+    drop(enforcement_tx);
+    let mut queued = 0usize;
+    while let Some(cmd) = enforcement_rx.recv().await {
+        assert_eq!(cmd.ip.to_string(), target);
+        assert_eq!(cmd.ttl_seconds, 60);
+        assert!(matches!(cmd.action, EnforceAction::Block));
+        queued += 1;
+    }
+    assert_eq!(
+        queued, ok_count,
+        "exactly the pending ACKs must have queued one complete command each"
+    );
+    if ok_count > 0 {
+        assert!(saw_ok.load(Ordering::Acquire));
+    }
+}
+
 #[test]
 fn verify_frame_auth_rejects_replay() {
     let keys = vec![(

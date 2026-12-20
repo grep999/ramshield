@@ -5,8 +5,8 @@
 > **2026-12-13 sync (HEAD `eec33f94`):** Dispositions below reference pre-phase-0 HEADs. CF-08 now FIXED in-tree (boot waits for first reconcile before pipeline_ready; stale counter still surfaces failure). CF-01/CF-04/CF-05/F-02/CF-09 unchanged by the phase-0 patch set. F55 (CF-05 forgeable origin) remains an owner protocol decision; N3/N4 fixed; see OPEN_FINDINGS.md.
 
 
-**Repository:** `grep999/ramshield`  
-**Current audit baseline:** `master` — `91d11803cabf0bd6cdfad8377f55ff9e41b4690e` (2026-12-20 independent audit); remediation follow-up on `audit/2026-12-20-followup` (SHA in BACKLOG rows/commit report)  
+**Repository:** `grep999/ramshield`
+**Current audit baseline:** `master` — `91d11803cabf0bd6cdfad8377f55ff9e41b4690e` (2026-12-20 independent audit); remediation follow-up on `audit/2026-12-20-followup` (SHA in BACKLOG rows/commit report)
 
 > **2026-12-12 RS-CUR closure (baseline `1bb72844` → `22e2556f`):** Four code findings from the current-review pass are now CLOSED with regression tests, not merely documented:
 > - **RS-CUR-01** — `classify_l4()` preserved no protocol identity for non-initial fragments, so fragmented UDP evaded the UDP-only autonomous budget. Fixed in `ramshield-xdp-bpf/src/main.rs`: IPv4 charges the protocol byte (`l3_off+9`), IPv6 charges the Fragment header next-header, read from one bounds-checked 4-byte window that dominates every byte load. **Kernel-verified:** `XDP netns smoke gate` loads and attaches the program on `56bf9ca9` (run 48995650361, success), after two earlier attempts (`f1203440`, `3343ab42`) were rejected by the verifier with `invalid access to packet, off=0 size=1, R5(id,r=0)`; the emitted instruction stream was checked with `llvm-objdump` before the passing run. A latent bug was found in the same arm and fixed: the extension-chain continuation read the byte at `off+8` after a Fragment header, which for an *initial* fragment is the first byte of the L4 header rather than a protocol number; it now carries the Fragment header's own next-header value forward.

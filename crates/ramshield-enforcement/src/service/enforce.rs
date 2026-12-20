@@ -744,8 +744,16 @@ impl EnforcementService {
                     )
                 })?;
                 let (ip, node_id, incarnation) = mutation.key();
+                let kind = match mutation {
+                    PendingMeshMutation::Block { .. } => {
+                        ramshield_mesh::aworset::AdmissionKind::Block
+                    }
+                    PendingMeshMutation::Unblock { counter, .. } => {
+                        ramshield_mesh::aworset::AdmissionKind::Unblock { counter: *counter }
+                    }
+                };
                 Some(
-                    mesh.reserve_entry((ip, node_id, incarnation))
+                    mesh.reserve_entry((ip, node_id, incarnation), kind)
                         .ok_or_else(|| {
                             EnforcementError::MeshAdmissionRejected(format!(
                                 "mesh CRDT at recovery capacity: refusing relayed mutation for {ip} before WAL"
@@ -829,11 +837,14 @@ impl EnforcementService {
                     // A live CRDT refusal must never be journaled, otherwise
                     // boot replay resurrects a block the live path rejected.
                     let slot = mesh
-                        .reserve_entry((
-                            pending_ban_delta.ip,
-                            pending_ban_delta.dot.node_id,
-                            pending_ban_delta.dot.incarnation,
-                        ))
+                        .reserve_entry(
+                            (
+                                pending_ban_delta.ip,
+                                pending_ban_delta.dot.node_id,
+                                pending_ban_delta.dot.incarnation,
+                            ),
+                            ramshield_mesh::aworset::AdmissionKind::Block,
+                        )
                         .ok_or_else(|| {
                             EnforcementError::MeshAdmissionRejected(format!(
                                 "mesh CRDT at recovery capacity: refusing block of {} before WAL",
@@ -901,7 +912,12 @@ impl EnforcementService {
                     let mut slots = Vec::with_capacity(deltas.len());
                     for delta in &deltas {
                         slots.push(
-                            mesh.reserve_entry((delta.ip, delta.dot.node_id, delta.dot.incarnation))
+                            mesh.reserve_entry(
+                                (delta.ip, delta.dot.node_id, delta.dot.incarnation),
+                                ramshield_mesh::aworset::AdmissionKind::Unblock {
+                                    counter: delta.dot.counter,
+                                },
+                            )
                                 .ok_or_else(|| {
                                     EnforcementError::MeshAdmissionRejected(format!(
                                         "mesh CRDT at recovery capacity: refusing unblock of {} before WAL",

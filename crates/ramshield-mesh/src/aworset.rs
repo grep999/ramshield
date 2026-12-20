@@ -288,6 +288,22 @@ impl Drop for AdmissionReservation {
     }
 }
 
+/// Admission operation kind: the shared capacity-delta contract used by
+/// `reserve_entry`, `merge_delta` and `merge_unblock_delta_inner`.
+/// F-01: capacity growth must be derived from the operation, not inferred from
+/// the key alone (a tombstone-only key still needs a slot for a new live block;
+/// an unblock that replaces its live entry with a tombstone is net-zero).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionKind {
+    /// A new live entry: needs a slot whenever the key has no live entry,
+    /// even if a tombstone for the key already exists (combined snapshot
+    /// entries+tombstones grows by one; F-028).
+    Block,
+    /// A tombstone at `counter`: needs a slot only when no tombstone exists
+    /// AND the live entry (if any) will not be removed by this counter.
+    Unblock { counter: u64 },
+}
+
 /// F-023: deterministic provenance winner/// F-023: deterministic provenance winner for equal-counter tombstones.
 /// Attested proof beats unattested; then higher remover id wins. Commutative
 /// and idempotent, so arrival order cannot change the exported provenance.
@@ -333,12 +349,13 @@ impl AworsetBlocklist {
     /// in the local counter; gaps are safe, reusing a dot is not.
     pub fn prepare_ban(&self, ip: IpAddr, ttl_ms: u64, tier: u8) -> Option<ClusterBlockDelta> {
         let (created_at_ms, _) = self.hlc.tick(0, 0);
-        // RS-AUDIT-003 (7.2): the dot counter is bounded at u64::MAX. The
-        // final value u64::MAX is issued ONCE; once exhausted, refuse the
-        // mutation (None) instead of reusing a duplicate operation identity.
-        // `try_update` reports the *previous* counter value, so the shared
-        // counter starts at 1: dot counter 0 is rejected by
-        // `AworsetSnapshot::validate` and by WAL replay in the boot engine.
+        // RS-AUDIT-003 (7.2) / F-03: the atomic stores the NEXT counter to
+        // issue and `try_update` returns the previous value. Starts at 1
+        // (dot counter 0 is rejected by `AworsetSnapshot::validate` and WAL
+        // replay). Once the stored value reaches u64::MAX, the closure returns
+        // None and refuses further mutations: the terminal value u64::MAX is
+        // RESERVED and never issued, so the highest possible dot counter is
+        // u64::MAX - 1 and every issued dot is unique.
         let Some(counter) = self
             .next_dot_counter
             .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
@@ -347,7 +364,9 @@ impl AworsetBlocklist {
             })
             .ok()
         else {
-            tracing::error!("mesh dot counter exhausted at u64::MAX; refusing new mutation");
+            tracing::error!(
+                "mesh dot counter exhausted (u64::MAX reserved); refusing new mutation"
+            );
             return None;
         };
         let expires_at_ms = if ttl_ms == 0 {
@@ -460,13 +479,50 @@ impl AworsetBlocklist {
         tombstone_is_newer || removes_live_dot
     }
 
-    /// Absorb a peer delta. True if it changed local state.
-    /// Reserve a capacity slot for a NEW dot/tombstone key before WAL append.
-    /// Returns an inactive guard when the key already exists (monotonic
-    /// updates never grow the recovery snapshot), or None at capacity.
+    /// Shared capacity-delta predicate. Callers hold `mutation_lock` (or are
+    /// the single-actor path); reserved entries are accounted by the caller.
+    fn admission_needs_slot(&self, key: (IpAddr, u32, uuid::Uuid), kind: AdmissionKind) -> bool {
+        match kind {
+            AdmissionKind::Block => !self.entries.contains_key(&key),
+            AdmissionKind::Unblock { counter } => {
+                if self.tombstones.contains_key(&key) {
+                    false
+                } else {
+                    // Replacing a live entry at/below `counter` frees its entry
+                    // slot as the tombstone is inserted: net growth is zero.
+                    !self
+                        .entries
+                        .get(&key)
+                        .is_some_and(|entry| entry.value().0 <= counter)
+                }
+            }
+        }
+    }
+
+    fn occupied_capacity(&self) -> usize {
+        self.entries.len()
+            + self.tombstones.len()
+            + self
+                .reserved_entries
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Capacity seen by a merge that is consuming its OWN pre-WAL reservation:
+    /// the reservation slot for `key` hands off to the entry/tombstone it is
+    /// about to insert, so counting both would reject the final free slot
+    /// after WAL durability (F-01 chain-reaction defect).
+    fn occupied_capacity_excluding_own_reservation(&self, key: (IpAddr, u32, uuid::Uuid)) -> usize {
+        let own = usize::from(self.reserved_keys.contains(&key));
+        self.occupied_capacity().saturating_sub(own)
+    }
+
+    /// Reserve a capacity slot for a mutation operated on `key` BEFORE WAL
+    /// append. Returns an inactive guard when the operation does not grow
+    /// combined recovery capacity, or None at capacity.
     pub fn reserve_entry(
         self: &std::sync::Arc<Self>,
         key: (IpAddr, u32, uuid::Uuid),
+        kind: AdmissionKind,
     ) -> Option<AdmissionReservation> {
         // RS-AUDIT-003: reservation ownership + capacity admission is one
         // critical section. DashSet::insert is the atomic test-and-set for
@@ -477,7 +533,7 @@ impl AworsetBlocklist {
             .mutation_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.entries.contains_key(&key) || self.tombstones.contains_key(&key) {
+        if !self.admission_needs_slot(key, kind) {
             return Some(AdmissionReservation {
                 list: std::sync::Arc::clone(self),
                 key,
@@ -492,16 +548,13 @@ impl AworsetBlocklist {
                 active: false,
             });
         }
-        let occupied = self.entries.len()
-            + self.tombstones.len()
-            + self
-                .reserved_entries
-                .load(std::sync::atomic::Ordering::SeqCst);
+        let occupied = self.occupied_capacity();
         if occupied >= MAX_RECOVERY_ENTRIES {
             self.reserved_keys.remove(&key);
             tracing::warn!(
                 occupied,
                 max_entries = MAX_RECOVERY_ENTRIES,
+                kind = ?kind,
                 "mesh blocklist at recovery capacity; refusing reservation before WAL"
             );
             return None;
@@ -536,48 +589,19 @@ impl AworsetBlocklist {
         // must not be interpreted as the HLC's 32-bit logical component.
         self.hlc.tick(delta.created_at_ms, 0);
         let key = (delta.ip, delta.dot.node_id, delta.dot.incarnation);
-        // RS-AUD-016: the recovery cap applies to NEW keys only. A monotonic
-        // update to an existing (ip, node, incarnation) key does not grow the
-        // snapshot, so it must be admitted at capacity (record_ban() uses this
-        // path too).
-        // F-028: a NEW entry grows the combined entries+tombstones snapshot
-        // even when a tombstone already exists for the same key (the
-        // tombstone stays as the causal high-water mark), so the combined
-        // count is the gate — not entries.len() alone.
-        if !self.entries.contains_key(&key)
-            && self.entries.len()
-                + self.tombstones.len()
-                + self
-                    .reserved_entries
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                >= MAX_RECOVERY_ENTRIES
+        // F-01/RS-AUD-016/F-028: ONE shared capacity predicate for admission
+        // and merges. A monotonic update to an existing live entry never grows
+        // capacity; a new live entry grows combined entries+tombstones even
+        // when a tombstone already exists for the key. Reserved slots held by
+        // pre-WAL reservations count in the combined ceiling.
+        if self.admission_needs_slot(key, AdmissionKind::Block)
+            && self.occupied_capacity_excluding_own_reservation(key) >= MAX_RECOVERY_ENTRIES
         {
             tracing::warn!(
                 entries = self.entries.len(),
                 tombstones = self.tombstones.len(),
                 max_entries = MAX_RECOVERY_ENTRIES,
                 "mesh blocklist at recovery capacity; refusing new dot"
-            );
-            return false;
-        }
-        // RS-AUD-020: the recovery cap also applies to NEW tombstones only.
-        // A monotonic update to an existing tombstone does not grow the
-        // snapshot, so it must be admitted at capacity. The combined count of
-        // entries + tombstones is checked against MAX_RECOVERY_ENTRIES because
-        // the full-recovery protocol counts them together.
-        if !self.tombstones.contains_key(&key)
-            && self.entries.len()
-                + self.tombstones.len()
-                + self
-                    .reserved_entries
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                >= MAX_RECOVERY_ENTRIES
-        {
-            tracing::warn!(
-                entries = self.entries.len(),
-                tombstones = self.tombstones.len(),
-                max_entries = MAX_RECOVERY_ENTRIES,
-                "mesh tomblist at recovery capacity; refusing new tombstone"
             );
             return false;
         }
@@ -995,10 +1019,17 @@ impl AworsetBlocklist {
         }
         self.hlc.tick(0, 0);
         let key = (delta.ip, delta.dot.node_id, delta.dot.incarnation);
-        // CF-04: same combined-capacity gate as merge_delta. Without it an
-        // unblock flood grows tombstones unbounded past MAX_RECOVERY_ENTRIES.
-        if !self.tombstones.contains_key(&key)
-            && self.entries.len() + self.tombstones.len() >= MAX_RECOVERY_ENTRIES
+        // CF-04/F-01: same shared combined-capacity predicate as merge_delta,
+        // including pre-WAL reservations. A tombstone replacing a live entry
+        // at/below its counter is net-zero; a tombstone-only/monotonic update
+        // does not grow capacity. Without this an unblock flood grows history
+        // past MAX_RECOVERY_ENTRIES.
+        if self.admission_needs_slot(
+            key,
+            AdmissionKind::Unblock {
+                counter: delta.dot.counter,
+            },
+        ) && self.occupied_capacity_excluding_own_reservation(key) >= MAX_RECOVERY_ENTRIES
         {
             tracing::warn!(
                 entries = self.entries.len(),
@@ -3338,6 +3369,96 @@ mod gc_lsn_tests {
         );
     }
 
+    /// F-01: a tombstone-only key still needs a NEW entry slot on re-block
+    /// (F-028 combined capacity). At the cap admission must refuse BEFORE WAL;
+    /// with one free slot admission is active and merge accepts the re-block.
+    #[test]
+    fn tombstone_only_reblock_requires_capacity_slot_at_limit() {
+        use crate::transport::MAX_RECOVERY_ENTRIES;
+        use std::net::Ipv4Addr;
+        use std::sync::Arc;
+        let mk_mesh = || Arc::new(AworsetBlocklist::new(1));
+        let inc = uuid::Uuid::from_u128(0x7171);
+        let ip: IpAddr = "198.51.100.71".parse().unwrap();
+        let key = (ip, 9, inc);
+        let fill = |mesh: &Arc<AworsetBlocklist>, count: usize| {
+            let mut added = 0usize;
+            let mut n = 0u32;
+            while added < count {
+                let addr: IpAddr =
+                    IpAddr::V4(Ipv4Addr::new(10, (n >> 16) as u8, (n >> 8) as u8, n as u8));
+                n += 1;
+                if mesh.merge_delta(&ClusterBlockDelta {
+                    ip: addr,
+                    dot: ClusterDot {
+                        node_id: 9,
+                        incarnation: inc,
+                        counter: 1,
+                    },
+                    created_at_ms: 0,
+                    expires_at_ms: u64::MAX,
+                    tier: 2,
+                    attestation: None,
+                }) {
+                    added += 1;
+                }
+            }
+        };
+        let block = |counter: u64| ClusterBlockDelta {
+            ip,
+            dot: ClusterDot {
+                node_id: 9,
+                incarnation: inc,
+                counter,
+            },
+            created_at_ms: 0,
+            expires_at_ms: u64::MAX,
+            tier: 2,
+            attestation: None,
+        };
+        let unblock = |counter: u64| ClusterUnblockDelta {
+            ip,
+            dot: ClusterDot {
+                node_id: 9,
+                incarnation: inc,
+                counter,
+            },
+            removed_by: 9,
+            attestation: None,
+        };
+        // Produce a tombstone-only key (block then unblock leaves tombstone).
+        let mesh = mk_mesh();
+        assert!(mesh.merge_delta(&block(1)));
+        assert!(mesh.merge_unblock_delta(&unblock(1)));
+        assert!(mesh.entries.get(&key).is_none());
+        assert!(mesh.tombstones.contains_key(&key));
+        // Combined capacity = 1 tombstone + (MAX-1) live entries = MAX.
+        fill(&mesh, MAX_RECOVERY_ENTRIES - 1);
+        assert_eq!(mesh.occupied_capacity(), MAX_RECOVERY_ENTRIES);
+        assert!(
+            mesh.reserve_entry(key, AdmissionKind::Block).is_none(),
+            "tombstone-only re-block must be refused at capacity before WAL"
+        );
+        assert!(
+            !mesh.merge_delta(&block(2)),
+            "merge must agree with admission: new entry at capacity refused"
+        );
+
+        // With one slot free, admission is active and the re-block merges.
+        let mesh2 = mk_mesh();
+        assert!(mesh2.merge_delta(&block(1)));
+        assert!(mesh2.merge_unblock_delta(&unblock(1)));
+        fill(&mesh2, MAX_RECOVERY_ENTRIES - 2);
+        assert_eq!(mesh2.occupied_capacity(), MAX_RECOVERY_ENTRIES - 1);
+        let slot = mesh2
+            .reserve_entry(key, AdmissionKind::Block)
+            .expect("one free slot must admit the tombstone-key re-block");
+        assert!(slot.active);
+        assert!(mesh2.merge_delta(&block(2)));
+        slot.commit();
+        assert_eq!(mesh2.occupied_capacity(), MAX_RECOVERY_ENTRIES);
+    }
+
     /// A-002: reservations hold capacity until commit or drop, and never
     /// reserve a slot for an already-tracked key (monotonic updates).
     #[test]
@@ -3350,15 +3471,17 @@ mod gc_lsn_tests {
         let inc = uuid::Uuid::from_u128(0x6161);
 
         let slot = mesh
-            .reserve_entry((ip, 9, inc))
+            .reserve_entry((ip, 9, inc), AdmissionKind::Block)
             .expect("fresh key must be reservable");
         // A second reservation for a different fresh key is fine while the
         // first is held (both count against the same cap).
         let ip2: IpAddr = "198.51.100.62".parse().unwrap();
-        let slot2 = mesh.reserve_entry((ip2, 9, inc)).expect("second slot");
+        let slot2 = mesh
+            .reserve_entry((ip2, 9, inc), AdmissionKind::Block)
+            .expect("second slot");
         // Same key: inactive guard, no capacity consumed.
         let same = mesh
-            .reserve_entry((ip, 9, inc))
+            .reserve_entry((ip, 9, inc), AdmissionKind::Block)
             .expect("existing key is always admissible");
         assert!(
             !same.active,
@@ -3387,8 +3510,11 @@ mod gc_lsn_tests {
         }
         assert_eq!(added + 2, MAX_RECOVERY_ENTRIES);
         assert!(
-            mesh.reserve_entry(("10.201.0.2".parse().unwrap(), 9, inc))
-                .is_none()
+            mesh.reserve_entry(
+                ("10.201.0.2".parse().unwrap(), 9, inc),
+                AdmissionKind::Block
+            )
+            .is_none()
         );
 
         slot.commit();
@@ -3407,7 +3533,10 @@ mod gc_lsn_tests {
         );
 
         // Drop without commit releases the slot as well.
-        let slot3 = mesh.reserve_entry(("10.202.0.1".parse().unwrap(), 9, inc));
+        let slot3 = mesh.reserve_entry(
+            ("10.202.0.1".parse().unwrap(), 9, inc),
+            AdmissionKind::Block,
+        );
         assert!(slot3.is_some(), "commit freed the reserved slots");
         drop(slot3);
         assert_eq!(
@@ -3438,7 +3567,7 @@ mod gc_lsn_tests {
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    mesh.reserve_entry(key)
+                    mesh.reserve_entry(key, AdmissionKind::Block)
                 })
             })
             .collect();
@@ -3492,7 +3621,7 @@ mod gc_lsn_tests {
                             6u32,
                             Uuid::from_u128(round as u128),
                         );
-                        if let Some(g) = mesh.reserve_entry(key)
+                        if let Some(g) = mesh.reserve_entry(key, AdmissionKind::Block)
                             && g.active
                         {
                             g.commit();
@@ -3508,15 +3637,20 @@ mod gc_lsn_tests {
         assert_eq!(mesh2.reserved_keys.len(), 0);
     }
 
-    /// RS-AUDIT-003 (7.2): the terminal dot counter value is issued once; once
-    /// exhausted, mutations are refused instead of reusing duplicate identities.
+    /// RS-AUDIT-003 (7.2) / F-03: the terminal dot counter value u64::MAX is
+    /// reserved and never issued; the highest issued dot is u64::MAX - 1, and
+    /// further mutations are refused instead of reusing duplicate identities.
     #[test]
     fn dot_counter_exhaustion_refuses_mutation() {
         let mesh = AworsetBlocklist::new(5);
         let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 212, 0, 1));
         mesh.next_dot_counter.store(u64::MAX - 1, Ordering::SeqCst);
         let last = mesh.prepare_ban(ip, 60_000, 1).expect("last dot available");
-        assert_eq!(last.dot.counter, u64::MAX - 1);
+        assert_eq!(
+            last.dot.counter,
+            u64::MAX - 1,
+            "u64::MAX is reserved; the final issued dot is u64::MAX - 1"
+        );
         assert!(
             mesh.prepare_ban(ip, 60_000, 1).is_none(),
             "exhausted counter must refuse, not duplicate u64::MAX"

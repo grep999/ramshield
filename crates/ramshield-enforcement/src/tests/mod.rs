@@ -2114,67 +2114,115 @@ async fn cidr_refresh_at_ceiling_is_accepted() {
 /// F-INV-013: CRDT merge failure after WAL sync must report committed=true.
 /// The WAL record is durable (append_mesh_wal already synced), so the result
 /// must say committed=true, applied=false, with an error — not committed=false.
-/// RS-AUDIT-002: the unblock-only path (tombstone for one origin while
-/// another origin dot still blocks the IP) must route WAL append/sync
-/// failures through wal_failure() exactly like the normal paths: reopen the
-/// poisoned writer in-process, mutate no CRDT/Store state, and let a later
-/// enforcement operation succeed without a daemon restart.
+/// RS-AUDIT-002 / F-06: the unblock-only path (tombstone for one origin while
+/// another origin dot still blocks the IP) routes WAL append/sync failures
+/// through wal_failure(): a failed command mutates no CRDT or Store state,
+/// the surviving origin remains effective, the writer reopens in-process, and
+/// later successful unblocks update the effective state correctly.
 #[cfg(feature = "mesh")]
 #[tokio::test]
 async fn unblock_only_wal_failure_reopens_without_daemon_restart() {
-    use ramshield_mesh::aworset::{AworsetBlocklist, ClusterDot, ClusterUnblockDelta};
+    use ramshield_mesh::aworset::{
+        AworsetBlocklist, ClusterBlockDelta, ClusterDot, ClusterUnblockDelta,
+    };
     let dir =
         std::env::temp_dir().join(format!("rs_enf_unblock_only_poison_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mesh = Arc::new(AworsetBlocklist::new(7));
     let mut s = svc_with_tiny_wal(&dir).with_mesh_blocklist(Arc::clone(&mesh));
-    let first: IpAddr = "10.62.0.1".parse().unwrap();
-    s.enforce(block_cmd(first, 1)).await.unwrap();
+    let target: IpAddr = "10.62.0.2".parse().unwrap();
+    // Local block creates origin dot 1 (node 7) and active Store/blocked state.
+    s.enforce(block_cmd(target, 60)).await.unwrap();
+    assert!(s.blocked_ips.contains(&target));
+    assert!(s.store.get_all_blocked_ips().contains(&target));
+    // Second independent origin dot for the same IP, then remove only that one.
+    let foreign_dot = ClusterDot {
+        node_id: 8,
+        incarnation: Uuid::new_v4(),
+        counter: 1,
+    };
+    assert!(mesh.merge_delta(&ClusterBlockDelta {
+        ip: target,
+        dot: foreign_dot,
+        created_at_ms: 1,
+        expires_at_ms: u64::MAX,
+        tier: 2,
+        attestation: None,
+    }));
+    let delta = ClusterUnblockDelta {
+        ip: target,
+        dot: foreign_dot,
+        removed_by: 9,
+        attestation: None,
+    };
+    assert!(
+        mesh.would_be_blocked_after_unblock(&delta, 0),
+        "the surviving origin must still block the IP"
+    );
 
     // Poison the next rotation target: the unblock-only append will fail.
     let next_seg = next_segment_path(&dir);
     std::fs::create_dir_all(&next_seg).unwrap();
-    let target: IpAddr = "10.62.0.2".parse().unwrap();
-    let delta = ClusterUnblockDelta {
-        ip: target,
-        dot: ClusterDot {
-            node_id: 9,
-            incarnation: Uuid::new_v4(),
-            counter: 1,
-        },
-        removed_by: 9,
-        attestation: None,
-    };
     let result = s.persist_and_merge_unblock_only(&delta).await;
     assert!(result.is_err(), "poisoned WAL append must fail");
     assert!(
         mesh.needs_merge_unblock(&delta),
-        "failed command must not mutate the CRDT"
+        "failed command must not merge a tombstone"
     );
     assert!(
-        !s.blocked_ips.contains(&target),
-        "failed command must not mutate Store state"
+        mesh.export_snapshot().unblocks.is_empty(),
+        "failed command must leave tombstone list empty"
+    );
+    assert!(
+        mesh.is_blocked(&target, 0),
+        "surviving origin must remain effective in the CRDT"
+    );
+    assert!(
+        s.blocked_ips.contains(&target) && s.store.get_all_blocked_ips().contains(&target),
+        "failed command must not release Store projection"
     );
     assert!(s.wal.as_ref().unwrap().is_poisoned());
 
-    // Clear the obstruction; the failure handler must reopen in-process so
-    // the next enforcement operation succeeds without restart.
+    // Clear the obstruction; the failure handler must reopen in-process. The
+    // next retry either completes the reopen-failed command attempt or succeeds.
     std::fs::remove_dir_all(&next_seg).unwrap();
-    let mut recovered = false;
-    for octet in 3..=5u8 {
-        let next: IpAddr = std::net::Ipv4Addr::new(10, 62, 0, octet).into();
-        if s.enforce(block_cmd(next, 1)).await.is_ok() {
-            recovered = true;
-            assert!(s.blocked_ips.contains(&next));
+    let mut merged = false;
+    for _ in 0..4 {
+        if s.persist_and_merge_unblock_only(&delta).await.is_ok() {
+            merged = true;
             break;
         }
     }
-    assert!(
-        recovered,
-        "WAL poisoned via the unblock-only path must recover in-process"
-    );
+    assert!(merged, "writer must recover without restart after poison");
     assert!(!s.wal.as_ref().unwrap().is_poisoned());
+    assert!(s.store.get_all_blocked_ips().contains(&target));
+    let snap = mesh.export_snapshot();
+    assert_eq!(snap.unblocks.len(), 1, "one origin tombstone merged");
+    assert!(
+        snap.blocks.iter().any(|b| b.ip == target),
+        "surviving origin entry still blocks the IP"
+    );
+    assert!(
+        mesh.is_blocked(&target, 0),
+        "effective state remains blocked while one origin survives"
+    );
+
+    // Later successful unblocks: remove the surviving origin through the
+    // normal unblock path; the effective CRDT and Store state must clear.
+    s.enforce(unblock_cmd(target)).await.unwrap();
+    assert!(
+        !mesh.is_blocked(&target, 0),
+        "after all origins are removed the CRDT is no longer blocked"
+    );
+    assert!(
+        !s.blocked_ips.contains(&target),
+        "after all origins are removed the projection is released"
+    );
+    assert!(
+        !s.store.get_all_blocked_ips().contains(&target),
+        "after all origins are removed the Store is no longer blocked"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
