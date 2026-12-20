@@ -19,7 +19,7 @@ here.</sub>
 
 ## One-Command Install
 
-**Requires:** root (XDP/eBPF maps, systemd service, /usr/local, /etc/ramshield, /var/lib/ramshield) and [`cosign`](https://docs.sigstore.dev/cosign/installation/) — the installer verifies the Sigstore signature before unpacking.
+**Requires:** root (XDP/eBPF maps, systemd service, /usr/local, /etc/ramshield, /var/lib/ramshield) and [`cosign`](https://docs.sigstore.dev/cosign/system_config/installation/) — the installer verifies the Sigstore signature before unpacking.
 
 The one-liner downloads the signed release assets for the pinned tag. If that
 tag has no published assets (the release job failed — check the tag's workflow

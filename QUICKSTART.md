@@ -6,7 +6,7 @@ Install RamShield and have it actively mitigating attacks in under 30 minutes.
 
 - Linux host (x86_64 or arm64)
 - `curl`, `bash`, `python3`, `systemd`
-- [`cosign`](https://docs.sigstore.dev/cosign/installation/) (the installer verifies the release's Sigstore signature before unpacking)
+- [`cosign`](https://docs.sigstore.dev/cosign/system_config/installation/) (the installer verifies the release's Sigstore signature before unpacking)
 - Root or sudo access
 
 No kernel capabilities or XDP setup needed — safe mode runs entirely in userspace.
