@@ -313,4 +313,26 @@ mod window_tests {
             "the refused key must be counted, not dropped silently"
         );
     }
+
+    /// A-003: the reverse index must keep 0.0.0.0/24 and ::/64 membership
+    /// disjoint (hosts 0.0.0.1 and ::1 are both valid inputs).
+    #[test]
+    fn subnet_index_zero_prefix_families_are_disjoint() {
+        let store = Store::new(4);
+        let v4: std::net::IpAddr = "0.0.0.1".parse().unwrap();
+        let v6: std::net::IpAddr = "::1".parse().unwrap();
+        let k4 = crate::subnet_key_u128(v4).unwrap();
+        let k6 = crate::subnet_key_u128(v6).unwrap();
+        assert_ne!(k4, k6);
+        store.update_subnet_index(v4, Some(k4), false);
+        store.update_subnet_index(v6, Some(k6), false);
+        assert_eq!(store.subnet_member_count(k4), 1, "v4 membership");
+        assert_eq!(store.subnet_member_count(k6), 1, "v6 membership");
+        assert_eq!(
+            store
+                .subnet_index_len
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+    }
 }

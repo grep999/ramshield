@@ -8,7 +8,7 @@ pub mod checkpoint_shared;
 pub mod subnet;
 pub mod wal;
 
-pub use subnet::{subnet_key_u128, subnet_key_v4, subnet_key_v6};
+pub use subnet::{SUBNET_KEY_V4_TAG, subnet_key, subnet_key_u128, subnet_key_v4, subnet_key_v6};
 
 mod record;
 mod store;

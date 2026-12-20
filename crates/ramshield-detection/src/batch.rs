@@ -153,37 +153,7 @@ impl IpAgg {
     }
 }
 
-/// Pack IPv4 /24 prefix into u32 for subnet-scale counters (no string keys).
-/// Network byte order (big-endian): octet[0] in highest bits.
-#[inline]
-fn subnet_key_v4(octets: [u8; 4]) -> u32 {
-    (octets[0] as u32) << 24 | (octets[1] as u32) << 16 | (octets[2] as u32) << 8
-}
-
-/// Pack IPv6 /64 prefix into u128 for subnet-scale counters.
-/// Network byte order: first 8 bytes in high bits, host bits zeroed.
-#[inline]
-fn subnet_key_v6(octets: [u8; 16]) -> u128 {
-    let full = u128::from_be_bytes(octets);
-    // Zero out the lower 64 bits (host part of /64)
-    full & 0xFFFF_FFFF_FFFF_FFFF_0000_0000_0000_0000
-}
-
-/// Get network key as u128 for both address families.
-/// IPv4 keys are in lower 32 bits; IPv6 keys use full 128 bits.
-#[inline]
-pub(crate) fn subnet_key(ip: IpAddr) -> Option<(u128, IpNetwork)> {
-    match ip {
-        IpAddr::V4(v4) => {
-            let net = IpNetwork::ipv4_subnet(v4);
-            Some((subnet_key_v4(v4.octets()) as u128, net))
-        }
-        IpAddr::V6(v6) => {
-            let net = IpNetwork::ipv6_subnet(v6);
-            Some((subnet_key_v6(v6.octets()), net))
-        }
-    }
-}
+use ramshield_storage::subnet_key;
 
 /// Check if an IP is in the canonical subnet of `ref_ip` (v4 /24, v6 /64) —
 /// Task 1: was ip_in_subnet([u8;3]) + subnet_prefix(key), which could not
@@ -246,7 +216,11 @@ mod tests {
         assert!(!same_subnet(ip, IpAddr::V4(Ipv4Addr::new(10, 20, 31, 1))));
         assert_eq!(net.prefix_len(), 24);
         assert_eq!(net.family(), 4);
-        assert_eq!(key, net.pack(), "subnet key == packed network address");
+        assert_eq!(
+            key,
+            ramshield_storage::SUBNET_KEY_V4_TAG | net.pack(),
+            "v4 subnet key = tag | packed network address"
+        );
     }
 
     /// Task 1: the old [u8;3] helper could not express v6 membership at all
@@ -350,7 +324,8 @@ mod tests {
     fn byte_order_normalization() {
         // Verify IPv4 subnet key is in network byte order
         let ip = Ipv4Addr::new(192, 168, 1, 100);
-        let key = subnet_key_v4(ip.octets());
+        let key = ramshield_storage::subnet_key_v4(ip.octets());
+        let key = key & 0xFFFF_FFFF; // drop the family tag for byte checks
         // Big-endian: 192 in highest byte
         assert_eq!((key >> 24) as u8, 192);
         assert_eq!((key >> 16) as u8, 168);
@@ -360,7 +335,7 @@ mod tests {
 
         // Verify IPv6 subnet key is in network byte order
         let ipv6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 1);
-        let key = subnet_key_v6(ipv6.octets());
+        let key = ramshield_storage::subnet_key_v6(ipv6.octets());
         let bytes = key.to_be_bytes();
         assert_eq!(&bytes[..2], &[0x20, 0x01]);
         assert_eq!(&bytes[2..4], &[0x0d, 0xb8]);

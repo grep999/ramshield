@@ -1244,6 +1244,28 @@ fn swarm_hint_promotes_sparse_hosts_in_one_slash24() {
     assert_eq!(rec.unique_ips(), 65, "65 distinct hosts in the /24 bitmap");
 }
 
+/// A-003 end-to-end: IPv4 0.0.0.1 (0.0.0.0/24) and IPv6 ::1 (::/64) are
+/// valid non-unspecified hosts that must stay disjoint through aggregation,
+/// flush and the Store subnet table + reverse index.
+#[test]
+fn zero_prefix_dual_stack_subnets_stay_distinct_through_flush() {
+    let store = Arc::new(Store::new(16));
+    let eng = engine_with(store.clone(), Config::default());
+    let v4: IpAddr = "0.0.0.1".parse().unwrap();
+    let v6: IpAddr = "::1".parse().unwrap();
+    eng.flush_events(&[ev_at(v4, 1), ev_at(v4, 2), ev_at(v6, 3)]);
+    let k4 = subnet_key_u128(v4).unwrap();
+    let k6 = subnet_key_u128(v6).unwrap();
+    assert_ne!(k4, k6, "family keys must not collide");
+    let table = store.subnet_table();
+    let r4 = table.get(&k4).expect("0.0.0.0/24 record");
+    let r6 = table.get(&k6).expect("::/64 record");
+    assert_eq!(r4.network.to_string(), "0.0.0.0/24");
+    assert_eq!(r6.network.to_string(), "::/64");
+    assert_eq!(r4.total_rps, 2, "v4 count uncorrupted by v6");
+    assert_eq!(r6.total_rps, 1, "v6 count uncorrupted by v4");
+}
+
 // ponytail: O(n_threads x max_entries) worst-case flush churn is fine at test scale; switch to a pre-filled map if this becomes slow.
 #[test]
 fn concurrent_merge_local_never_exceeds_pre_aggs_max_size() {
