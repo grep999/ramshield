@@ -2997,4 +2997,98 @@ mod gc_lsn_tests {
             tomb.attestation.as_deref().expect("expiry proof"),
         ));
     }
+
+    /// WS7: block/unblock interleavings with the same operation set converge
+    /// to the same CRDT state (observed-remove rule). This is the state-level
+    /// half of the enforcement race invariant; capacity admission itself is
+    /// serialized by the single enforcement actor (`EnforcementService::run`
+    /// owns `&mut self`, boot.rs spawns exactly one `run` task).
+    #[test]
+    fn block_unblock_interleavings_converge_to_same_state() {
+        use crate::attest;
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 77));
+        let inc = uuid::Uuid::from_u128(0x7777);
+        let sk2 = ed25519_dalek::SigningKey::from_bytes(&[22u8; 32]);
+        let mut block = ClusterBlockDelta {
+            ip,
+            dot: ClusterDot {
+                node_id: 2,
+                incarnation: inc,
+                counter: 3,
+            },
+            created_at_ms: 0,
+            expires_at_ms: u64::MAX,
+            tier: 2,
+            attestation: None,
+        };
+        block.attestation = Some(attest::sign_block(&sk2, &block));
+        let mut unblock = ClusterUnblockDelta {
+            ip,
+            dot: block.dot,
+            removed_by: 1,
+            attestation: None,
+        };
+        unblock.attestation = Some(attest::sign_unblock(&sk2, 1, &unblock));
+        let reblock = ClusterBlockDelta {
+            ip,
+            dot: ClusterDot {
+                node_id: 2,
+                incarnation: inc,
+                counter: 4,
+            },
+            created_at_ms: 1,
+            expires_at_ms: u64::MAX,
+            tier: 2,
+            attestation: None,
+        };
+
+        let replay = |ops: &[(u8, bool)]| {
+            let state = AworsetBlocklist::new(1);
+            for (_, unblocking) in ops {
+                if *unblocking {
+                    state.merge_unblock_delta(&unblock);
+                } else {
+                    state.merge_delta(&block);
+                    state.merge_delta(&reblock);
+                }
+            }
+            state.export_snapshot()
+        };
+        // Two schedules of the same ops: (block, unblock, reblock) vs
+        // (reblock-before-unblock, unblock). Higher reblock counter wins;
+        // arrival order must not change the final projection.
+        let first = replay(&[(0, false), (1, true), (2, false)]);
+        let second = replay(&[(0, false), (2, false), (1, true)]);
+        assert_eq!(first.blocks.len(), second.blocks.len());
+        assert_eq!(first.unblocks.len(), second.unblocks.len());
+        // Exact outcome both schedules must reach: the counter-3 tombstone
+        // removes the old dot, the counter-4 re-block survives (higher
+        // counter than the observed-remove high-water mark).
+        for (name, snap) in [
+            ("block-unblock-reblock", &first),
+            ("block-reblock-unblock", &second),
+        ] {
+            let b = snap
+                .blocks
+                .iter()
+                .find(|d| d.ip == ip)
+                .unwrap_or_else(|| panic!("{name}: counter-4 re-block must survive"));
+            assert_eq!(
+                b.dot.counter, 4,
+                "{name}: surviving dot must be the re-block"
+            );
+            let u = snap
+                .unblocks
+                .iter()
+                .find(|u| u.ip == ip)
+                .unwrap_or_else(|| panic!("{name}: tombstone must be retained"));
+            assert_eq!(u.dot.counter, 3, "{name}: tombstone covers the removed dot");
+        }
+        let a = first.blocks.iter().find(|d| d.ip == ip).unwrap();
+        let b = second.blocks.iter().find(|d| d.ip == ip).unwrap();
+        assert_eq!(
+            a.attestation, b.attestation,
+            "proof must not vary by arrival order"
+        );
+    }
 }
