@@ -121,10 +121,11 @@ Type=simple
 User=${USER_NAME}
 Group=${GROUP_NAME}
 ExecStart=${PREFIX}/bin/ramshield --config ${CONFIG_DIR}/config.toml
-# Pin the crate's own debug level for journald (owner directive 2026-12-17,
-# reaffirmed 2026-12-21: the detail lives at debug). Scoped to the ramshield
-# target so third-party crates stay quiet; drop-in overrides still win.
-Environment=RUST_LOG=ramshield=debug
+# Journald carries INFO+ (DEBUG there cost measurable CPU under load —
+# 2026-12-21 remote-host finding). Full DEBUG detail lives in the daemon's
+# in-memory log ring, queryable via the dashboard /api/logs endpoint and
+# ramshield-cli; RUST_LOG here still raises stderr verbosity if needed.
+Environment=RUST_LOG=ramshield=info
 Restart=on-failure
 RestartSec=5s
 LimitNOFILE=65535

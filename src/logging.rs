@@ -47,52 +47,69 @@ fn ring() -> &'static Mutex<Ring> {
     })
 }
 
-/// Writer that tees formatted events into the ring. Console output is kept
-/// by also forwarding to stderr, so journald/docker capture is unchanged.
+/// Ring-only writer: pushes formatted events into the in-memory ring WITHOUT
+/// touching stderr. Used by the DEBUG layer of the tiered split — journald
+/// stays cheap while full detail stays queryable via /api/logs.
 /// Gated on the `full` feature — the daemon binary requires it anyway
 /// (required-features on [[bin]]), and the lib-only default build has no
 /// fmt subscriber to install.
 #[cfg(feature = "full")]
-struct RingWriter;
+struct RingOnly;
 
 #[cfg(feature = "full")]
-impl Write for RingWriter {
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RingOnly {
+    type Writer = RingOnly;
+    fn make_writer(&'a self) -> Self::Writer {
+        RingOnly
+    }
+}
+
+#[cfg(feature = "full")]
+impl Write for RingOnly {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let _ = io::stderr().write_all(buf);
         let line = String::from_utf8_lossy(buf);
-        let line = line.trim_end_matches('\n');
-        if !line.is_empty() {
-            // Poison recovery: a panicking holder must not take the log
-            // tail down with it (same pattern as the metrics seq caches).
-            ring()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(line.to_string());
-        }
+        push_ring(&line);
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
-        io::stderr().flush()
+        Ok(())
     }
 }
 
-#[cfg(feature = "full")]
-impl tracing_subscriber::fmt::MakeWriter<'_> for RingWriter {
-    type Writer = RingWriter;
-    fn make_writer(&self) -> Self::Writer {
-        RingWriter
+fn push_ring(line: &str) {
+    let line = line.trim_end_matches('\n');
+    if line.is_empty() {
+        return;
     }
+    // Poison recovery: a panicking holder must not take the log
+    // tail down with it (same pattern as the metrics seq caches).
+    ring()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(line.to_string());
 }
 
-/// Install the global subscriber. Default level is `ramshield=debug`
-/// (owner directive 2026-12-17); `RUST_LOG` overrides it unchanged.
+/// Install the global subscriber. Tiered sinks (owner directive 2026-12-21):
+/// stderr/journald carries INFO+ — DEBUG there burned measurable CPU under
+/// load (896 lines/20s on the qualification host). The in-memory ring keeps
+/// the full DEBUG tail, bounded by RING_CAPACITY, queryable via /api/logs.
+/// `RUST_LOG` still overrides the stderr layer (ring stays at debug).
+/// Trace remains opt-in.
 #[cfg(feature = "full")]
 pub fn init() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("ramshield=debug"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(RingWriter)
+    use tracing_subscriber::prelude::*;
+    let stderr_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("ramshield=info"));
+    let ring_filter = tracing_subscriber::EnvFilter::new("ramshield=debug");
+    let stderr_layer = tracing_subscriber::fmt::layer()
+        .with_writer(io::stderr)
+        .with_filter(stderr_filter);
+    let ring_layer = tracing_subscriber::fmt::layer()
+        .with_writer(RingOnly)
+        .with_filter(ring_filter);
+    tracing_subscriber::registry()
+        .with(stderr_layer)
+        .with(ring_layer)
         .init();
 }
 
