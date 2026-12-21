@@ -55,7 +55,7 @@ Surfaces where a small change has **global** blast radius: availability, securit
 | **Webhook authority parse** | engine upstream webhook | Posts to wrong host/port; SSRF-ish footgun | `rsplit_once(':')` on userinfo/IPv6; bad port → 80 |
 | **BGP RTBH announce path** | bgp rtbh / intel `to_rtbh` | Wrong blackhole / next-hop to upstream | next-hop default wrong for peer; announce without valid intent |
 | **panic=abort process surface** | any `panic!`/`assert!` message path (5 known-deliberate sites) | Daemon dies (panic = abort); silent kill | An assert message path re-locks a held mutex or unwraps across the wire boundary |
-| **Install-script verification** | `scripts/install*.sh` integrity check | Unverified binary shipped | cosign/verify step skipped or exit code swallowed |
+| **Install-script verification** | `scripts/install*.sh` integrity check | Unverified binary shipped | checksum/verify step skipped or exit code swallowed (`install.sh`: sha256 only; `install-user.sh`/`install_simple.sh`: sha256 + cosign) |
 
 **Rule:** Treat as crypto/trust boundary even when "just parsing."
 

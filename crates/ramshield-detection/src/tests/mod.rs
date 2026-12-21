@@ -2893,6 +2893,14 @@ fn profile_semantic_equality_and_malformed_rejection() {
 
     let original = DetectorProfile::default();
     let restored = original;
+    assert_ne!(
+        original,
+        DetectorProfile {
+            min_threshold_h: 123.0,
+            ..original
+        },
+        "PartialEq must not be tautological"
+    );
     assert_eq!(
         original, restored,
         "restored profile must be semantically equal"

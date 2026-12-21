@@ -9,7 +9,6 @@ CONFIG_DIR=/etc/ramshield
 STATE_DIR=/var/lib/ramshield
 USER_NAME=ramshield
 GROUP_NAME=ramshield
-COSIGN_BIN="${COSIGN_BIN:-cosign}"
 # Root install: log under /var/log (root-owned, no symlink-follow race in /tmp).
 # mktemp -d creates a unique 0700 dir; set -e aborts if it fails (mktemp
 # reports the cause). The log file inside inherits umask 027 → 0600.
@@ -34,7 +33,6 @@ done
 [[ $EUID -eq 0 ]] || die 'run as root'
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'VERSION=x.y.z is required; latest/unpinned installs are forbidden'
 for c in curl tar sha256sum install systemctl useradd getent groupadd usermod od tr sed; do need "$c"; done
-command -v "$COSIGN_BIN" >/dev/null 2>&1 || die "missing command: $COSIGN_BIN — install cosign (https://docs.sigstore.dev/cosign/system_config/installation/) or set COSIGN_BIN"
 case "$(uname -m)" in
   x86_64|amd64) TARGET=x86_64-unknown-linux-gnu;;
   aarch64|arm64) TARGET=aarch64-unknown-linux-gnu;;
@@ -43,11 +41,10 @@ esac
 BASE="https://github.com/${REPO}/releases/download/v${VERSION}"
 ART="ramshield-${VERSION}-${TARGET}.tar.gz"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-for suffix in '' .sha256 .sig .pem; do
+for suffix in '' .sha256; do
   curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "$BASE/${ART}${suffix}" -o "$TMP/${ART}${suffix}"
 done
 (cd "$TMP" && sha256sum -c "${ART}.sha256") || die 'artifact checksum verification failed'
-"$COSIGN_BIN" verify-blob   --signature "$TMP/${ART}.sig"   --certificate "$TMP/${ART}.pem"   --certificate-identity-regexp '^https://github.com/grep999/ramshield/.github/workflows/release.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$'   --certificate-oidc-issuer https://token.actions.githubusercontent.com   "$TMP/$ART" >/dev/null || die 'Sigstore artifact verification failed'
 mkdir -p "$TMP/unpack"; tar -xzf "$TMP/$ART" -C "$TMP/unpack"
 [[ -x "$TMP/unpack/ramshield" ]] || die 'invalid release archive'
 [[ -x "$TMP/unpack/ramshield-cli" ]] || die 'release archive missing ramshield-cli'
@@ -62,7 +59,7 @@ install -o root -g root -m 0755 "$TMP/unpack/ramshield" "$PREFIX/bin/ramshield"
 install -o root -g root -m 0755 "$TMP/unpack/ramshield-cli" "$PREFIX/bin/ramshield-cli"
 if [[ ! -f "$CONFIG_DIR/config.toml" ]]; then
   # Config integrity: HTTPS transport only. The baseline config is a separate
-  # release asset — it is NOT covered by the archive's checksum/Sigstore check,
+  # release asset — it is NOT covered by the archive's checksum check,
   # so transport encryption is the only guarantee for this file.
   # F-53: download to a temp file and move atomically. A partial transfer
   # must never leave a truncated config.toml at the final path: the

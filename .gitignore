@@ -111,3 +111,6 @@ crates/ramwal/example-wal/
 # builder's home path.
 validate_mesh_fix
 verify_boot_fix
+
+# Hermes local state
+.maestro/

@@ -2152,7 +2152,7 @@ fn ws5_unacked_appends_recover_at_most_a_prefix() {
         recovered.len()
     );
     assert!(
-        recovered.len() <= appended.len(),
+        recovered.len() < appended.len(),
         "recovery fabricated records: {} > {}",
         recovered.len(),
         appended.len()

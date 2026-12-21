@@ -95,6 +95,8 @@ The following are observations from the earlier source review at `89d6ed14bf3007
 
 > **2026-12-12 cycle 8b — CF-11 CLOSED:** socket-close permit release is now proven end to end, not just by deadline predicates. `tests/ipc_wiring.rs:ipc_wiring_closed_socket_releases_the_connection_permit` sets `ipc.max_connections = 1`, connects and drops a client, then requires the next client to be served. Verified both directions: PASS normally, FAIL when the `n == 0` EOF return in `connection.rs` is disabled (mutation check), so the test detects the leak it claims to. Remaining CF-11 scope (per-frame assembly deadline) was already at source (`connection.rs:32-38,56`, predicate tests).
 
+> **2026-12-21 CF-15 update (owner request, HEAD `839ec5a4`):** `scripts/install.sh` no longer verifies Sigstore signatures — cosign dependency removed at owner direction; installer integrity is now sha256 checksum only (`install.sh:44-46`). `scripts/install-user.sh` and `scripts/install_simple.sh` still require cosign. Sigstore `.sig`/`.pem` assets remain published by the release workflow; manual verification is documented in `docs/INSTALL.md`.
+
 | ID | Area | Earlier observation | Current action |
 |---|---|---|---|
 | CF-01 | Storage / detection | Subnet identity represented as a raw `u128` can alias IPv4 and IPv6 boundary values; detection fallback also inferred family numerically. | Revalidate key type, all producers/consumers, and zero/boundary tests. |
