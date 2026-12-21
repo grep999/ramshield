@@ -29,7 +29,7 @@ tag has no published assets (the release job failed — check the tag's workflow
 run), build from source instead:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/grep999/ramshield/master/scripts/install.sh | sudo bash -s -- --version 0.7.1
+curl -fsSL https://raw.githubusercontent.com/grep999/ramshield/master/scripts/install.sh | sudo bash -s -- --version 0.7.2
 ```
 
 ### Userspace (non-root)
@@ -41,7 +41,7 @@ proxies feed it events over IPC; nothing forwards or proxies traffic.
 Run as a normal user.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/grep999/ramshield/master/scripts/install-user.sh | bash -s -- --version 0.7.1
+curl -fsSL https://raw.githubusercontent.com/grep999/ramshield/master/scripts/install-user.sh | bash -s -- --version 0.7.2
 ```
 
 ## Pick your route
