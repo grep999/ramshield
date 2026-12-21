@@ -103,12 +103,22 @@ l7_block_ttl_secs = 300
 # ─────────────────────────────────────────────────────────────────────────────
 [ipc]
 tcp_addr = "127.0.0.1:7890"
-max_connections = 128
-max_line_length = 262_144
+# Concurrent IPC connections; an idle connection holds its slot for
+# connection_idle_timeout_ms, so churning clients need headroom. The old 128
+# locked out a legit producer reconnecting after an error (2026-12-21 remote
+# load finding). Matches the code default.
+max_connections = 1024
+# Max bytes per frame line. Batched telemetry (500+ events) exceeds the old
+# 256KB and was silently rejected — keep >= 1MiB to match max_connection_bytes.
+max_line_length = 1_048_576
 max_connection_bytes = 1_048_576
 read_timeout_ms = 5000
 write_timeout_ms = 5000
 connection_idle_timeout_ms = 30_000
+# Replay-marker ceiling (per 65s TTL, all keys). The old implicit default
+# (1024) rejected legitimate telemetry at ~20 frames/s. 16384 sustains
+# ~250 frames/s (~528KB); raise further for heavier producers.
+replay_global_cap = 16384
 # HMAC-SHA256 keys as `key_id:hex_key` pairs. Replace the dev key in production.
 # Format: key_id:hex_key (hex >= 32 chars = 16 bytes).
 auth_keys = ["k1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
