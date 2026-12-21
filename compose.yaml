@@ -17,9 +17,9 @@ services:
       dockerfile: Containerfile
       args:
         # Keep in step with .github/workflows/release.yml, which builds labels
-        # from the git tag (`v0.7.0`).
-        RAMSHIELD_VERSION: "v0.7.0"
-    image: ghcr.io/grep999/ramshield:v0.7.0 # published by the release workflow; `docker compose pull` after the first tag
+        # from the git tag. Bump both lines together with each release.
+        RAMSHIELD_VERSION: "v0.7.1"
+    image: ghcr.io/grep999/ramshield:v0.7.1 # published by the release workflow; `docker compose pull` after the first tag
     command: ["--config", "/etc/ramshield/config.toml"]
     network_mode: host
     volumes:

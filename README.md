@@ -1,11 +1,14 @@
 # RamShield — Self-Hosted Linux Ingress Defense
 
-Rust + XDP/eBPF L3/L4 defense for one Linux host. One daemon binary plus a CLI, local WAL durability, no cloud account, no feed dependency. Not a WAF; see [Boundaries](docs/BOUNDARIES.md).
+Rust + XDP/eBPF L3/L4 defense for one Linux host. Detects abusive traffic
+from local telemetry and enforces TTL-bounded blocks in the kernel. Local
+WAL durability. No cloud account, no reputation feeds, no subscription. MIT.
 
-Detects abusive traffic in userspace and enforces TTL-bounded blocks in the
-kernel via XDP/eBPF. For self-hosted/sovereign infra operators who can't afford
-enterprise DDoS mitigation. Run it locally or behind your reverse proxy. No
-cloud dependency. No subscription. Just Rust.
+For self-hosted infrastructure and game-server operators who need ingress
+defense they can run, inspect and verify themselves.
+
+Scope is honest and bounded: one host, L3/L4 only. Not a WAF, not an
+uplink-saturation fix, not a cloud service — see [Boundaries](docs/BOUNDARIES.md).
 
 [![GitHub release](https://img.shields.io/github/v/release/grep999/ramshield?label=release)](https://github.com/grep999/ramshield/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -33,11 +36,35 @@ curl -fsSL https://raw.githubusercontent.com/grep999/ramshield/master/scripts/in
 
 Downloads binary to `$HOME/.local/bin`, stores config/state in
 `$HOME/.config/ramshield` / `$HOME/.local/share/ramshield`.  No kernel
-XDP/eBPF blocking — only a userspace proxy.  Run as a normal user.
+XDP/eBPF blocking — userspace detection and decisions only. Telemetry
+proxies feed it events over IPC; nothing forwards or proxies traffic.
+Run as a normal user.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/grep999/ramshield/master/scripts/install-user.sh | bash -s -- --version 0.7.1
 ```
+
+## Pick your route
+
+| Route | Kernel blocking | Root | Pick this when | Entry |
+|---|---|---|---|---|
+| A. Explore (Docker) | Not verified in containers | No | Look at it in five minutes | `docker compose pull && docker compose up` |
+| B. Userspace daemon | No | No | See detection decisions without touching the kernel | `scripts/install-user.sh` |
+| C. Kernel test host | Yes, native XDP | Yes | Qualify your NIC/driver on a disposable host first | Build from source, then `xdp.enabled = true` |
+| D. System install | Yes, native XDP | Yes | Committed host, systemd-managed, real deployment | `scripts/install.sh` |
+
+Routes A and B never block packets in the kernel. C and D do — and whether
+that works on YOUR hardware is recorded in
+[XDP_COMPATIBILITY.md](docs/XDP_COMPATIBILITY.md), which currently lists no
+verified providers. Read it before choosing C or D.
+
+**Local vs upstream:** RamShield defends the host it runs on. XDP drops
+abusive packets at the NIC, before they reach sockets, so the host keeps its
+CPU and connection budget during an attack. It cannot clean traffic for
+other hosts, and it cannot stop a volumetric attack that saturates the
+uplink or the upstream router — past that point there is nothing left for
+the host to defend. For uplink-scale events you need upstream or ISP
+scrubbing; RamShield complements it, it does not replace it.
 
 ## Quick Start
 
@@ -52,7 +79,7 @@ cargo build --release --locked --features full
 `full` is the daemon + XDP path. `mesh` and `bgp` are separate opt-in features
 (`--features full,mesh,bgp`).
 
-### Run — No XDP (userspace proxy, dev / CI)
+### Run — No XDP (userspace detection, dev / CI)
 
 ```bash
 cp config.baseline.toml config.toml
