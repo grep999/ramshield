@@ -225,6 +225,11 @@ frame = json.dumps({"auth": {"key_id": KEY_ID, "ts_ms": ts, "sig": sig},
                    sort_keys=True, separators=(",", ":")).encode() + b"\n"
 ```
 
+Event objects use the `ConnectionReport` wire shape
+(`crates/ramshield-protocol/src/message.rs`): `{"ip":"1.2.3.4","bytes":512,
+"status_code":200,"proto_fp":123456789}` — `l7` and `http_request` optional.
+Ad-hoc field names are parse-rejected at the IPC boundary.
+
 `KEY`/`KEY_ID` come from `[ipc] auth_keys` in the server config (`key_id:hexkey`).
 For root installs the key is also exported by `/etc/ramshield/cli-env`
 (source it, or rely on `/etc/profile.d/ramshield-cli.sh` in login shells).
