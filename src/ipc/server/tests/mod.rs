@@ -28,7 +28,7 @@ fn sanitize_ttl_clamps_overflow_class() {
 
 #[test]
 fn replay_cap_override_absent_defaults_to_4096() {
-    assert_eq!(parse_replay_cap_override(None), 4096);
+    assert_eq!(parse_replay_cap_override(None), 1_048_576);
     assert_eq!(parse_replay_cap_override(Some("512".into())), 512);
     assert_eq!(parse_replay_cap_override(Some("1048576".into())), 1_048_576);
 }
@@ -58,7 +58,7 @@ fn replay_global_cap_comes_from_config() {
     let mut cfg = crate::config::Config::default();
     assert_eq!(
         replay_global_cap(&cfg),
-        16384,
+        1_048_576,
         "default: streaming telemetry must not saturate the store (2026-12-21 remote-host load finding)"
     );
     cfg.ipc.replay_global_cap = Some(4096);

@@ -115,10 +115,11 @@ max_connection_bytes = 1_048_576
 read_timeout_ms = 5000
 write_timeout_ms = 5000
 connection_idle_timeout_ms = 30_000
-# Replay-marker ceiling (per 65s TTL, all keys). The old implicit default
-# (1024) rejected legitimate telemetry at ~20 frames/s. 16384 sustains
-# ~250 frames/s (~528KB); raise further for heavier producers.
-replay_global_cap = 16384
+# Replay-marker ceiling (per 65s TTL, all keys AND per key — a producer signs
+# every frame under one key, so the per-key ceiling is the effective one).
+# The old implicit default (1024 global / 256 per key) rejected legitimate
+# telemetry at ~20 frames/s. 1048576 sustains ~15k frames/s (~32MB).
+replay_global_cap = 1_048_576
 # HMAC-SHA256 keys as `key_id:hex_key` pairs. Replace the dev key in production.
 # Format: key_id:hex_key (hex >= 32 chars = 16 bytes).
 auth_keys = ["k1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]

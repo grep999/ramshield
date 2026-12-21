@@ -34,7 +34,10 @@ use handlers::process_request;
 /// Demo-only replay cap override. Invalid input preserves the fixed 256 cap.
 fn parse_replay_cap_override(value: Option<String>) -> usize {
     match value {
-        None => 4096, // see DEFAULT_REPLAY_GLOBAL_CAP note: 256 starved one-key streams at ~4 frames/s
+        None => 1_048_576, // must match the global default: a real producer signs
+        // every frame under ONE key, so the per-key ceiling is
+        // the effective one (2026-12-21 load finding: 4096
+        // re-armed the capacity wall at ~63 frames/s/key)
         Some(v) => match v.parse::<usize>() {
             // F-64: a typo'd or zero override previously fell back to the
             // demo cap silently, contradicting the config crate's rule that
@@ -56,9 +59,9 @@ fn parse_replay_cap_override(value: Option<String>) -> usize {
 // 2026-12-21 remote-host load finding: a streaming telemetry producer at a
 // modest 20 frames/s saturated the old 1024/65 s ceiling in under a minute
 // (rejections class `capacity`, silent data loss for the operator). 16384
-// entries of 32-byte digests is ~528KB and sustains ~250 frames/s; config
-// and env overrides remain available for smaller embeds.
-const DEFAULT_REPLAY_GLOBAL_CAP: usize = 16384;
+// entries of 32-byte digests is ~32MB and sustains ~15k frames/s single-key;
+// smaller embeds override via config or env.
+const DEFAULT_REPLAY_GLOBAL_CAP: usize = 1_048_576;
 
 fn replay_global_cap(config: &crate::config::Config) -> usize {
     if let Ok(raw) = std::env::var("RAMSHIELD_REPLAY_GLOBAL_CAP")
