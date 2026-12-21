@@ -76,6 +76,9 @@ impl Write for RingOnly {
     }
 }
 
+// Dead in a default-feature lib build (RingOnly is `full`-gated); same
+// pattern as ring() above.
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
 fn push_ring(line: &str) {
     let line = line.trim_end_matches('\n');
     if line.is_empty() {
