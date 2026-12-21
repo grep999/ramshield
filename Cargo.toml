@@ -54,7 +54,7 @@ harness = false
 
 [features]
 default = []
-full = ["tracing-subscriber/env-filter", "tracing-subscriber/fmt", "xdp"]
+full = ["tracing-subscriber/env-filter", "tracing-subscriber/fmt", "tracing-subscriber/registry", "xdp"]
 xdp = ["dep:aya", "dep:ramshield-xdp", "ramshield-enforcement/xdp"]
 mesh = ["dep:ramshield-mesh", "ramshield-enforcement/mesh"]
 bgp = ["dep:ramshield-bgp"]

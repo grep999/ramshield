@@ -27,8 +27,8 @@ fn sanitize_ttl_clamps_overflow_class() {
 }
 
 #[test]
-fn replay_cap_override_absent_defaults_to_256() {
-    assert_eq!(parse_replay_cap_override(None), 256);
+fn replay_cap_override_absent_defaults_to_4096() {
+    assert_eq!(parse_replay_cap_override(None), 1_048_576);
     assert_eq!(parse_replay_cap_override(Some("512".into())), 512);
     assert_eq!(parse_replay_cap_override(Some("1048576".into())), 1_048_576);
 }
@@ -56,7 +56,11 @@ fn replay_cap_override_invalid_is_fatal() {
 #[test]
 fn replay_global_cap_comes_from_config() {
     let mut cfg = crate::config::Config::default();
-    assert_eq!(replay_global_cap(&cfg), 1024, "default must not change");
+    assert_eq!(
+        replay_global_cap(&cfg),
+        1_048_576,
+        "default: streaming telemetry must not saturate the store (2026-12-21 remote-host load finding)"
+    );
     cfg.ipc.replay_global_cap = Some(4096);
     assert_eq!(replay_global_cap(&cfg), 4096);
     cfg.ipc.replay_global_cap = Some(0);
@@ -630,6 +634,15 @@ fn verify_frame_auth_signs_the_key_sorted_payload_not_the_client_bytes() {
     assert!(
         verify_frame_auth(&keys, frame_wrong.as_bytes(), &store3).is_err(),
         "a frame signed over the client's own key order must be rejected: the server MACs the sorted payload"
+    );
+    // The reject must be actionable for the integrator (field finding
+    // 2026-12-21: a fresh operator's non-sorting signer only sees
+    // "signature mismatch" and has no path to the sorted-key contract).
+    let err = verify_frame_auth(&keys, frame_wrong.as_bytes(), &store3)
+        .expect_err("mismatched-signature frame must be rejected");
+    assert!(
+        err.contains("sort_keys"),
+        "signature mismatch error must point integrators at the canonical sorted-key signing form, got: {err}"
     );
 }
 

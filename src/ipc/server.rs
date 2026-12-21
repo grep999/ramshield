@@ -34,7 +34,10 @@ use handlers::process_request;
 /// Demo-only replay cap override. Invalid input preserves the fixed 256 cap.
 fn parse_replay_cap_override(value: Option<String>) -> usize {
     match value {
-        None => 256,
+        None => 1_048_576, // must match the global default: a real producer signs
+        // every frame under ONE key, so the per-key ceiling is
+        // the effective one (2026-12-21 load finding: 4096
+        // re-armed the capacity wall at ~63 frames/s/key)
         Some(v) => match v.parse::<usize>() {
             // F-64: a typo'd or zero override previously fell back to the
             // demo cap silently, contradicting the config crate's rule that
@@ -53,7 +56,12 @@ fn parse_replay_cap_override(value: Option<String>) -> usize {
 /// same contract as `RAMSHIELD_REPLAY_PER_KEY_CAP`. The store
 /// rejects a fresh nonce at capacity, so this bounds authenticated frames per
 /// 65 s TTL across all keys; it must be tunable without a rebuild.
-const DEFAULT_REPLAY_GLOBAL_CAP: usize = 1024;
+// 2026-12-21 remote-host load finding: a streaming telemetry producer at a
+// modest 20 frames/s saturated the old 1024/65 s ceiling in under a minute
+// (rejections class `capacity`, silent data loss for the operator). 16384
+// entries of 32-byte digests is ~32MB and sustains ~15k frames/s single-key;
+// smaller embeds override via config or env.
+const DEFAULT_REPLAY_GLOBAL_CAP: usize = 1_048_576;
 
 fn replay_global_cap(config: &crate::config::Config) -> usize {
     if let Ok(raw) = std::env::var("RAMSHIELD_REPLAY_GLOBAL_CAP")
@@ -142,9 +150,9 @@ pub struct IpcServer {
     active_connections: Arc<AtomicU64>,
     rejected_connections: Arc<AtomicU64>,
     dropped_events: Arc<AtomicU64>,
-    /// Nonce store for replay protection. 1024 entries globally, 256 per
-    /// key, entries expire after 65s. Sized to cover the max concurrent IPC
-    /// clients with headroom. Saturation REJECTS a new nonce rather than
+    /// Nonce store for replay protection. 16384 entries globally, 4096 per
+    /// key, entries expire after 65s. Sized to sustain streaming telemetry
+    /// (~250 frames/s global). Saturation REJECTS a new nonce rather than
     /// evicting a live one, so capacity pressure cannot reopen a replay
     /// window — there is no eviction hole here.
     replay_store: Arc<ramshield_protocol::auth::ReplayStore>,

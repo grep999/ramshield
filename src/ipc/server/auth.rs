@@ -113,8 +113,22 @@ pub(crate) fn verify_frame_auth(
         .ok_or("auth.sig missing")?;
 
     // Payload = compact serialization of the frame without the auth object.
+    // serde_json (no `preserve_order`) sorts object keys, so the canonical
+    // bytes every signer must match are: sorted keys, compact separators.
+    // Non-sorting clients (most JSON libraries default to insertion order)
+    // fail here — that is the documented signer contract, not a server bug;
+    // the reject below carries the actionable hint.
     let payload = serde_json::to_vec(&v).map_err(|_| "reserialize failed")?;
-    let principal =
-        ramshield_protocol::auth::verify_authenticated(keys, key_id, ts_ms, sig, &payload, replay)?;
+    let principal = match ramshield_protocol::auth::verify_authenticated(
+        keys, key_id, ts_ms, sig, &payload, replay,
+    ) {
+        Ok(p) => p,
+        Err("signature mismatch") => {
+            return Err(
+                "signature mismatch (sign the CANONICAL form: payload JSON with sorted keys and compact separators, i.e. json.dumps(payload, sort_keys=True, separators=(',', ':')); the auth object itself is excluded; see docs/REPRODUCE.md IPC auth)",
+            );
+        }
+        Err(e) => return Err(e),
+    };
     Ok((v, principal.key_id))
 }
