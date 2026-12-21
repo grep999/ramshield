@@ -47,7 +47,7 @@ cosign version
 ## Step 1: One-Command Install (2 minutes)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/grep999/ramshield/refs/tags/v0.7.1/scripts/install.sh | sudo bash -s -- --version 0.7.1
+curl -fsSL https://raw.githubusercontent.com/grep999/ramshield/refs/tags/v0.7.2/scripts/install.sh | sudo bash -s -- --version 0.7.2
 ```
 
 This downloads the latest binary, creates a system user, writes a safe-mode
