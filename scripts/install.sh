@@ -94,6 +94,19 @@ elif grep -q 'dir = "/tmp/ramshield-wal"' "$CONFIG_DIR/config.toml" 2>/dev/null;
     log "migrated legacy WAL directory to ${STATE_DIR}/wal"
   fi
 fi
+# CLI handoff: ramshield-cli expects RAMSHIELD_IPC_KEY in the environment; a
+# fresh install otherwise answers 401 with no hint. Provide a root-only
+# sourceable env file + a login-shell hook. Re-derived each run so idempotent
+# re-installs stay in sync with the config.
+CLI_KEY=$(sed -n 's/.*k1:\([0-9a-f]\{64\}\).*/\1/p' "$CONFIG_DIR/config.toml" | head -1)
+[[ "$CLI_KEY" =~ ^[0-9a-f]{64}$ ]] || die 'could not read IPC key from config for cli-env'
+printf 'export RAMSHIELD_IPC_KEY=%s\n' "$CLI_KEY" > "$CONFIG_DIR/cli-env"
+chown root:root "$CONFIG_DIR/cli-env"; chmod 0600 "$CONFIG_DIR/cli-env"
+if [[ -d /etc/profile.d ]]; then
+  printf '# source RamShield CLI credentials for interactive shells\n[ -r /etc/ramshield/cli-env ] && . /etc/ramshield/cli-env\n' > /etc/profile.d/ramshield-cli.sh
+  chmod 0644 /etc/profile.d/ramshield-cli.sh
+fi
+log "ramshield-cli: login shells get RAMSHIELD_IPC_KEY via /etc/profile.d/ramshield-cli.sh; scripts: source $CONFIG_DIR/cli-env"
 cat > /etc/systemd/system/ramshield.service <<UNIT
 [Unit]
 Description=RamShield Autonomous Ingress Defense

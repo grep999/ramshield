@@ -203,3 +203,28 @@ Do not commit:
 - other deployment secrets.
 
 Use an ignored overlay or environment variables.
+## IPC frame authentication (signer contract)
+
+When `[ipc] auth_keys` is set, every IPC frame must carry an auth envelope and
+the signature must cover the CANONICAL form of the frame: the frame JSON with
+the `auth` object removed, object keys SORTED, compact separators (serde_json's
+default serialization). Signing your client's own key order produces
+`signature mismatch` — the server's reject message says so.
+
+Copy-paste signer (Python):
+
+```python
+import json, hmac, hashlib, time
+payload = json.dumps({"type": "report_connections", "events": events},
+                     sort_keys=True, separators=(",", ":")).encode()
+ts = int(time.time() * 1000)
+sig = hmac.new(bytes.fromhex(KEY), f"{ts}.{KEY_ID}".encode() + payload,
+               hashlib.sha256).hexdigest()
+frame = json.dumps({"auth": {"key_id": KEY_ID, "ts_ms": ts, "sig": sig},
+                    "type": "report_connections", "events": events},
+                   sort_keys=True, separators=(",", ":")).encode() + b"\n"
+```
+
+`KEY`/`KEY_ID` come from `[ipc] auth_keys` in the server config (`key_id:hexkey`).
+For root installs the key is also exported by `/etc/ramshield/cli-env`
+(source it, or rely on `/etc/profile.d/ramshield-cli.sh` in login shells).
