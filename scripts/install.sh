@@ -121,6 +121,10 @@ Type=simple
 User=${USER_NAME}
 Group=${GROUP_NAME}
 ExecStart=${PREFIX}/bin/ramshield --config ${CONFIG_DIR}/config.toml
+# Pin the crate's own debug level for journald (owner directive 2026-12-17,
+# reaffirmed 2026-12-21: the detail lives at debug). Scoped to the ramshield
+# target so third-party crates stay quiet; drop-in overrides still win.
+Environment=RUST_LOG=ramshield=debug
 Restart=on-failure
 RestartSec=5s
 LimitNOFILE=65535
