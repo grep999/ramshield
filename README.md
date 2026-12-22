@@ -1,14 +1,17 @@
 # RamShield — Self-Hosted Linux Ingress Defense
 
 Rust + XDP/eBPF L3/L4 defense for one Linux host. Detects abusive traffic
-from local telemetry and enforces TTL-bounded blocks in the kernel. Local
-WAL durability. No cloud account, no reputation feeds, no subscription. MIT.
+from local telemetry and enforces TTL-bounded blocks in the kernel — and
+when an attack needs upstream help, the built-in eBGP speaker signals your
+router: RTBH (RFC 7999) and FlowSpec (RFC 8955/8956). Local WAL durability.
+No cloud account, no reputation feeds, no subscription. MIT.
 
 For self-hosted infrastructure and game-server operators who need ingress
 defense they can run, inspect and verify themselves.
 
-Scope is honest and bounded: one host, L3/L4 only. Not a WAF, not an
-uplink-saturation fix, not a cloud service — see [Boundaries](docs/BOUNDARIES.md).
+Scope is honest and bounded: one host, L3/L4 only, WAF-free, cloud-free.
+It blocks at the host and signals upstream for the traffic no host can
+absorb — see [Boundaries](docs/BOUNDARIES.md).
 
 [![GitHub release](https://img.shields.io/github/v/release/grep999/ramshield?label=release)](https://github.com/grep999/ramshield/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -61,10 +64,18 @@ verified providers. Read it before choosing C or D.
 **Local vs upstream:** RamShield defends the host it runs on. XDP drops
 abusive packets at the NIC, before they reach sockets, so the host keeps its
 CPU and connection budget during an attack. It cannot clean traffic for
-other hosts, and it cannot stop a volumetric attack that saturates the
-uplink or the upstream router — past that point there is nothing left for
-the host to defend. For uplink-scale events you need upstream or ISP
-scrubbing; RamShield complements it, it does not replace it.
+other hosts, and no host software can stop a volumetric attack that
+saturates the uplink itself — but you do not have to handle those events by
+hand: the opt-in eBGP speaker (`--features bgp`, `[bgp].enabled`) talks to
+your upstream router directly, announcing
+BLACKHOLE /32 routes per blocked IP (RTBH, RFC 7999) or pushdown FlowSpec
+rules (RFC 8955/8956) as blocks come and go, and withdrawing them on
+recovery. That is the standard upstream-escalation path ISPs use; RamShield
+automates it instead of leaving you to file a ticket mid-attack. Honest
+caveat: the speaker has wire-format fixes and daemon metrics but no
+real-peer interop evidence yet — qualify it with your router in a lab first
+([Boundaries](docs/BOUNDARIES.md),
+[ramshield-bgp](crates/ramshield-bgp/README.md)).
 
 ## Quick Start
 
