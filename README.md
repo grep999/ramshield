@@ -13,7 +13,7 @@
 <p align="center">
   <img src="docs/screenshots/dashboard.png" alt="RamShield dashboard during a local loopback run: six-stage pipeline, detection and enforcement counters" width="960">
 </p>
-<p align="center"><sub>Local loopback run on one machine. The counters are that run's values, not a benchmark — see <a href="docs/BOUNDARIES.md">Boundaries</a>.</sub></p>
+<p align="center"><sub>Local loopback run on one machine: 13M synthetic IPC events across 13k test IPs. The counters are that run's values, not a benchmark — see <a href="docs/BOUNDARIES.md">Boundaries</a>.</sub></p>
 
 RamShield detects abusive traffic from local telemetry and enforces
 TTL-bounded blocks in the kernel. When an attack needs upstream help, the
