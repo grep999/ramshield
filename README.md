@@ -1,31 +1,43 @@
-# RamShield — Self-Hosted Linux Ingress Defense
+<div align="center">
+  <img src="logos/ramshield-logo.svg" alt="RamShield logo" width="128">
+  <h1>RamShield</h1>
+  <p><strong>Self-hosted Linux ingress defense at the NIC.</strong><br>
+  Rust + XDP/eBPF L3/L4 defense for one host: local telemetry, TTL-bounded kernel blocks, WAL durability, and optional eBGP escalation.</p>
+  <p>
+    <a href="https://github.com/grep999/ramshield/actions/workflows/ci.yml"><img src="https://github.com/grep999/ramshield/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+    <a href="https://github.com/grep999/ramshield/releases/latest"><img src="https://img.shields.io/github/v/release/grep999/ramshield?label=release" alt="GitHub release"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
+  </p>
+</div>
 
-Rust + XDP/eBPF L3/L4 defense for one Linux host. Detects abusive traffic
-from local telemetry and enforces TTL-bounded blocks in the kernel — and
-when an attack needs upstream help, the built-in eBGP speaker signals your
-router: RTBH (RFC 7999) and FlowSpec (RFC 8955/8956). Local WAL durability.
-No cloud account, no reputation feeds, no subscription. MIT.
+<p align="center">
+  <img src="docs/screenshots/dashboard.png" alt="RamShield dashboard during a local loopback run: six-stage pipeline, detection and enforcement counters" width="960">
+</p>
+<p align="center"><sub>Local loopback run on one machine. The counters are that run's values, not a benchmark — see <a href="docs/BOUNDARIES.md">Boundaries</a>.</sub></p>
 
-For self-hosted infrastructure and game-server operators who need ingress
-defense they can run, inspect and verify themselves.
+RamShield detects abusive traffic from local telemetry and enforces
+TTL-bounded blocks in the kernel. When an attack needs upstream help, the
+built-in eBGP speaker signals your router: RTBH (RFC 7999) and FlowSpec
+(RFC 8955/8956). Local WAL durability, no cloud account, no reputation
+feeds, no subscription. MIT.
 
-Scope is honest and bounded: one host, L3/L4 only, WAF-free, cloud-free.
-It blocks at the host and signals upstream for the traffic no host can
-absorb — see [Boundaries](docs/BOUNDARIES.md).
+Built for self-hosted infrastructure and game-server operators who need
+ingress defense they can run, inspect and verify themselves.
 
-[![GitHub release](https://img.shields.io/github/v/release/grep999/ramshield?label=release)](https://github.com/grep999/ramshield/releases/latest)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+| | |
+|---|---|
+| **Scope** | One Linux host, L3/L4, WAF-free — see [Boundaries](docs/BOUNDARIES.md) |
+| **Dataplane** | XDP/eBPF enforcement (`xdp` feature); userspace detection always available |
+| **Durability** | Local WAL, checkpoints, recovery proofs |
+| **Upstream** | Opt-in eBGP RTBH / FlowSpec speaker (`--features bgp`, `[bgp].enabled`) |
+| **Interfaces** | Web dashboard, Prometheus `/metrics`, CLI, authenticated TCP IPC |
+| **License** | MIT |
 
-![RamShield dashboard during a local run: six-stage pipeline, detection and
-enforcement counters](docs/assets/dashboard.gif)
+## Quick Start
 
-<sub>Loopback run on one laptop. The counters are that run's values, not a
-benchmark — see [Boundaries](docs/BOUNDARIES.md) for why no numbers are quoted
-here.</sub>
+### One-Command Install
 
-## One-Command Install
-
-**Requires:** root (XDP/eBPF maps, systemd service, /usr/local, /etc/ramshield, /var/lib/ramshield) — the installer verifies the artifact checksum before unpacking.
+**Requires:** root (XDP/eBPF maps, systemd service, `/usr/local`, `/etc/ramshield`, `/var/lib/ramshield`) — the installer verifies the artifact checksum before unpacking.
 
 The one-liner downloads the release assets for the pinned tag. If that
 tag has no published assets (the release job failed — check the tag's workflow
@@ -37,8 +49,8 @@ curl -fsSL https://raw.githubusercontent.com/grep999/ramshield/master/scripts/in
 
 ### Userspace (non-root)
 
-Downloads binary to `$HOME/.local/bin`, stores config/state in
-`$HOME/.config/ramshield` / `$HOME/.local/share/ramshield`.  No kernel
+Downloads the binary to `$HOME/.local/bin`, stores config/state in
+`$HOME/.config/ramshield` / `$HOME/.local/share/ramshield`. No kernel
 XDP/eBPF blocking — userspace detection and decisions only. Telemetry
 proxies feed it events over IPC; nothing forwards or proxies traffic.
 Run as a normal user.
@@ -47,7 +59,7 @@ Run as a normal user.
 curl -fsSL https://raw.githubusercontent.com/grep999/ramshield/master/scripts/install-user.sh | bash -s -- --version 0.7.2
 ```
 
-## Pick your route
+### Pick your route
 
 | Route | Kernel blocking | Root | Pick this when | Entry |
 |---|---|---|---|---|
@@ -61,25 +73,7 @@ that works on YOUR hardware is recorded in
 [XDP_COMPATIBILITY.md](docs/XDP_COMPATIBILITY.md), which currently lists no
 verified providers. Read it before choosing C or D.
 
-**Local vs upstream:** RamShield defends the host it runs on. XDP drops
-abusive packets at the NIC, before they reach sockets, so the host keeps its
-CPU and connection budget during an attack. It cannot clean traffic for
-other hosts, and no host software can stop a volumetric attack that
-saturates the uplink itself — but you do not have to handle those events by
-hand: the opt-in eBGP speaker (`--features bgp`, `[bgp].enabled`) talks to
-your upstream router directly, announcing
-BLACKHOLE /32 routes per blocked IP (RTBH, RFC 7999) or pushdown FlowSpec
-rules (RFC 8955/8956) as blocks come and go, and withdrawing them on
-recovery. That is the standard upstream-escalation path ISPs use; RamShield
-automates it instead of leaving you to file a ticket mid-attack. Honest
-caveat: the speaker has wire-format fixes and daemon metrics but no
-real-peer interop evidence yet — qualify it with your router in a lab first
-([Boundaries](docs/BOUNDARIES.md),
-[ramshield-bgp](crates/ramshield-bgp/README.md)).
-
-## Quick Start
-
-### Build
+### Build from source
 
 ```bash
 git clone https://github.com/grep999/ramshield.git
@@ -101,6 +95,7 @@ RAMSHIELD_SYNPROXY__ENABLED=false \
 ```
 
 Verify:
+
 ```bash
 curl -fsS http://127.0.0.1:9999/healthz
 ./target/release/ramshield-cli status
@@ -124,6 +119,7 @@ sudo setcap cap_net_admin,cap_perfmon,cap_bpf=eip ./target/release/ramshield
 ```
 
 Verify:
+
 ```bash
 curl -fsS http://127.0.0.1:9999/healthz
 ./target/release/ramshield-cli status
@@ -143,27 +139,45 @@ Running it already? Post your host in the [deployments thread](https://github.co
 
 See [Quickstart](docs/QUICKSTART.md) for full setup, [Configuration](docs/CONFIGURATION.md) for settings, and [Dashboard access](docs/DASHBOARD_AUTH.md) for setting the operator password.
 
-## What happens when traffic turns bad
+## How it works
 
-RamShield collects telemetry, keeps a bounded view of recent activity, and looks for traffic that crosses the configured detection rules.
-
-A block can then move through:
-
-```text
-detection
-  ↓
-decision
-  ↓
-WAL
-  ↓
-enforcement
-  ↓
-XDP
+```mermaid
+flowchart LR
+    T["proxy / telemetry source"] -->|"JSON/TCP IPC + HMAC"| I["bounded ingest"]
+    I --> D["detection<br/>EWMA · CUSUM · pulse · subnet"]
+    D --> E["enforcement<br/>TTL · lifecycle"]
+    E --> W[("WAL<br/>checkpoint + recovery")]
+    E --> X["XDP / eBPF maps"]
+    X --> N["network"]
 ```
 
-Blocks have TTLs, can be inspected from the CLI, and are removed when they expire.
+Detection runs in userspace. XDP is the enforcement boundary, not the detector.
+A block moves through `detection → decision → WAL → enforcement → XDP`; blocks
+have TTLs, can be inspected from the CLI, and are removed when they expire.
 Enforcement lands in XDP when the dataplane is enabled; otherwise the run is
 `skb`-mode or userspace-only and the same decisions still apply.
+
+**Local vs upstream:** RamShield defends the host it runs on. XDP drops
+abusive packets at the NIC, before they reach sockets, so the host keeps its
+CPU and connection budget during an attack. It cannot clean traffic for
+other hosts, and no host software can stop a volumetric attack that
+saturates the uplink itself — but you do not have to handle those events by
+hand: the opt-in eBGP speaker (`--features bgp`, `[bgp].enabled`) talks to
+your upstream router directly, announcing
+BLACKHOLE `/32` routes per blocked IP (RTBH, RFC 7999) or pushdown FlowSpec
+rules (RFC 8955/8956) as blocks come and go, and withdrawing them on
+recovery. That is the standard upstream-escalation path ISPs use; RamShield
+automates it instead of leaving you to file a ticket mid-attack. Honest
+caveat: the speaker has wire-format fixes and daemon metrics but no
+real-peer interop evidence yet — qualify it with your router in a lab first
+([Boundaries](docs/BOUNDARIES.md),
+[ramshield-bgp](crates/ramshield-bgp/README.md)).
+
+## Operate it from the CLI
+
+<p align="center">
+  <img src="docs/screenshots/cli.png" alt="ramshield-cli check, info and stats output against a local daemon" width="760">
+</p>
 
 ```bash
 ramshield-cli status
@@ -180,23 +194,18 @@ ramshield-cli unblock <ip>
 ramshield-cli unblock-cidr <cidr>
 ```
 
-## XDP
+Health and metrics come from the same local service:
 
-When XDP is enabled, enforcement happens close to the network interface:
-
-```text
-packet
-  ↓
-NIC
-  ↓
-XDP
-  ├── drop
-  └── pass
+```bash
+curl http://127.0.0.1:9999/healthz
+curl http://127.0.0.1:9999/metrics
 ```
 
-RamShield exposes the XDP state so you can see whether the kernel dataplane is actually active.
+The dashboard exposes the XDP state so you can see whether the kernel
+dataplane is actually active, alongside detection, enforcement, forecasting
+and quarantine views. See [Dashboard access](docs/DASHBOARD_AUTH.md).
 
-## Modules Overview
+## Modules
 
 | Module | Responsibility |
 |--------|---------------|
@@ -217,35 +226,17 @@ RamShield exposes the XDP state so you can see whether the kernel dataplane is a
 
 ## Configuration
 
-RamShield uses TOML.
-
-A starting point is included in the repository:
+RamShield uses TOML. Start from the baseline template in the repository:
 
 ```text
 config.baseline.toml
 ```
 
-The configuration covers detection, batching, IPC, dashboard, WAL, XDP, forecasting and memory limits.
+The configuration covers detection, batching, IPC, dashboard, WAL, XDP,
+forecasting and memory limits. All config variants derive from the baseline
+with surgical overrides. See [Configuration](docs/CONFIGURATION.md).
 
-See [Configuration](docs/CONFIGURATION.md).
-
-## Observe it
-
-Health:
-
-```bash
-curl http://127.0.0.1:9999/healthz
-```
-
-Metrics:
-
-```bash
-curl http://127.0.0.1:9999/metrics
-```
-
-Dashboard and API are available from the same local service.
-
-## Performance
+## Performance & evidence
 
 Numbers are held. [Boundaries](docs/BOUNDARIES.md) allows publishing measured
 figures only with raw data and repeated sessions in-tree; that evidence is not
@@ -266,11 +257,28 @@ This README ranks no named third-party product, because unmeasured comparative
 claims do not survive review.
 
 ### Where RamShield wins and loses
+
 - **Wins:** sovereign single-host deployment; blocking in the kernel path;
   crash-durable WAL; no external feed or cloud account required.
 - **Loses, stated plainly:** cannot absorb an attack that saturates the ISP
   uplink — that needs upstream FlowSpec/RTBH escalation, and the in-tree speaker
   has no real-peer interop evidence yet; no community reputation feed; not a WAF.
+
+## Threat-intelligence independence
+
+RamShield does not depend on community IP reputation or a shared public ban feed. Enforcement decisions are derived from first-party local telemetry, authenticated peer signals from a mesh you operate (opt-in, experimental), or explicit operator action. Community reputation is intentionally excluded from the authoritative enforcement vocabulary, so a feed outage cannot disable detection and an external reputation score cannot silently become a block decision.
+
+This is deliberate: RamShield learns from the protected system and the peers you
+explicitly add to it, rather than outsourcing the security boundary to a global
+reputation service.
+
+## Security gateway pieces
+
+AF_PACKET telemetry (`src/engine/native.rs`), SYNPROXY (`src/engine/synproxy.rs`)
+and the XDP dataplane are the parts that actually exist in this tree; the
+optional BGP speaker is behind `--features bgp` and has no real-peer interop
+evidence. Bounded HTTP inspection is described in `docs/SECURITY_GATEWAY.md` but
+is not part of the defense claim here — see [Boundaries](docs/BOUNDARIES.md).
 
 ## Documentation
 
@@ -289,19 +297,3 @@ See [Development](docs/DEVELOPMENT.md).
 ## License
 
 MIT
-## Threat-intelligence independence
-
-RamShield does not depend on community IP reputation or a shared public ban feed. Enforcement decisions are derived from first-party local telemetry, authenticated peer signals from a mesh you operate (opt-in, experimental), or explicit operator action. Community reputation is intentionally excluded from the authoritative enforcement vocabulary, so a feed outage cannot disable detection and an external reputation score cannot silently become a block decision.
-
-This is deliberate: RamShield learns from the protected system and the peers you
-explicitly add to it, rather than outsourcing the security boundary to a global
-reputation service.
-
-
-## Security gateway pieces
-
-AF_PACKET telemetry (`src/engine/native.rs`), SYNPROXY (`src/engine/synproxy.rs`)
-and the XDP dataplane are the parts that actually exist in this tree; the
-optional BGP speaker is behind `--features bgp` and has no real-peer interop
-evidence. Bounded HTTP inspection is described in `docs/SECURITY_GATEWAY.md` but
-is not part of the defense claim here — see [Boundaries](docs/BOUNDARIES.md).
