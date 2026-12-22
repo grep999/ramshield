@@ -21,12 +21,15 @@ cargo build --release --locked --features full
 ## Run locally
 
 ```bash
-cp config.baseline.toml config.toml
 cargo build --release --locked --features full
-./target/release/ramshield --config config.toml --no-xdp
+scripts/start_local.sh
 ```
 
-Use `--no-xdp` for a local run unless you are deliberately testing the kernel dataplane.
+The script creates `~/.local/state/ramshield-dev/config.toml` from the baseline
+template, replaces the tracked development IPC key, points WAL at the user state
+dir, and runs with `--no-xdp`. Use `RAMSHIELD_CONFIG` / `RAMSHIELD_STATE_DIR` to
+override paths. Use `--no-xdp` for a local run unless you are deliberately
+testing the kernel dataplane.
 
 ## Test
 

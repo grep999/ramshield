@@ -87,17 +87,18 @@ cargo build --release --locked --features full
 ### Run — No XDP (userspace detection, dev / CI)
 
 ```bash
-cp config.baseline.toml config.toml
-RAMSHIELD_AUTONOMOUS__ENABLED=false \
-RAMSHIELD_NATIVE_INGEST__ENABLED=false \
-RAMSHIELD_SYNPROXY__ENABLED=false \
-./target/release/ramshield --config config.toml --no-xdp
+scripts/start_local.sh
 ```
+
+The script creates a per-user config from the baseline template (unique IPC key,
+writable WAL directory under `~/.local/state/ramshield-dev`) and starts the
+daemon with `--no-xdp`.
 
 Verify:
 
 ```bash
 curl -fsS http://127.0.0.1:9999/healthz
+source ~/.local/state/ramshield-dev/cli-env
 ./target/release/ramshield-cli status
 ```
 

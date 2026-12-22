@@ -23,6 +23,10 @@ for script in install.sh install-user.sh; do
   grep -qF 'contains unrecovered data' "$path" || fail "$script missing legacy WAL data-preservation guard"
 done
 
+# Non-root installs must also rewrite the baseline's root-owned WAL path.
+grep -qF 'dir = \"/var/lib/ramshield/wal\"' "$ROOT/scripts/install-user.sh" \
+  || fail "install-user.sh missing baseline root-owned WAL dir rewrite"
+
 echo "PASS: installer scripts contain required operations"
 
 run_test() {

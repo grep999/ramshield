@@ -66,8 +66,9 @@ if [[ ! -f "$CONFIG_DIR/config.toml" ]]; then
   grep -q "k1:0123456789abcdef" "$CONFIG_DIR/config.toml.partial" \
     && die 'tracked development IPC credential still present after substitution'
   mv -f "$CONFIG_DIR/config.toml.partial" "$CONFIG_DIR/config.toml"
-  # Persistent WAL directory for user installs: never /tmp.
+  # Persistent WAL directory for user installs: never /tmp or root-owned /var.
   sed -i "s|dir = \"/tmp/ramshield-wal\"|dir = \"${STATE_DIR}/wal\"|" "$CONFIG_DIR/config.toml"
+  sed -i "s|dir = \"/var/lib/ramshield/wal\"|dir = \"${STATE_DIR}/wal\"|" "$CONFIG_DIR/config.toml"
 elif grep -q 'dir = "/tmp/ramshield-wal"' "$CONFIG_DIR/config.toml" 2>/dev/null; then
   # Narrow migration: only rewrite the known legacy default path; preserve custom paths.
   # If the legacy directory still holds WAL segments, do not silently redirect recovery.
@@ -76,6 +77,23 @@ elif grep -q 'dir = "/tmp/ramshield-wal"' "$CONFIG_DIR/config.toml" 2>/dev/null;
   else
     sed -i "s|dir = \"/tmp/ramshield-wal\"|dir = \"${STATE_DIR}/wal\"|" "$CONFIG_DIR/config.toml"
     log "migrated legacy WAL directory to ${STATE_DIR}/wal"
+  fi
+fi
+if [[ -f "$CONFIG_DIR/config.toml" ]]; then
+  # Existing user config from the baseline carried the root-owned WAL path.
+  if grep -q 'dir = "/var/lib/ramshield/wal"' "$CONFIG_DIR/config.toml" 2>/dev/null; then
+    sed -i "s|dir = \"/var/lib/ramshield/wal\"|dir = \"${STATE_DIR}/wal\"|" "$CONFIG_DIR/config.toml"
+    log "migrated root-owned WAL directory to ${STATE_DIR}/wal"
+  fi
+  # Self-heal a config that still carries the tracked development credential.
+  if grep -q 'k1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' "$CONFIG_DIR/config.toml" 2>/dev/null; then
+    IPC_KEY="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+    [[ "$IPC_KEY" =~ ^[0-9a-f]{64}$ ]] || die 'failed to generate IPC authentication key'
+    sed -i "s/k1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/k1:$IPC_KEY/" "$CONFIG_DIR/config.toml" \
+      || die 'failed to substitute IPC key'
+    grep -q "k1:$IPC_KEY" "$CONFIG_DIR/config.toml" \
+      || die 'IPC key substitution did not match the tracked baseline credential'
+    log "rotated tracked development IPC credential in existing config"
   fi
 fi
 chmod 0600 "$CONFIG_DIR/config.toml"

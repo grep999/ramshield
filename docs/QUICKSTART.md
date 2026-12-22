@@ -10,14 +10,12 @@ git clone https://github.com/grep999/ramshield.git
 cd ramshield
 cargo build --release --locked --features full
 
-# 2. Start with baseline config, no XDP
-# The baseline contains a public dev-only loopback HMAC key; replace it before production.
-cp config.baseline.toml config.toml
-RAMSHIELD_AUTONOMOUS__ENABLED=false RAMSHIELD_NATIVE_INGEST__ENABLED=false RAMSHIELD_SYNPROXY__ENABLED=false \
-./target/release/ramshield --config config.toml --no-xdp
+# 2. Start in userspace, no XDP (generates a unique IPC key + writable WAL dir)
+scripts/start_local.sh
 
 # 3. Verify it's running
 curl -fsS http://127.0.0.1:9999/healthz
+source ~/.local/state/ramshield-dev/cli-env
 ./target/release/ramshield-cli status
 ```
 

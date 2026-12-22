@@ -94,6 +94,19 @@ elif grep -q 'dir = "/tmp/ramshield-wal"' "$CONFIG_DIR/config.toml" 2>/dev/null;
     log "migrated legacy WAL directory to ${STATE_DIR}/wal"
   fi
 fi
+# self-heal configs that still carry the tracked development credential
+# (partial/failed install or a copied baseline): rotate instead of refusing
+# to start. The installed config never ships the public key.
+if [[ -f "$CONFIG_DIR/config.toml" ]] && grep -q 'k1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' "$CONFIG_DIR/config.toml"; then
+  IPC_KEY="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+  [[ "$IPC_KEY" =~ ^[0-9a-f]{64}$ ]] || die 'failed to generate IPC authentication key'
+  sed -i "s/k1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/k1:$IPC_KEY/" "$CONFIG_DIR/config.toml" \
+    || die 'failed to substitute IPC key'
+  grep -q "k1:$IPC_KEY" "$CONFIG_DIR/config.toml" \
+    || die 'IPC key substitution did not match the tracked baseline credential'
+  chown root:"$GROUP_NAME" "$CONFIG_DIR/config.toml"; chmod 0640 "$CONFIG_DIR/config.toml"
+  log "rotated tracked development IPC credential in existing config"
+fi
 # CLI handoff: ramshield-cli expects RAMSHIELD_IPC_KEY in the environment; a
 # fresh install otherwise answers 401 with no hint. Provide a root-only
 # sourceable env file + a login-shell hook. Re-derived each run so idempotent

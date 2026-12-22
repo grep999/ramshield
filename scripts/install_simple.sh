@@ -125,6 +125,15 @@ mv -f "$PREFIX/bin/ramshield.new" "$PREFIX/bin/ramshield"
 CONFIG_DIR="${CONFIG_DIR:-/etc/ramshield}"
 STATE_DIR="${STATE_DIR:-/var/lib/ramshield}"
 
+# A1: create group and user BEFORE any chown/install that references them.
+getent group ramshield >/dev/null 2>&1 || groupadd --system ramshield
+if ! id -u ramshield >/dev/null 2>&1; then
+  useradd --system --gid ramshield --home /nonexistent --shell /usr/sbin/nologin ramshield
+else
+  usermod -g ramshield ramshield
+fi
+install -d -o root -g ramshield -m 0750 "$CONFIG_DIR"
+
 # Safe-mode config (no XDP, userspace only). Under curl|bash there is no
 # checkout: fetch config-min.toml from the release tag instead (A2).
 CONFIG_SRC="$ROOT/config-min.toml"
@@ -134,7 +143,16 @@ if [ -z "$ROOT" ]; then
     || die "failed to download config-min.toml from release v$VERSION"
 fi
 cp "$CONFIG_SRC" "$CONFIG_DIR/config.toml"
+IPC_KEY="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+[[ "$IPC_KEY" =~ ^[0-9a-f]{64}$ ]] || die 'failed to generate IPC authentication key'
+sed -i "s/k1:abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567/k1:$IPC_KEY/" "$CONFIG_DIR/config.toml" \
+  || die 'failed to substitute IPC key'
+grep -q "k1:$IPC_KEY" "$CONFIG_DIR/config.toml" \
+  || die 'IPC key substitution did not match config-min.toml'
+# Durable WAL path; config-min's /tmp path is private under systemd PrivateTmp.
+sed -i "s|dir = \"/tmp/rs-min-wal\"|dir = \"${STATE_DIR}/wal\"|" "$CONFIG_DIR/config.toml"
 chown root:ramshield "$CONFIG_DIR/config.toml"; chmod 0640 "$CONFIG_DIR/config.toml"
+log "IPC authentication key generated (written to $CONFIG_DIR/config.toml; not logged)"
 
 # Create systemd service (userspace only, no XDP)
 cat > /etc/systemd/system/ramshield.service <<UNIT
@@ -175,16 +193,7 @@ ReadWritePaths=/var/lib/ramshield /dev/shm /sys/fs/bpf
 WantedBy=multi-user.target
 UNIT
 
-# A1: create group and user BEFORE any chown/install that references them.
-getent group ramshield >/dev/null 2>&1 || groupadd --system ramshield
-if ! id -u ramshield >/dev/null 2>&1; then
-  useradd --system --gid ramshield --home /nonexistent --shell /usr/sbin/nologin ramshield
-else
-  usermod -g ramshield ramshield
-fi
-
-# Set permissions
-install -d -o root -g ramshield -m 0750 "$CONFIG_DIR"
+# Set state permissions (service account already created above).
 install -d -o ramshield -g ramshield -m 0750 "$STATE_DIR"
 install -d -o ramshield -g ramshield -m 0750 "$STATE_DIR/wal" "$STATE_DIR/snapshots"
 

@@ -219,39 +219,64 @@ impl ShmTableManager {
     /// usable only when absent (create path will make it) or a regular file
     /// we own; a symlink or foreign-owned file falls back to temp_dir.
     fn default_path_in(dev_shm: &Path) -> PathBuf {
+        Self::select_path_in(dev_shm, &std::env::temp_dir())
+    }
+
+    fn select_path_in(dev_shm: &Path, temp_dir: &Path) -> PathBuf {
         if dev_shm.exists() && dev_shm.is_dir() {
             let dev_path = dev_shm.join("ramshield_rules");
             // If /dev/shm/ramshield_rules exists and is not writable (e.g. owned by
-            // another user, as in package installations), fall back to temp_dir so
-            // benchmarks and tests do not hang on PermissionDenied.
+            // another user, as in package installations), fall back to a usable
+            // temp path so benchmarks and tests do not hang on PermissionDenied.
             // F-029: never follow a symlink here and require the file to be a
             // regular file we own. A plain open() follows links, so a local
             // user could pre-plant /dev/shm/ramshield_rules and make the real
             // no-follow open fail, killing startup with no fallback.
-            let usable = match std::fs::symlink_metadata(&dev_path) {
-                Ok(meta) => {
-                    let ft = meta.file_type();
-                    let owned = {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::MetadataExt;
-                            meta.uid() == unsafe { libc::geteuid() }
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            true
-                        }
-                    };
-                    !ft.is_symlink() && ft.is_file() && owned
-                }
-                Err(_) => true, // absent: the create path will make it
-            };
-            if !usable {
-                return std::env::temp_dir().join("ramshield_rules");
+            if Self::candidate_usable(&dev_path) {
+                return dev_path;
             }
-            dev_path
-        } else {
-            std::env::temp_dir().join("ramshield_rules")
+        }
+        Self::fallback_path_in(temp_dir)
+    }
+
+    /// Pick a writable fallback in `temp_dir`. A shared `/tmp/ramshield_rules`
+    /// owned by another user (e.g. a root install leftover) or a planted
+    /// symlink must not abort startup for a non-root daemon: use a per-uid
+    /// name when the shared candidate is unusable.
+    fn fallback_path_in(temp_dir: &Path) -> PathBuf {
+        let shared = temp_dir.join("ramshield_rules");
+        if Self::candidate_usable(&shared) {
+            return shared;
+        }
+        #[cfg(unix)]
+        let uid = unsafe { libc::geteuid() };
+        #[cfg(not(unix))]
+        let uid = 0;
+        let per_uid = temp_dir.join(format!("ramshield_rules.{uid}"));
+        if Self::candidate_usable(&per_uid) {
+            return per_uid;
+        }
+        temp_dir.join(format!("ramshield_rules.{uid}.{}", std::process::id()))
+    }
+
+    fn candidate_usable(path: &Path) -> bool {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                let ft = meta.file_type();
+                let owned = {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        meta.uid() == unsafe { libc::geteuid() }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        true
+                    }
+                };
+                !ft.is_symlink() && ft.is_file() && owned
+            }
+            Err(_) => true, // absent: the create path will make it
         }
     }
 
@@ -1015,32 +1040,69 @@ mod path_safety {
 #[cfg(test)]
 mod path_tests {
     use super::*;
-    /// F-029: a planted symlink must not be selected as the SHM path.
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rs-shm-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlink_at_default_path_falls_back() {
-        // Exercise the real selection rule via default_path_in with a test
-        // double for /dev/shm — the old test asserted the stdlib metadata,
-        // never the fallback decision (F-029).
-        let dir = std::env::temp_dir().join(format!("rs-shm-path-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let link = dir.join("ramshield_rules");
-        std::os::unix::fs::symlink(dir.join("target"), &link).unwrap();
-        // A planted symlink at the candidate path must fall back to temp_dir.
+        // Exercise the real selection rule via select_path_in with test
+        // doubles for /dev/shm and temp_dir (F-029).
+        let dev = test_dir("dev");
+        let tmp = test_dir("tmp");
+        let link = dev.join("ramshield_rules");
+        std::os::unix::fs::symlink(dev.join("target"), &link).unwrap();
+        // A planted symlink at the candidate path must not be selected.
         assert_eq!(
-            ShmTableManager::default_path_in(&dir),
-            std::env::temp_dir().join("ramshield_rules"),
+            ShmTableManager::select_path_in(&dev, &tmp),
+            tmp.join("ramshield_rules"),
             "symlink at the default path must fall back to temp_dir (F-029)"
         );
-        // A regular file we own stays usable.
+        // A regular owned file at /dev/shm stays usable.
         std::fs::remove_file(&link).unwrap();
         std::fs::write(&link, b"x").unwrap();
         assert_eq!(
-            ShmTableManager::default_path_in(&dir),
+            ShmTableManager::select_path_in(&dev, &tmp),
             link,
             "a regular owned file at the candidate path must be used"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dev);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_temp_candidate_uses_per_uid_fallback() {
+        // A foreign-owned leftover (e.g. root /tmp/ramshield_rules) or a
+        // planted symlink in shared /tmp must not abort startup with EACCES.
+        let tmp = test_dir("fallback");
+        let blocked = tmp.join("ramshield_rules");
+        std::os::unix::fs::symlink(tmp.join("target"), &blocked).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let selected = ShmTableManager::fallback_path_in(&tmp);
+        assert_eq!(
+            selected,
+            tmp.join(format!("ramshield_rules.{uid}")),
+            "unusable shared temp candidate must fall back to a per-uid name"
+        );
+        assert!(!selected.exists(), "per-uid fallback starts fresh");
+        // An owned regular file in temp_dir remains usable.
+        std::fs::remove_file(&blocked).unwrap();
+        std::fs::write(&blocked, b"x").unwrap();
+        assert_eq!(ShmTableManager::fallback_path_in(&tmp), blocked);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
