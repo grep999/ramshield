@@ -37,6 +37,9 @@ cargo check --workspace --locked --all-targets --all-features || fail "check-all
 # 5. The repo's own verify command.
 make test || fail "make test"
 
+# 5b. XDP-gated tests visible to the gate (RSQ-01 blind spot).
+cargo test --workspace --features xdp || fail "test-xdp"
+
 # 6. Meta-guards for touched crates — guards on shipped artifacts are not
 #    optional tests (§5, row 17). Cheap: run the readme_claims suite of any
 #    crate whose README or test count the worktree touched.
