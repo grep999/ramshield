@@ -53,6 +53,8 @@ pub struct Engine {
     xdp_active: Arc<AtomicBool>,
     /// False until `boot_pipeline` returns Ok. Process-alive ≠ pipeline-ready.
     pipeline_ready: Arc<AtomicBool>,
+    /// Actual bound IPC listener address (`tcp_addr` may use port 0).
+    ipc_bound_addr: std::sync::Mutex<Option<std::net::SocketAddr>>,
     /// Set when `boot_pipeline` returns Err. `/healthz` stays 503.
     pipeline_failed: Arc<AtomicBool>,
     /// Shared depth counter for IPC event channel.
@@ -90,6 +92,7 @@ impl Engine {
             enforcement_rx: std::sync::Mutex::new(Some(enforcement_rx)),
             xdp_active: Arc::new(AtomicBool::new(false)),
             pipeline_ready: Arc::new(AtomicBool::new(false)),
+            ipc_bound_addr: std::sync::Mutex::new(None),
             pipeline_failed: Arc::new(AtomicBool::new(false)),
             shutdown_tx,
             startup_tx: std::sync::Mutex::new(Some(startup_tx)),
@@ -98,6 +101,21 @@ impl Engine {
             effective_channel_capacity,
             discovery_tap: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Actual bound IPC listener address, available after startup readiness.
+    pub fn ipc_bound_addr(&self) -> Option<std::net::SocketAddr> {
+        *self
+            .ipc_bound_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn set_ipc_bound_addr(&self, addr: std::net::SocketAddr) {
+        *self
+            .ipc_bound_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(addr);
     }
 
     /// Boot the full pipeline: store, detection, forecasting, IPC server.

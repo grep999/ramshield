@@ -186,11 +186,13 @@ fn restore_mesh_crdt_from_wal(
                 incarnation,
                 counter: origin_counter,
             };
-            // A-002: a durable record the CRDT refuses must NOT be silently
+            // A-002: a durable record the CRDT rejects must NOT be silently
             // dropped (Store replay would keep it) nor silenced. Live
             // enforcement reserves capacity before journaling, so a rejection
             // here means a pre-fix/inconsistent WAL: fail startup visibly.
-            let merged = match action {
+            // Already-present (duplicate replay) and no-change (superseded by
+            // a newer dot/tombstone) are valid recovery states, not failures.
+            let rejected = match action {
                 MeshMutationAction::Block => mesh
                     .merge_delta(&ClusterBlockDelta {
                         ip,
@@ -200,18 +202,18 @@ fn restore_mesh_crdt_from_wal(
                         tier,
                         attestation: signature,
                     })
-                    .is_applied(),
-                MeshMutationAction::Unblock => mesh.merge_unblock_delta(&ClusterUnblockDelta {
+                    .is_rejected(),
+                MeshMutationAction::Unblock => !mesh.merge_unblock_delta(&ClusterUnblockDelta {
                     ip,
                     dot,
                     removed_by,
                     attestation: signature,
                 }),
             };
-            if !merged {
+            if rejected {
                 return Err(std::io::Error::other(format!(
-                    "A-002: mesh WAL record for {ip} at counter {} was refused by the CRDT \
-                     (recovery capacity); refusing to start with durable/CRDT divergence",
+                    "A-002: mesh WAL record for {ip} at counter {} was rejected by the CRDT \
+                     (recovery capacity/conflict); refusing to start with durable/CRDT divergence",
                     dot.counter
                 )));
             }
@@ -1311,6 +1313,62 @@ mod recovery_boundary_tests {
             "replayed blocks must not resurrect"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Replaying an already-represented dot (duplicate WAL record) or a stale
+    /// dot superseded by a newer state is a valid recovery no-op. Only an
+    /// explicit CRDT `Rejected` outcome must fail startup.
+    #[cfg(feature = "mesh")]
+    #[test]
+    fn mesh_restore_accepts_duplicate_and_superseded_block_mutations() {
+        use super::restore_mesh_crdt_from_wal;
+        use ramshield_mesh::aworset::AworsetBlocklist;
+        use ramshield_storage::wal::{MeshMutationAction, Wal, WalEntry};
+        use std::net::IpAddr;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rs_boot_{}_mesh_duplicate_replay",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let wal = Arc::new(
+            Wal::open(
+                dir.to_str().expect("dir"),
+                false,
+                ramshield_types::Durability::None,
+                64 * 1024 * 1024,
+                0,
+            )
+            .expect("wal"),
+        );
+        let ip: IpAddr = "10.0.0.9".parse().unwrap();
+        let inc = "00000000-0000-0000-0000-000000000009".to_string();
+        let entry = |counter: u64, ts_ns: u64| WalEntry::MeshMutation {
+            schema_version: 1,
+            origin_node_id: 1,
+            origin_incarnation: inc.clone(),
+            origin_counter: counter,
+            ip: ip.to_string(),
+            action: MeshMutationAction::Block,
+            created_at_ms: 1000,
+            expires_at_ms: None,
+            tier: 0,
+            removed_by: 0,
+            signature: None,
+            ts_ns,
+        };
+        wal.append(&entry(2, 2000)).expect("append newer block");
+        wal.append(&entry(2, 3000)).expect("append duplicate block");
+        wal.append(&entry(1, 1000)).expect("append stale block");
+        wal.flush().expect("flush buffered appends");
+
+        let mesh = Arc::new(AworsetBlocklist::new(1));
+        restore_mesh_crdt_from_wal(&mesh, &wal, 0)
+            .expect("duplicate and superseded replay must be accepted");
+        assert!(mesh.is_blocked(&ip, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

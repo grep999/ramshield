@@ -829,10 +829,17 @@ fn require_xdp_projection(
 ) -> Result<EnforceResult, EnforcementError> {
     if result.xdp_applied {
         Ok(result)
-    } else if result.error.as_deref() == Some("CRDT merge failed") && !result.applied {
-        // CRDT merge rejection is not an XDP failure: the mutation must not be
-        // acknowledged as applied even though its WAL record is durable.
-        Err(EnforcementError::Crdt("CRDT merge failed".into()))
+    } else if !result.applied
+        && result
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("CRDT merge"))
+    {
+        // CRDT merge rejection/no-change is not an XDP failure: the mutation
+        // must not be acknowledged as applied even though its WAL record is
+        // durable.
+        let reason = result.error.unwrap_or_else(|| "CRDT merge failed".into());
+        Err(EnforcementError::Crdt(reason))
     } else {
         Err(EnforcementError::Xdp(result.error.unwrap_or_else(|| {
             format!("mesh {action} committed but XDP projection was not applied")
@@ -872,6 +879,20 @@ mod retry_tests {
         assert!(
             !mesh_ackable(&mapped.map(|_| MeshApplyOutcome::Applied), true),
             "CRDT merge rejection must not be acknowledged as applied"
+        );
+        let no_change = EnforceResult {
+            decision_id: uuid::Uuid::nil(),
+            committed: true,
+            applied: false,
+            wal_lsn: Some(1),
+            xdp_applied: false,
+            error: Some("CRDT merge no change".into()),
+        };
+        let mapped = require_xdp_projection(no_change, "block");
+        assert!(matches!(&mapped, Err(EnforcementError::Crdt(_))));
+        assert!(
+            !mesh_ackable(&mapped.map(|_| MeshApplyOutcome::Applied), true),
+            "CRDT no-change must not be acknowledged as applied"
         );
         assert!(mesh_ackable(&Ok(MeshApplyOutcome::Applied), true));
         assert!(mesh_ackable(&Ok(MeshApplyOutcome::Ignored), false));

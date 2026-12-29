@@ -4,9 +4,10 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
-fn ephemeral_addr() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port for test");
-    format!("127.0.0.1:{}", l.local_addr().unwrap().port())
+fn ephemeral_config() -> Config {
+    let mut cfg = Config::default();
+    cfg.ipc.tcp_addr = "127.0.0.1:0".into();
+    cfg
 }
 
 /// Wait for the engine's boot pipeline to finish (which binds the IPC listener)
@@ -19,19 +20,25 @@ fn wait_ready(engine: &Engine) {
         .expect("engine startup");
 }
 
+/// The actual port chosen by the OS when the config requests port 0.
+fn bound_addr(engine: &Engine) -> String {
+    engine
+        .ipc_bound_addr()
+        .expect("IPC listener bound")
+        .to_string()
+}
+
 #[test]
 fn ipc_wiring_binds_and_accepts() {
-    let mut cfg = Config::default();
-    let ipc_addr = ephemeral_addr();
-    cfg.ipc.tcp_addr = ipc_addr.clone();
+    let cfg = ephemeral_config();
 
     let store = Arc::new(ramshield::storage::Store::new(cfg.engine.shard_count));
     let metrics = Arc::new(ramshield::metrics::Metrics::new());
     let engine = Arc::new(Engine::new(cfg.clone(), store, metrics));
     let _handle = engine.clone().start_async().expect("start");
 
-    // Give the OS thread time to bind
     wait_ready(&engine);
+    let ipc_addr = bound_addr(&engine);
 
     let mut stream = TcpStream::connect(&ipc_addr).expect("TCP connect to IPC server");
 
@@ -49,15 +56,14 @@ fn ipc_wiring_binds_and_accepts() {
 
 #[test]
 fn ipc_wiring_rejects_invalid_json() {
-    let mut cfg = Config::default();
-    let ipc2 = ephemeral_addr();
-    cfg.ipc.tcp_addr = ipc2.clone();
+    let cfg = ephemeral_config();
 
     let store = Arc::new(ramshield::storage::Store::new(cfg.engine.shard_count));
     let metrics = Arc::new(ramshield::metrics::Metrics::new());
     let engine = Arc::new(Engine::new(cfg.clone(), store, metrics));
     let _handle = engine.clone().start_async().expect("start");
     wait_ready(&engine);
+    let ipc2 = bound_addr(&engine);
 
     let mut stream = TcpStream::connect(&ipc2).expect("connect");
     writeln!(stream, "not json").expect("write");
@@ -75,15 +81,14 @@ fn ipc_wiring_rejects_invalid_json() {
 fn ipc_wiring_oversize_connection_gets_error_frame_not_bare_reset() {
     // F4: a client pushing past max_connection_bytes must receive a typed
     // 413 error frame before the server closes, instead of a bare RST.
-    let mut cfg = Config::default();
-    let ipc_addr = ephemeral_addr();
-    cfg.ipc.tcp_addr = ipc_addr.clone();
+    let cfg = ephemeral_config();
 
     let store = Arc::new(ramshield::storage::Store::new(cfg.engine.shard_count));
     let metrics = Arc::new(ramshield::metrics::Metrics::new());
     let engine = Arc::new(Engine::new(cfg.clone(), store, metrics));
     let _handle = engine.clone().start_async().expect("start");
     wait_ready(&engine);
+    let ipc_addr = bound_addr(&engine);
 
     let mut stream = TcpStream::connect(&ipc_addr).expect("connect");
     // Push >1MB (default max_connection_bytes) with no newline — cap trips first.
@@ -140,9 +145,7 @@ fn ipc_wiring_oversize_connection_gets_error_frame_not_bare_reset() {
 /// of any one line.
 #[test]
 fn ipc_wiring_unterminated_line_is_capped_at_the_tighter_line_limit() {
-    let mut cfg = Config::default();
-    let ipc_addr = ephemeral_addr();
-    cfg.ipc.tcp_addr = ipc_addr.clone();
+    let mut cfg = ephemeral_config();
     // The line limit is TIGHTER than the byte budget here.
     cfg.ipc.max_line_length = Some(4096);
     cfg.ipc.max_connection_bytes = Some(1024 * 1024);
@@ -152,6 +155,7 @@ fn ipc_wiring_unterminated_line_is_capped_at_the_tighter_line_limit() {
     let engine = Arc::new(Engine::new(cfg.clone(), store, metrics));
     let _handle = engine.clone().start_async().expect("start");
     wait_ready(&engine);
+    let ipc_addr = bound_addr(&engine);
 
     let mut stream = TcpStream::connect(&ipc_addr).expect("connect");
     // A long unterminated line: no newline is ever sent.
@@ -190,24 +194,24 @@ fn ipc_wiring_unterminated_line_is_capped_at_the_tighter_line_limit() {
 /// With the default configuration the IPC has no `auth_keys` and
 /// `require_auth = false`, so `auth_enforced` is false and every frame is
 /// accepted without an auth envelope. The role table was therefore skipped
-/// entirely and the actor fell back to a hard-coded `"admin"` — which meant
-/// **any local process could `unblock_ip` and remove an active mitigation** on
-/// a customer under attack.
+/// entirely and the actor was previously the hard-coded `"admin"` (now the
+/// explicit `"unauthenticated"` actor) — which meant **any local process
+/// could `unblock_ip` and remove an active mitigation** on a customer under
+/// attack.
 ///
 /// The read and telemetry paths must stay open: the telemetry ingest is the
 /// hot path from the proxy and it carries hostile inbound data, so
 /// authenticating it buys nothing.
 #[test]
 fn ipc_wiring_unauthenticated_mutation_is_refused() {
-    let mut cfg = Config::default();
-    let ipc_addr = ephemeral_addr();
-    cfg.ipc.tcp_addr = ipc_addr.clone();
+    let cfg = ephemeral_config();
 
     let store = Arc::new(ramshield::storage::Store::new(cfg.engine.shard_count));
     let metrics = Arc::new(ramshield::metrics::Metrics::new());
     let engine = Arc::new(Engine::new(cfg.clone(), store, metrics));
     let _handle = engine.clone().start_async().expect("start");
     wait_ready(&engine);
+    let ipc_addr = bound_addr(&engine);
 
     let mut stream = TcpStream::connect(&ipc_addr).expect("connect");
 
@@ -252,9 +256,7 @@ fn ipc_wiring_unauthenticated_mutation_is_refused() {
 /// a principal, so the gate never fires.
 #[test]
 fn ipc_wiring_unauthenticated_mutation_is_allowed_when_explicitly_enabled() {
-    let mut cfg = Config::default();
-    let ipc_addr = ephemeral_addr();
-    cfg.ipc.tcp_addr = ipc_addr.clone();
+    let mut cfg = ephemeral_config();
     cfg.ipc.require_auth_for_mutations = false;
 
     let store = Arc::new(ramshield::storage::Store::new(cfg.engine.shard_count));
@@ -262,15 +264,27 @@ fn ipc_wiring_unauthenticated_mutation_is_allowed_when_explicitly_enabled() {
     let engine = Arc::new(Engine::new(cfg.clone(), store, metrics));
     let _handle = engine.clone().start_async().expect("start");
     wait_ready(&engine);
+    let ipc_addr = bound_addr(&engine);
 
     let mut stream = TcpStream::connect(&ipc_addr).expect("connect");
     writeln!(stream, r#"{{"type":"unblock_ip","ip":"203.0.113.7"}}"#).expect("write");
     let mut resp = String::new();
     BufReader::new(&stream).read_line(&mut resp).expect("read");
     let v: serde_json::Value = serde_json::from_str(&resp).expect("valid JSON");
-    assert_ne!(
-        v["code"], 401,
-        "the escape hatch must let the request past the gate, got: {resp}"
+    assert_eq!(
+        v["type"], "ok",
+        "the escape hatch must accept the mutation, got: {resp}"
+    );
+    assert_eq!(
+        v["state"], "pending",
+        "the escape hatch must queue the unblock, got: {resp}"
+    );
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unblock queued for 203.0.113.7"),
+        "unexpected response: {resp}"
     );
 
     engine.shutdown();
@@ -283,9 +297,7 @@ fn ipc_wiring_unauthenticated_mutation_is_allowed_when_explicitly_enabled() {
 /// rejected while the server believes it is still serving the closed peer.
 #[test]
 fn ipc_wiring_closed_socket_releases_the_connection_permit() {
-    let mut cfg = Config::default();
-    let ipc_addr = ephemeral_addr();
-    cfg.ipc.tcp_addr = ipc_addr.clone();
+    let mut cfg = ephemeral_config();
     cfg.ipc.max_connections = 1;
 
     let store = Arc::new(ramshield::storage::Store::new(cfg.engine.shard_count));
@@ -293,6 +305,7 @@ fn ipc_wiring_closed_socket_releases_the_connection_permit() {
     let engine = Arc::new(Engine::new(cfg.clone(), store, metrics));
     let _handle = engine.clone().start_async().expect("start");
     wait_ready(&engine);
+    let ipc_addr = bound_addr(&engine);
 
     // First client takes the only permit, then disconnects without a frame.
     {

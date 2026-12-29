@@ -27,8 +27,9 @@ What happens then depends on the request:
   telemetry ingest is the hot path from the proxy and carries hostile inbound
   data, so authenticating it buys nothing. The "Min role" column in the
   request table below is **not** applied when there is no principal, and the
-  enforcement command's `actor` falls back to the historical hard-coded
-  `"admin"` — which is why a *read* is harmless but a *write* is not.
+  enforcement command's `actor` is the explicit `"unauthenticated"` identity
+  (the historical hard-coded `"admin"` fallback was removed) — which is why a
+  *read* is harmless but a *write* is not.
 
 **The telemetry path stays open, and it feeds detection.** A `Telemetry` key
 may always submit `report_connection`/`report_connections`, so an
@@ -66,7 +67,7 @@ When `ipc.auth_keys` is non-empty, every frame MUST carry an `auth` envelope:
 - **HMAC-SHA256** over `<ts_ms>.<key_id><payload>` (payload = compact JSON of the frame without `auth`, with object keys sorted). Non-sorting signers fail verification; the server returns an actionable hint.
 - **Clock skew**: ±10 s (`MAX_CLOCK_SKEW_MS`).
 - **Replay protection**: mandatory in production — `verify_authenticated` requires a `&ReplayStore`. The server constructs one bounded LRU store at startup; production IPC never passes `None`.
-- **Identity (P1)**: the verified `key_id` becomes the `actor` field on every enforcement command — no hard-coded `"admin"`. (This holds only in authenticated mode; see *Default posture* above.)
+- **Identity (P1)**: the verified `key_id` becomes the `actor` field on every enforcement command — no hard-coded `"admin"`. (Unauthenticated mode uses the explicit `"unauthenticated"` actor; see *Default posture* above.)
 - **Authorization (P2)**: in authenticated mode, `key_roles` config assigns a `KeyRole` per `key_id`. Roles: `Telemetry` < `ReadOnly` < `Operator` < `Admin`. Unauthorized requests return `403 "insufficient role"`. Unauthenticated frames return `401`.
 - **Transport safety (P4)**: a non-loopback `ipc.tcp_addr` without `ipc.behind_tls_proxy = true` fails `validate()` at startup. HMAC authenticates; it does not encrypt.
 

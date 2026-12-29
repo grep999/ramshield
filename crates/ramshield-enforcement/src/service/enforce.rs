@@ -872,24 +872,41 @@ impl EnforcementService {
                     // reconstruct the local node's CRDT history. The held
                     // reservation makes this merge capacity-safe.
                     let merge_outcome = mesh.merge_delta_reserved(&pending_ban_delta, &slot);
-                    if merge_outcome.is_applied() {
-                        slot.commit();
-                    }
-                    if merge_outcome.is_rejected() {
-                        // Merge failure is fatal to the durable application contract.
-                        // We must not produce an accepted ACK or cursor advance on a
-                        // CRDT-rejected state, but the WAL record IS durable (already
-                        // synced by append_mesh_wal). Report committed=true and
-                        // applied=false with an explicit error so callers know
-                        // reconciliation is required rather than silently retrying.
-                        return Ok(EnforceResult {
-                            decision_id: cmd.decision_id,
-                            committed: true,
-                            applied: false,
-                            wal_lsn,
-                            xdp_applied: false,
-                            error: Some("CRDT merge failed".into()),
-                        });
+                    match merge_outcome {
+                        ramshield_mesh::aworset::MergeOutcome::Applied
+                        | ramshield_mesh::aworset::MergeOutcome::AlreadyPresent => {
+                            slot.commit();
+                        }
+                        ramshield_mesh::aworset::MergeOutcome::NoChange => {
+                            // Stale / tombstone-dominated block: the durable WAL
+                            // record exists on this node, but the CRDT refused to
+                            // change state. Do not project it as a new block;
+                            // callers must reconcile from authoritative state.
+                            return Ok(EnforceResult {
+                                decision_id: cmd.decision_id,
+                                committed: true,
+                                applied: false,
+                                wal_lsn,
+                                xdp_applied: false,
+                                error: Some("CRDT merge no change".into()),
+                            });
+                        }
+                        ramshield_mesh::aworset::MergeOutcome::Rejected => {
+                            // Merge failure is fatal to the durable application contract.
+                            // We must not produce an accepted ACK or cursor advance on a
+                            // CRDT-rejected state, but the WAL record IS durable (already
+                            // synced by append_mesh_wal). Report committed=true and
+                            // applied=false with an explicit error so callers know
+                            // reconciliation is required rather than silently retrying.
+                            return Ok(EnforceResult {
+                                decision_id: cmd.decision_id,
+                                committed: true,
+                                applied: false,
+                                wal_lsn,
+                                xdp_applied: false,
+                                error: Some("CRDT merge failed".into()),
+                            });
+                        }
                     }
                     // Broadcast is fire-and-forget; the spawned future does not
                     // capture the barrier guard, which stays held until the
@@ -1009,15 +1026,29 @@ impl EnforcementService {
                         Some(slot) => mesh.merge_delta_reserved(&delta, slot),
                         None => mesh.merge_delta(&delta),
                     };
-                    if merge_outcome.is_rejected() {
-                        return Ok(EnforceResult {
-                            decision_id: cmd.decision_id,
-                            committed: true,
-                            applied: false,
-                            wal_lsn,
-                            xdp_applied: false,
-                            error: Some("CRDT merge failed".into()),
-                        });
+                    match merge_outcome {
+                        ramshield_mesh::aworset::MergeOutcome::Applied
+                        | ramshield_mesh::aworset::MergeOutcome::AlreadyPresent => {}
+                        ramshield_mesh::aworset::MergeOutcome::NoChange => {
+                            return Ok(EnforceResult {
+                                decision_id: cmd.decision_id,
+                                committed: true,
+                                applied: false,
+                                wal_lsn,
+                                xdp_applied: false,
+                                error: Some("CRDT merge no change".into()),
+                            });
+                        }
+                        ramshield_mesh::aworset::MergeOutcome::Rejected => {
+                            return Ok(EnforceResult {
+                                decision_id: cmd.decision_id,
+                                committed: true,
+                                applied: false,
+                                wal_lsn,
+                                xdp_applied: false,
+                                error: Some("CRDT merge failed".into()),
+                            });
+                        }
                     }
                 }
                 PendingMeshMutation::Unblock {

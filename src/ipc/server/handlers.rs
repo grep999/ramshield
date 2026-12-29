@@ -86,10 +86,10 @@ pub(crate) fn process_request(
     // With `ipc.auth_keys` configured, `auth_enforced` is true and every
     // frame carries a verified principal, so the role table above already
     // applied and this branch is not reachable. It is reachable only in the
-    // no-credentials configuration, where the role table was skipped
-    // entirely and the actor fell back to a hard-coded "admin" — so any
-    // local process could `unblock_ip` and remove an active mitigation on a
-    // customer under attack.
+    // no-credentials configuration, where the role table is skipped and the
+    // actor is the explicit `"unauthenticated"` identity (the historical
+    // hard-coded `"admin"` identity is gone) — so any local process could
+    // `unblock_ip` and remove an active mitigation on a customer under attack.
     //
     // The read and telemetry paths stay open deliberately: the telemetry
     // ingest is the hot path from the proxy and carries hostile inbound
@@ -112,8 +112,8 @@ pub(crate) fn process_request(
 
     // P1: attribute enforcement commands to the authenticated principal.
     // When no principal is available (open loopback / unauthenticated path),
-    // fall back to the historical hard-coded actor so behaviour is unchanged
-    // for the zero-config dev path. P2 closes that gap with real authorization.
+    // use the explicit `"unauthenticated"` actor (never the historical
+    // hard-coded `"admin"` actor).
     let context = RequestContext {
         engine,
         event_tx,

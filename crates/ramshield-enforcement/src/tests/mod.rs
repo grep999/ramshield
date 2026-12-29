@@ -2346,6 +2346,78 @@ async fn crdt_merge_failure_reports_committed_true() {
     );
 }
 
+/// Deterministic stale-block-vs-tombstone test: a tombstone for the same key
+/// with a higher counter dominates the next local block, so the merge returns
+/// `NoChange`. That is durable-but-unapplied: no Store/XDP projection and no
+/// accepted ACK.
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn stale_block_dominated_by_tombstone_is_not_projected() {
+    use ramshield_mesh::aworset::{AworsetBlocklist, ClusterDot, ClusterUnblockDelta};
+    let dir = std::env::temp_dir().join(format!(
+        "rs_enf_crdt_stale_{}_{}",
+        std::process::id(),
+        "tombstone"
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let wal = Arc::new(
+        Wal::open(
+            dir.to_str().expect("dir"),
+            false,
+            ramshield_types::Durability::GroupCommit,
+            64 * 1024 * 1024,
+            0,
+        )
+        .expect("wal"),
+    );
+    let mesh = Arc::new(AworsetBlocklist::new(7));
+    let target: IpAddr = "203.0.113.78".parse().expect("ip");
+    // Reserve the local node's incarnation and consume dot counter 1.
+    let probe = mesh.prepare_ban(target, 60_000, 1).expect("prepare probe");
+    // A tombstone for the same key with a higher counter dominates the next
+    // local block delta.
+    let tombstone = ClusterUnblockDelta {
+        ip: target,
+        dot: ClusterDot {
+            node_id: probe.dot.node_id,
+            incarnation: probe.dot.incarnation,
+            counter: probe.dot.counter + 1,
+        },
+        removed_by: 7,
+        attestation: None,
+    };
+    assert!(
+        mesh.merge_unblock_delta(&tombstone),
+        "tombstone must be accepted"
+    );
+    let mut s = svc(Box::new(RecordingApplier::new()))
+        .with_wal(Arc::clone(&wal))
+        .with_mesh_blocklist(Arc::clone(&mesh));
+    let result = s
+        .enforce(block_cmd(target, 60))
+        .await
+        .expect("enforce call");
+    assert!(
+        result.committed,
+        "WAL append must still report committed=true"
+    );
+    assert!(
+        !result.applied,
+        "tombstone-dominated block must not report applied"
+    );
+    assert_eq!(result.error.as_deref(), Some("CRDT merge no change"));
+    assert!(
+        !s.blocked_ips.contains(&target),
+        "stale block must not reach Store/XDP projection"
+    );
+    assert!(
+        !mesh.is_blocked(&target, 0),
+        "authoritative CRDT must remain unblocked"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// F-013 (review): queue lifecycle tests for the pending block-projection
 /// retry path: commit on retry, deadline preservation, expired skip, and
 /// the CIDR-vs-IP unblock domain split.

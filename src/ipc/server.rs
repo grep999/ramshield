@@ -217,7 +217,9 @@ impl IpcServer {
             )
         };
         let listener = TcpListener::bind(&addr).await?;
-        info!("IPC server bound to {}", addr);
+        let bound_addr = listener.local_addr()?;
+        engine.set_ipc_bound_addr(bound_addr);
+        info!("IPC server bound to {}", bound_addr);
 
         let per_key_cap =
             parse_replay_cap_override(std::env::var("RAMSHIELD_REPLAY_PER_KEY_CAP").ok());
