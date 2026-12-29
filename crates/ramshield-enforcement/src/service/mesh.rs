@@ -815,7 +815,8 @@ fn mesh_ackable(result: &Result<MeshApplyOutcome, EnforcementError>, has_wal: bo
         // too) and must not advance its cursor on this record.
         Err(EnforcementError::MeshAdmissionRejected(_))
         | Err(EnforcementError::Wal(_))
-        | Err(EnforcementError::InvalidCommand(_)) => false,
+        | Err(EnforcementError::InvalidCommand(_))
+        | Err(EnforcementError::Crdt(_)) => false,
         // Storage/XDP failures occur after the mesh event is durable and merged;
         // the local reconciler retries the projection independently.
         Err(_) => has_wal,
@@ -828,6 +829,10 @@ fn require_xdp_projection(
 ) -> Result<EnforceResult, EnforcementError> {
     if result.xdp_applied {
         Ok(result)
+    } else if result.error.as_deref() == Some("CRDT merge failed") && !result.applied {
+        // CRDT merge rejection is not an XDP failure: the mutation must not be
+        // acknowledged as applied even though its WAL record is durable.
+        Err(EnforcementError::Crdt("CRDT merge failed".into()))
     } else {
         Err(EnforcementError::Xdp(result.error.unwrap_or_else(|| {
             format!("mesh {action} committed but XDP projection was not applied")
@@ -846,11 +851,31 @@ fn should_skip_mesh_unblock(still_blocked: bool, locally_applied: bool) -> bool 
 #[cfg(test)]
 mod retry_tests {
     use super::{
-        MeshApplyOutcome, MeshApplyReport, require_xdp_projection, should_skip_mesh_block,
-        should_skip_mesh_unblock,
+        MeshApplyOutcome, MeshApplyReport, mesh_ackable, require_xdp_projection,
+        should_skip_mesh_block, should_skip_mesh_unblock,
     };
     use crate::{EnforceResult, EnforcementError};
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn crdt_merge_failure_is_not_ackable_but_duplicate_is() {
+        let result = EnforceResult {
+            decision_id: uuid::Uuid::nil(),
+            committed: true,
+            applied: false,
+            wal_lsn: Some(1),
+            xdp_applied: false,
+            error: Some("CRDT merge failed".into()),
+        };
+        let mapped = require_xdp_projection(result, "block");
+        assert!(matches!(&mapped, Err(EnforcementError::Crdt(_))));
+        assert!(
+            !mesh_ackable(&mapped.map(|_| MeshApplyOutcome::Applied), true),
+            "CRDT merge rejection must not be acknowledged as applied"
+        );
+        assert!(mesh_ackable(&Ok(MeshApplyOutcome::Applied), true));
+        assert!(mesh_ackable(&Ok(MeshApplyOutcome::Ignored), false));
+    }
 
     #[test]
     fn failed_xdp_projection_is_not_reported_as_applied() {

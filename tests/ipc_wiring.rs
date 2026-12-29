@@ -9,6 +9,16 @@ fn ephemeral_addr() -> String {
     format!("127.0.0.1:{}", l.local_addr().unwrap().port())
 }
 
+/// Wait for the engine's boot pipeline to finish (which binds the IPC listener)
+/// instead of sleeping for a fixed duration and racing startup.
+fn wait_ready(engine: &Engine) {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("test runtime")
+        .block_on(engine.wait_startup())
+        .expect("engine startup");
+}
+
 #[test]
 fn ipc_wiring_binds_and_accepts() {
     let mut cfg = Config::default();
@@ -21,7 +31,7 @@ fn ipc_wiring_binds_and_accepts() {
     let _handle = engine.clone().start_async().expect("start");
 
     // Give the OS thread time to bind
-    std::thread::sleep(Duration::from_secs(1));
+    wait_ready(&engine);
 
     let mut stream = TcpStream::connect(&ipc_addr).expect("TCP connect to IPC server");
 
@@ -47,7 +57,7 @@ fn ipc_wiring_rejects_invalid_json() {
     let metrics = Arc::new(ramshield::metrics::Metrics::new());
     let engine = Arc::new(Engine::new(cfg.clone(), store, metrics));
     let _handle = engine.clone().start_async().expect("start");
-    std::thread::sleep(Duration::from_secs(1));
+    wait_ready(&engine);
 
     let mut stream = TcpStream::connect(&ipc2).expect("connect");
     writeln!(stream, "not json").expect("write");
@@ -66,15 +76,16 @@ fn ipc_wiring_oversize_connection_gets_error_frame_not_bare_reset() {
     // F4: a client pushing past max_connection_bytes must receive a typed
     // 413 error frame before the server closes, instead of a bare RST.
     let mut cfg = Config::default();
-    cfg.ipc.tcp_addr = "127.0.0.1:17892".into();
+    let ipc_addr = ephemeral_addr();
+    cfg.ipc.tcp_addr = ipc_addr.clone();
 
     let store = Arc::new(ramshield::storage::Store::new(cfg.engine.shard_count));
     let metrics = Arc::new(ramshield::metrics::Metrics::new());
     let engine = Arc::new(Engine::new(cfg.clone(), store, metrics));
     let _handle = engine.clone().start_async().expect("start");
-    std::thread::sleep(Duration::from_secs(1));
+    wait_ready(&engine);
 
-    let mut stream = TcpStream::connect("127.0.0.1:17892").expect("connect");
+    let mut stream = TcpStream::connect(&ipc_addr).expect("connect");
     // Push >1MB (default max_connection_bytes) with no newline — cap trips first.
     let chunk = vec![b'a'; 65536];
     for _ in 0..20 {
@@ -130,7 +141,8 @@ fn ipc_wiring_oversize_connection_gets_error_frame_not_bare_reset() {
 #[test]
 fn ipc_wiring_unterminated_line_is_capped_at_the_tighter_line_limit() {
     let mut cfg = Config::default();
-    cfg.ipc.tcp_addr = "127.0.0.1:17893".into();
+    let ipc_addr = ephemeral_addr();
+    cfg.ipc.tcp_addr = ipc_addr.clone();
     // The line limit is TIGHTER than the byte budget here.
     cfg.ipc.max_line_length = Some(4096);
     cfg.ipc.max_connection_bytes = Some(1024 * 1024);
@@ -139,9 +151,9 @@ fn ipc_wiring_unterminated_line_is_capped_at_the_tighter_line_limit() {
     let metrics = Arc::new(ramshield::metrics::Metrics::new());
     let engine = Arc::new(Engine::new(cfg.clone(), store, metrics));
     let _handle = engine.clone().start_async().expect("start");
-    std::thread::sleep(Duration::from_secs(1));
+    wait_ready(&engine);
 
-    let mut stream = TcpStream::connect("127.0.0.1:17893").expect("connect");
+    let mut stream = TcpStream::connect(&ipc_addr).expect("connect");
     // A long unterminated line: no newline is ever sent.
     let chunk = vec![b'a'; 8192];
     for _ in 0..4 {
@@ -188,15 +200,16 @@ fn ipc_wiring_unterminated_line_is_capped_at_the_tighter_line_limit() {
 #[test]
 fn ipc_wiring_unauthenticated_mutation_is_refused() {
     let mut cfg = Config::default();
-    cfg.ipc.tcp_addr = "127.0.0.1:17895".into();
+    let ipc_addr = ephemeral_addr();
+    cfg.ipc.tcp_addr = ipc_addr.clone();
 
     let store = Arc::new(ramshield::storage::Store::new(cfg.engine.shard_count));
     let metrics = Arc::new(ramshield::metrics::Metrics::new());
     let engine = Arc::new(Engine::new(cfg.clone(), store, metrics));
     let _handle = engine.clone().start_async().expect("start");
-    std::thread::sleep(Duration::from_secs(1));
+    wait_ready(&engine);
 
-    let mut stream = TcpStream::connect("127.0.0.1:17895").expect("connect");
+    let mut stream = TcpStream::connect(&ipc_addr).expect("connect");
 
     // A state-mutating request with no authenticated principal: refused.
     writeln!(stream, r#"{{"type":"unblock_ip","ip":"203.0.113.7"}}"#).expect("write");
@@ -240,16 +253,17 @@ fn ipc_wiring_unauthenticated_mutation_is_refused() {
 #[test]
 fn ipc_wiring_unauthenticated_mutation_is_allowed_when_explicitly_enabled() {
     let mut cfg = Config::default();
-    cfg.ipc.tcp_addr = "127.0.0.1:17896".into();
+    let ipc_addr = ephemeral_addr();
+    cfg.ipc.tcp_addr = ipc_addr.clone();
     cfg.ipc.require_auth_for_mutations = false;
 
     let store = Arc::new(ramshield::storage::Store::new(cfg.engine.shard_count));
     let metrics = Arc::new(ramshield::metrics::Metrics::new());
     let engine = Arc::new(Engine::new(cfg.clone(), store, metrics));
     let _handle = engine.clone().start_async().expect("start");
-    std::thread::sleep(Duration::from_secs(1));
+    wait_ready(&engine);
 
-    let mut stream = TcpStream::connect("127.0.0.1:17896").expect("connect");
+    let mut stream = TcpStream::connect(&ipc_addr).expect("connect");
     writeln!(stream, r#"{{"type":"unblock_ip","ip":"203.0.113.7"}}"#).expect("write");
     let mut resp = String::new();
     BufReader::new(&stream).read_line(&mut resp).expect("read");
@@ -270,18 +284,19 @@ fn ipc_wiring_unauthenticated_mutation_is_allowed_when_explicitly_enabled() {
 #[test]
 fn ipc_wiring_closed_socket_releases_the_connection_permit() {
     let mut cfg = Config::default();
-    cfg.ipc.tcp_addr = "127.0.0.1:17897".into();
+    let ipc_addr = ephemeral_addr();
+    cfg.ipc.tcp_addr = ipc_addr.clone();
     cfg.ipc.max_connections = 1;
 
     let store = Arc::new(ramshield::storage::Store::new(cfg.engine.shard_count));
     let metrics = Arc::new(ramshield::metrics::Metrics::new());
     let engine = Arc::new(Engine::new(cfg.clone(), store, metrics));
     let _handle = engine.clone().start_async().expect("start");
-    std::thread::sleep(Duration::from_secs(1));
+    wait_ready(&engine);
 
     // First client takes the only permit, then disconnects without a frame.
     {
-        let probe = TcpStream::connect("127.0.0.1:17897").expect("connect A");
+        let probe = TcpStream::connect(&ipc_addr).expect("connect A");
         drop(probe);
     }
 
@@ -289,7 +304,7 @@ fn ipc_wiring_closed_socket_releases_the_connection_permit() {
     let mut last = String::new();
     for attempt in 0..40 {
         std::thread::sleep(Duration::from_millis(100));
-        let mut stream = match TcpStream::connect("127.0.0.1:17897") {
+        let mut stream = match TcpStream::connect(&ipc_addr) {
             Ok(s) => s,
             Err(e) => {
                 last = format!("connect B failed: {e}");

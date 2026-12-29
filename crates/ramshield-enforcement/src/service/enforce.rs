@@ -871,11 +871,11 @@ impl EnforcementService {
                     // Merge only after WAL durability so recovery can
                     // reconstruct the local node's CRDT history. The held
                     // reservation makes this merge capacity-safe.
-                    let merge_success = mesh.merge_delta_reserved(&pending_ban_delta, &slot);
-                    if merge_success {
+                    let merge_outcome = mesh.merge_delta_reserved(&pending_ban_delta, &slot);
+                    if merge_outcome.is_applied() {
                         slot.commit();
                     }
-                    if !merge_success {
+                    if merge_outcome.is_rejected() {
                         // Merge failure is fatal to the durable application contract.
                         // We must not produce an accepted ACK or cursor advance on a
                         // CRDT-rejected state, but the WAL record IS durable (already
@@ -1005,11 +1005,11 @@ impl EnforcementService {
                         tier: *tier,
                         attestation: attestation.clone(),
                     };
-                    let merge_success = match inbound_slot.as_ref() {
+                    let merge_outcome = match inbound_slot.as_ref() {
                         Some(slot) => mesh.merge_delta_reserved(&delta, slot),
                         None => mesh.merge_delta(&delta),
                     };
-                    if !merge_success {
+                    if merge_outcome.is_rejected() {
                         return Ok(EnforceResult {
                             decision_id: cmd.decision_id,
                             committed: true,

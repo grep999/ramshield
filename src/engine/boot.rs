@@ -191,14 +191,16 @@ fn restore_mesh_crdt_from_wal(
             // enforcement reserves capacity before journaling, so a rejection
             // here means a pre-fix/inconsistent WAL: fail startup visibly.
             let merged = match action {
-                MeshMutationAction::Block => mesh.merge_delta(&ClusterBlockDelta {
-                    ip,
-                    dot,
-                    created_at_ms,
-                    expires_at_ms: expires_at_ms.unwrap_or(u64::MAX),
-                    tier,
-                    attestation: signature,
-                }),
+                MeshMutationAction::Block => mesh
+                    .merge_delta(&ClusterBlockDelta {
+                        ip,
+                        dot,
+                        created_at_ms,
+                        expires_at_ms: expires_at_ms.unwrap_or(u64::MAX),
+                        tier,
+                        attestation: signature,
+                    })
+                    .is_applied(),
                 MeshMutationAction::Unblock => mesh.merge_unblock_delta(&ClusterUnblockDelta {
                     ip,
                     dot,

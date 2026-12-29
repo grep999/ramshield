@@ -2,7 +2,7 @@
 
 Wire format: newline-delimited JSON over TCP. One JSON `Request` per line, one JSON `Response` per line. Server is `src/ipc/server.rs::IpcServer`; framing handled by `handle_connection` (`src/ipc/server/connection.rs`).
 
-Transport: TCP, address from `ipc.tcp_addr`, max concurrent connections from `ipc.max_connections`.
+Transport: TCP (not a Unix domain socket), address from `ipc.tcp_addr`, max concurrent connections from `ipc.max_connections`. Startup readiness is exposed by `Engine::wait_startup()`: it resolves after the listener is bound, so callers and tests must await it rather than sleeping on a fixed timer.
 
 ## Authentication (P1/P2/P3)
 
@@ -63,7 +63,7 @@ When `ipc.auth_keys` is non-empty, every frame MUST carry an `auth` envelope:
 {"auth":{"key_id":"k1","ts_ms":1696000000000,"sig":"<hex>"},"type":"block_ip","ip":"1.2.3.4","reason":"manual","ttl_secs":300}
 ```
 
-- **HMAC-SHA256** over `<ts_ms>.<key_id><payload>` (payload = compact JSON of the frame without `auth`).
+- **HMAC-SHA256** over `<ts_ms>.<key_id><payload>` (payload = compact JSON of the frame without `auth`, with object keys sorted). Non-sorting signers fail verification; the server returns an actionable hint.
 - **Clock skew**: ±10 s (`MAX_CLOCK_SKEW_MS`).
 - **Replay protection**: mandatory in production — `verify_authenticated` requires a `&ReplayStore`. The server constructs one bounded LRU store at startup; production IPC never passes `None`.
 - **Identity (P1)**: the verified `key_id` becomes the `actor` field on every enforcement command — no hard-coded `"admin"`. (This holds only in authenticated mode; see *Default posture* above.)

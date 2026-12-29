@@ -318,6 +318,37 @@ pub enum ReserveOutcome {
     AtCapacity,
 }
 
+/// Invariant 3: a block merge must report whether the dot changed state,
+/// was already present, was stale/no-op, or was rejected. Conflating these in
+/// a bool let callers treat a duplicate as a failure and a rejection as a
+/// harmless no-op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeOutcome {
+    /// The dot was accepted and changed state (entry inserted/updated or a
+    /// late attestation attached).
+    Applied,
+    /// The exact dot (same counter and identical payload) was already present.
+    AlreadyPresent,
+    /// The dot is older than the stored dot or dominated by a tombstone; no
+    /// state changed, but the delta is a known/stale duplicate.
+    NoChange,
+    /// Invalid origin identity, capacity refusal, or same-counter payload
+    /// conflict. Callers must not acknowledge this as applied.
+    Rejected,
+}
+
+impl MergeOutcome {
+    #[inline]
+    pub fn is_applied(self) -> bool {
+        matches!(self, MergeOutcome::Applied)
+    }
+
+    #[inline]
+    pub fn is_rejected(self) -> bool {
+        matches!(self, MergeOutcome::Rejected)
+    }
+}
+
 /// Admission operation kind: the shared capacity-delta contract used by
 /// `reserve_entry`, `merge_delta` and `merge_unblock_delta_inner`.
 /// F-01: capacity growth must be derived from the operation, not inferred from
@@ -620,7 +651,7 @@ impl AworsetBlocklist {
         })
     }
 
-    pub fn merge_delta(&self, delta: &ClusterBlockDelta) -> bool {
+    pub fn merge_delta(&self, delta: &ClusterBlockDelta) -> MergeOutcome {
         self.merge_delta_inner(delta, None)
     }
 
@@ -630,7 +661,7 @@ impl AworsetBlocklist {
         &self,
         delta: &ClusterBlockDelta,
         reservation: &AdmissionReservation,
-    ) -> bool {
+    ) -> MergeOutcome {
         self.merge_delta_inner(delta, Some(reservation))
     }
 
@@ -638,7 +669,7 @@ impl AworsetBlocklist {
         &self,
         delta: &ClusterBlockDelta,
         reservation: Option<&AdmissionReservation>,
-    ) -> bool {
+    ) -> MergeOutcome {
         let _snapshot_guard = self
             .snapshot_barrier
             .read()
@@ -648,7 +679,7 @@ impl AworsetBlocklist {
         // them and then have this stale block resurrected (RS-REV-003).
         let _mutation_guard = self.mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         if delta.dot.node_id == 0 || delta.dot.incarnation.is_nil() {
-            return false;
+            return MergeOutcome::Rejected;
         }
         // F-009: the recovery protocol caps a full snapshot at
         // MAX_RECOVERY_ENTRIES combined blocks+unblocks and refuses to send
@@ -674,7 +705,7 @@ impl AworsetBlocklist {
                 max_entries = MAX_RECOVERY_ENTRIES,
                 "mesh blocklist at recovery capacity; refusing new dot"
             );
-            return false;
+            return MergeOutcome::Rejected;
         }
         if self
             .tombstones
@@ -682,7 +713,7 @@ impl AworsetBlocklist {
             .map(|tombstone| delta.dot.counter <= tombstone.counter)
             .unwrap_or(false)
         {
-            return false;
+            return MergeOutcome::NoChange;
         }
         // AUD-015: same-dot same-counter payload conflict. The dot counter
         // is the immutable operation identity. Two deltas with the same
@@ -704,11 +735,12 @@ impl AworsetBlocklist {
                     counter = %delta.dot.counter,
                     "AUD-015: same-counter payload conflict; rejecting to preserve divergence safety"
                 );
-                return false;
+                return MergeOutcome::Rejected;
             }
         }
 
         let mut inserted = false;
+        let mut same_dot = false;
         self.entries
             .entry(key)
             .and_modify(
@@ -719,6 +751,8 @@ impl AworsetBlocklist {
                         *existing_exp = delta.expires_at_ms;
                         *existing_tier = delta.tier;
                         inserted = true;
+                    } else if delta.dot.counter == *existing_seq {
+                        same_dot = true;
                     }
                 },
             )
@@ -754,12 +788,24 @@ impl AworsetBlocklist {
                 .get(&key)
                 .is_some_and(|entry| entry.value().0 == delta.dot.counter);
             if same_counter {
-                self.entry_attest.insert(key, attestation.clone());
-                proof_attached = true;
+                let proof_is_new = match self.entry_attest.get(&key) {
+                    Some(existing) => existing.value() != attestation,
+                    None => true,
+                };
+                if proof_is_new {
+                    self.entry_attest.insert(key, attestation.clone());
+                    proof_attached = true;
+                }
             }
         }
 
-        inserted || proof_attached
+        if inserted || proof_attached {
+            MergeOutcome::Applied
+        } else if same_dot {
+            MergeOutcome::AlreadyPresent
+        } else {
+            MergeOutcome::NoChange
+        }
     }
 
     pub fn is_blocked(&self, ip: &IpAddr, now_ms: u64) -> bool {
@@ -1421,6 +1467,41 @@ mod tests {
             .as_millis() as u64
     }
 
+    /// CF-04 / Invariant 3: the merge result must distinguish applied,
+    /// already-present, stale/no-change, and rejected deltas.
+    #[test]
+    fn merge_outcome_distinguishes_applied_already_present_no_change_and_rejected() {
+        let mesh = AworsetBlocklist::new(7);
+        let ip: IpAddr = "203.0.113.77".parse().expect("ip");
+        let d1 = mesh.prepare_ban(ip, 60_000, 1).expect("dot 1");
+        let d2 = mesh.prepare_ban(ip, 60_000, 1).expect("dot 2");
+
+        assert_eq!(mesh.merge_delta(&d2), MergeOutcome::Applied);
+        // Older dot for the same key is stale, not a rejection.
+        assert_eq!(mesh.merge_delta(&d1), MergeOutcome::NoChange);
+        // Exact duplicate is already present.
+        assert_eq!(mesh.merge_delta(&d2), MergeOutcome::AlreadyPresent);
+        // Same-counter payload conflict is rejected.
+        let mut conflict = d2.clone();
+        conflict.tier = conflict.tier.wrapping_add(1);
+        assert_eq!(mesh.merge_delta(&conflict), MergeOutcome::Rejected);
+        // Invalid origin identity is rejected.
+        let mut bad_origin = d2.clone();
+        bad_origin.dot.node_id = 0;
+        assert_eq!(mesh.merge_delta(&bad_origin), MergeOutcome::Rejected);
+
+        // An identical attested dot is already present, not applied again.
+        let attested_mesh = AworsetBlocklist::new(7);
+        let mut attested = attested_mesh.prepare_ban(ip, 60_000, 1).expect("dot");
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]);
+        attested.attestation = Some(crate::attest::sign_block(&sk, &attested));
+        assert_eq!(attested_mesh.merge_delta(&attested), MergeOutcome::Applied);
+        assert_eq!(
+            attested_mesh.merge_delta(&attested),
+            MergeOutcome::AlreadyPresent
+        );
+    }
+
     /// F-028: re-blocking a tombstoned key with a higher counter grows the
     /// combined entries+tombstones snapshot, so it must pass the combined
     /// recovery-capacity gate.
@@ -1460,13 +1541,14 @@ mod tests {
                     .prepare_ban(live, 60_000_000, 1)
                     .expect("dot counter available")
             )
+            .is_applied()
         );
         let ip = tombstoned_ip.expect("first ip tombstoned");
         let reblock = mesh
             .prepare_ban(ip, 60_000_000, 2)
             .expect("dot counter available");
         assert!(
-            !mesh.merge_delta(&reblock),
+            !mesh.merge_delta(&reblock).is_applied(),
             "a re-block of a tombstoned key must not push the combined snapshot past capacity"
         );
     }
@@ -1482,7 +1564,7 @@ mod tests {
         let concurrent = peer
             .record_ban(ip, 60_000, 2)
             .expect("dot counter available");
-        assert!(source.merge_delta(&concurrent));
+        assert!(source.merge_delta(&concurrent).is_applied());
         let tombstone = ClusterUnblockDelta {
             ip,
             dot: first.dot,
@@ -1523,7 +1605,7 @@ mod tests {
         assert!(!mesh.is_blocked(&ip, delta.created_at_ms));
         assert!(mesh.needs_merge_delta(&delta));
 
-        assert!(mesh.merge_delta(&delta));
+        assert!(mesh.merge_delta(&delta).is_applied());
         assert!(mesh.is_blocked(&ip, delta.created_at_ms));
         assert!(!mesh.needs_merge_delta(&delta));
     }
@@ -1580,7 +1662,7 @@ mod tests {
             .record_ban(permanent_ip, 0, 3)
             .expect("dot counter available");
         assert_eq!(permanent.expires_at_ms, u64::MAX);
-        assert!(receiver.merge_delta(&permanent));
+        assert!(receiver.merge_delta(&permanent).is_applied());
 
         let finite = receiver
             .record_ban(finite_ip, 60_000, 1)
@@ -1600,12 +1682,12 @@ mod tests {
         let old_ban = sender
             .record_ban(ip, 60_000, 1)
             .expect("dot counter available");
-        assert!(receiver.merge_delta(&old_ban));
+        assert!(receiver.merge_delta(&old_ban).is_applied());
         let unban = receiver.record_unban(ip);
         assert_eq!(unban.len(), 1);
 
         receiver.purge_expired(now_ms().saturating_add(86_400_001));
-        assert!(!receiver.merge_delta(&old_ban));
+        assert!(!receiver.merge_delta(&old_ban).is_applied());
         assert!(!receiver.is_blocked(&ip, now_ms()));
     }
 
@@ -1615,7 +1697,7 @@ mod tests {
         let receiver = AworsetBlocklist::new(2);
         let ip = IpAddr::from([198, 51, 100, 62]);
         let old_ban = sender.record_ban(ip, 1, 1).expect("dot counter available");
-        assert!(receiver.merge_delta(&old_ban));
+        assert!(receiver.merge_delta(&old_ban).is_applied());
 
         receiver.purge_expired(old_ban.expires_at_ms.saturating_add(86_400_000));
         assert!(receiver.entries.is_empty());
@@ -1627,7 +1709,7 @@ mod tests {
             Some(old_ban.dot.counter)
         );
         assert!(
-            !receiver.merge_delta(&old_ban),
+            !receiver.merge_delta(&old_ban).is_applied(),
             "expired stale delta must not return"
         );
     }
@@ -1649,7 +1731,7 @@ mod tests {
             tier: 1,
             attestation: None,
         };
-        assert!(!mesh.merge_delta(&block));
+        assert!(!mesh.merge_delta(&block).is_applied());
 
         let unblock = ClusterUnblockDelta {
             ip,
@@ -1677,8 +1759,8 @@ mod tests {
         assert_ne!(old_ban.dot.incarnation, new_ban.dot.incarnation);
 
         let receiver = AworsetBlocklist::new(18);
-        assert!(receiver.merge_delta(&old_ban));
-        assert!(receiver.merge_delta(&new_ban));
+        assert!(receiver.merge_delta(&old_ban).is_applied());
+        assert!(receiver.merge_delta(&new_ban).is_applied());
         assert_eq!(receiver.len(), 2);
     }
 
@@ -1714,11 +1796,17 @@ mod tests {
         d2.dot.counter += 1;
         d2.expires_at_ms += 60_000;
 
-        assert!(a.merge_delta(&d2), "higher counter must merge in");
+        assert!(
+            a.merge_delta(&d2).is_applied(),
+            "higher counter must merge in"
+        );
         // Stale delta from node 2 must NOT overwrite.
         let mut d3 = d2.clone();
         d3.dot.counter -= 1;
-        assert!(!a.merge_delta(&d3), "lower counter must be rejected");
+        assert!(
+            !a.merge_delta(&d3).is_applied(),
+            "lower counter must be rejected"
+        );
     }
 
     /// AUD-015: a dot is an immutable operation identity. Two deltas carrying
@@ -1746,9 +1834,9 @@ mod tests {
         let b = mk(9_999, 2); // same identity, divergent expiry + tier
 
         let forward = AworsetBlocklist::new(90);
-        assert!(forward.merge_delta(&a));
+        assert!(forward.merge_delta(&a).is_applied());
         assert!(
-            !forward.merge_delta(&b),
+            !forward.merge_delta(&b).is_applied(),
             "divergent same-counter payload must be rejected"
         );
         {
@@ -1758,9 +1846,9 @@ mod tests {
         } // Ref dropped here: a live DashMap read guard across merge_delta would deadlock
 
         let reverse = AworsetBlocklist::new(91);
-        assert!(reverse.merge_delta(&b));
+        assert!(reverse.merge_delta(&b).is_applied());
         assert!(
-            !reverse.merge_delta(&a),
+            !reverse.merge_delta(&a).is_applied(),
             "divergent same-counter payload must be rejected"
         );
         {
@@ -1770,7 +1858,7 @@ mod tests {
         }
 
         // An identical re-delivery is an idempotent no-op, not a conflict.
-        assert!(!forward.merge_delta(&a));
+        assert!(!forward.merge_delta(&a).is_applied());
     }
     #[test]
     fn concurrent_bans_converge_independent_of_merge_order() {
@@ -1786,10 +1874,10 @@ mod tests {
 
         let left = AworsetBlocklist::new(3);
         let right = AworsetBlocklist::new(4);
-        assert!(left.merge_delta(&a));
-        assert!(left.merge_delta(&b));
-        assert!(right.merge_delta(&b));
-        assert!(right.merge_delta(&a));
+        assert!(left.merge_delta(&a).is_applied());
+        assert!(left.merge_delta(&b).is_applied());
+        assert!(right.merge_delta(&b).is_applied());
+        assert!(right.merge_delta(&a).is_applied());
 
         let normalize = |mesh: &AworsetBlocklist| {
             let mut state: Vec<_> = mesh
@@ -1818,13 +1906,13 @@ mod tests {
             .expect("dot counter available");
         newer.dot.counter = old.dot.counter + 1;
 
-        assert!(receiver.merge_delta(&newer));
+        assert!(receiver.merge_delta(&newer).is_applied());
         assert!(
-            !receiver.merge_delta(&newer),
+            !receiver.merge_delta(&newer).is_applied(),
             "duplicate delta must be idempotent"
         );
         assert!(
-            !receiver.merge_delta(&old),
+            !receiver.merge_delta(&old).is_applied(),
             "reordered stale delta must be ignored"
         );
         let entry = receiver
@@ -1891,13 +1979,13 @@ mod tests {
             .record_ban(ip, 60_000, 1)
             .expect("dot counter available");
         let local = AworsetBlocklist::new(1);
-        assert!(local.merge_delta(&ban));
+        assert!(local.merge_delta(&ban).is_applied());
         let unbans = local.record_unban(ip);
         assert_eq!(unbans.len(), 1);
         assert!(peer.merge_unblock_delta(&unbans[0]));
         assert!(!peer.is_blocked(&ip, 1));
         assert!(
-            !peer.merge_delta(&ban),
+            !peer.merge_delta(&ban).is_applied(),
             "pre-unblock ban must not resurrect"
         );
     }
@@ -1910,7 +1998,7 @@ mod tests {
         let first = sender
             .record_ban(ip, 60_000, 1)
             .expect("dot counter available");
-        assert!(receiver.merge_delta(&first));
+        assert!(receiver.merge_delta(&first).is_applied());
 
         let unblocks = sender.record_unban(ip);
         assert_eq!(unblocks.len(), 1);
@@ -1921,7 +2009,7 @@ mod tests {
             .record_ban(ip, 60_000, 1)
             .expect("dot counter available");
         assert!(rebanned.dot.counter > first.dot.counter);
-        assert!(receiver.merge_delta(&rebanned));
+        assert!(receiver.merge_delta(&rebanned).is_applied());
         assert!(receiver.is_blocked(&ip, now_ms()));
     }
 
@@ -2047,7 +2135,7 @@ mod tests {
         let ban_delta = node2
             .record_ban(ip, 60_000, 1)
             .expect("dot counter available");
-        assert!(node1.merge_delta(&ban_delta));
+        assert!(node1.merge_delta(&ban_delta).is_applied());
 
         // Both peers acknowledge *before* the removal exists. Those
         // acknowledgments say nothing about this removal.
@@ -2095,7 +2183,7 @@ mod tests {
         let ban_delta = node2
             .record_ban(ip, 60_000, 1)
             .expect("dot counter available");
-        assert!(node1.merge_delta(&ban_delta));
+        assert!(node1.merge_delta(&ban_delta).is_applied());
 
         let unblock_deltas = node1.record_unban(ip);
         assert_eq!(unblock_deltas.len(), 1);
@@ -2132,7 +2220,7 @@ mod tests {
         let ban = node2
             .record_ban(ip, 60_000, 1)
             .expect("dot counter available");
-        assert!(node1.merge_delta(&ban));
+        assert!(node1.merge_delta(&ban).is_applied());
         assert_eq!(node1.record_unban(ip).len(), 1);
 
         let snapshot = node1.export_snapshot();
@@ -2256,7 +2344,7 @@ mod tests {
         let ban_delta = node2
             .record_ban(ip, 60_000, 1)
             .expect("dot counter available");
-        assert!(node1.merge_delta(&ban_delta));
+        assert!(node1.merge_delta(&ban_delta).is_applied());
         assert_eq!(node1.record_unban(ip).len(), 1);
         assert_eq!(node1.tombstones.len(), 1);
 
@@ -2754,7 +2842,7 @@ mod tests {
             .expect("dot counter available");
         let node = AworsetBlocklist::new(1);
         node.set_expected_peers([2]);
-        assert!(node.merge_delta(&ban));
+        assert!(node.merge_delta(&ban).is_applied());
         let ip = ban.ip;
         node.peer_acks.insert(
             2,
@@ -3083,7 +3171,7 @@ mod gc_lsn_tests {
         let remote = AworsetBlocklist::new(2);
         let mut remote_block = ban.clone();
         remote_block.attestation = None; // sender-authenticated fast path
-        assert!(remote.merge_delta(&remote_block));
+        assert!(remote.merge_delta(&remote_block).is_applied());
         assert!(remote.merge_unblock_delta(unblock));
         let remote_snap = remote.export_snapshot();
         let tomb = remote_snap
@@ -3107,14 +3195,14 @@ mod gc_lsn_tests {
             tier: 2,
             attestation: None,
         };
-        assert!(remote.merge_delta(&reblock));
+        assert!(remote.merge_delta(&reblock).is_applied());
         let after = remote.export_snapshot();
         let b = after.blocks.iter().find(|b| b.ip == ip).expect("reblocked");
         assert!(b.attestation.is_none(), "stale proof must not survive");
         // Attested newer dot stores its own proof.
         reblock.dot.counter += 1;
         reblock.attestation = Some(attest::sign_block(&sk1, &reblock));
-        assert!(remote.merge_delta(&reblock));
+        assert!(remote.merge_delta(&reblock).is_applied());
         let after = remote.export_snapshot();
         let b = after.blocks.iter().find(|b| b.ip == ip).expect("reblocked");
         assert!(attest::verify_block(
@@ -3158,7 +3246,7 @@ mod gc_lsn_tests {
             attestation: None,
         };
         removal2.attestation = Some(attest::sign_unblock(&sk2, 2, &removal2));
-        assert!(mesh.merge_delta(&block2));
+        assert!(mesh.merge_delta(&block2).is_applied());
         assert!(mesh.merge_unblock_delta(&removal2));
 
         // Out-of-order arrival of a STALE removal (counter 9, node 3) must
@@ -3219,13 +3307,13 @@ mod gc_lsn_tests {
         let mut removal_a = removal_b.clone();
         removal_a.removed_by = 2;
         removal_a.attestation = Some(attest::sign_unblock(&sk2, 2, &removal_a));
-        assert!(mesh_b.merge_delta(&block));
+        assert!(mesh_b.merge_delta(&block).is_applied());
         assert!(mesh_b.merge_unblock_delta(&removal_a));
         assert!(mesh_b.merge_unblock_delta(&removal_b));
         let order1 = mesh_b.export_snapshot();
 
         let mesh_c = AworsetBlocklist::new(1);
-        assert!(mesh_c.merge_delta(&block));
+        assert!(mesh_c.merge_delta(&block).is_applied());
         assert!(mesh_c.merge_unblock_delta(&removal_b));
         assert!(mesh_c.merge_unblock_delta(&removal_a));
         let order2 = mesh_c.export_snapshot();
@@ -3271,7 +3359,7 @@ mod gc_lsn_tests {
             attestation: None,
         };
         dot5.attestation = Some(attest::sign_block(&sk2, &dot5));
-        assert!(mesh.merge_delta(&dot5));
+        assert!(mesh.merge_delta(&dot5).is_applied());
 
         // Newer unattested dot: stale counter-5 proof must be cleared.
         let dot6 = ClusterBlockDelta {
@@ -3286,7 +3374,7 @@ mod gc_lsn_tests {
             tier: 2,
             attestation: None,
         };
-        assert!(mesh.merge_delta(&dot6));
+        assert!(mesh.merge_delta(&dot6).is_applied());
         let snap = mesh.export_snapshot();
         let exported = snap.blocks.iter().find(|b| b.ip == ip).expect("block");
         assert_eq!(exported.dot.counter, 6);
@@ -3298,7 +3386,7 @@ mod gc_lsn_tests {
         // Late-arriving valid proof for the SAME dot attaches.
         let mut dot6_proof = dot6.clone();
         dot6_proof.attestation = Some(attest::sign_block(&sk2, &dot6_proof));
-        assert!(mesh.merge_delta(&dot6_proof));
+        assert!(mesh.merge_delta(&dot6_proof).is_applied());
         let snap = mesh.export_snapshot();
         let exported = snap.blocks.iter().find(|b| b.ip == ip).expect("block");
         assert!(attest::verify_block(
@@ -3333,7 +3421,7 @@ mod gc_lsn_tests {
             attestation: None,
         };
         block.attestation = Some(attest::sign_block(&sk2, &block));
-        assert!(mesh.merge_delta(&block));
+        assert!(mesh.merge_delta(&block).is_applied());
         // Advance past the tombstone horizon.
         mesh.purge_expired(1_000 + 86_400_000);
         let snap = mesh.export_snapshot();
@@ -3480,18 +3568,21 @@ mod gc_lsn_tests {
                 let addr: IpAddr =
                     IpAddr::V4(Ipv4Addr::new(10, (n >> 16) as u8, (n >> 8) as u8, n as u8));
                 n += 1;
-                if mesh.merge_delta(&ClusterBlockDelta {
-                    ip: addr,
-                    dot: ClusterDot {
-                        node_id: 9,
-                        incarnation: inc,
-                        counter: 1,
-                    },
-                    created_at_ms: 0,
-                    expires_at_ms: u64::MAX,
-                    tier: 2,
-                    attestation: None,
-                }) {
+                if mesh
+                    .merge_delta(&ClusterBlockDelta {
+                        ip: addr,
+                        dot: ClusterDot {
+                            node_id: 9,
+                            incarnation: inc,
+                            counter: 1,
+                        },
+                        created_at_ms: 0,
+                        expires_at_ms: u64::MAX,
+                        tier: 2,
+                        attestation: None,
+                    })
+                    .is_applied()
+                {
                     added += 1;
                 }
             }
@@ -3520,7 +3611,7 @@ mod gc_lsn_tests {
         };
         // Produce a tombstone-only key (block then unblock leaves tombstone).
         let mesh = mk_mesh();
-        assert!(mesh.merge_delta(&block(1)));
+        assert!(mesh.merge_delta(&block(1)).is_applied());
         assert!(mesh.merge_unblock_delta(&unblock(1)));
         assert!(mesh.entries.get(&key).is_none());
         assert!(mesh.tombstones.contains_key(&key));
@@ -3535,13 +3626,13 @@ mod gc_lsn_tests {
             "tombstone-only re-block must be refused at capacity before WAL"
         );
         assert!(
-            !mesh.merge_delta(&block(2)),
+            !mesh.merge_delta(&block(2)).is_applied(),
             "merge must agree with admission: new entry at capacity refused"
         );
 
         // With one slot free, admission is active and the re-block merges.
         let mesh2 = mk_mesh();
-        assert!(mesh2.merge_delta(&block(1)));
+        assert!(mesh2.merge_delta(&block(1)).is_applied());
         assert!(mesh2.merge_unblock_delta(&unblock(1)));
         fill(&mesh2, MAX_RECOVERY_ENTRIES - 2);
         assert_eq!(mesh2.occupied_capacity(), MAX_RECOVERY_ENTRIES - 1);
@@ -3553,8 +3644,8 @@ mod gc_lsn_tests {
         assert!(slot.active);
         // Plain merge has no ownership token: handoff must be tied to token,
         // so it is refused at the ceiling (reservation counts in capacity).
-        assert!(!mesh2.merge_delta(&block(2)));
-        assert!(mesh2.merge_delta_reserved(&block(2), &slot));
+        assert!(!mesh2.merge_delta(&block(2)).is_applied());
+        assert!(mesh2.merge_delta_reserved(&block(2), &slot).is_applied());
         slot.commit();
         assert_eq!(mesh2.occupied_capacity(), MAX_RECOVERY_ENTRIES);
     }
@@ -3594,18 +3685,21 @@ mod gc_lsn_tests {
         for n in 0..MAX_RECOVERY_ENTRIES {
             let addr: IpAddr =
                 IpAddr::V4(Ipv4Addr::new(10, (n >> 16) as u8, (n >> 8) as u8, n as u8));
-            if mesh.merge_delta(&ClusterBlockDelta {
-                ip: addr,
-                dot: ClusterDot {
-                    node_id: 9,
-                    incarnation: inc,
-                    counter: 1,
-                },
-                created_at_ms: 0,
-                expires_at_ms: u64::MAX,
-                tier: 2,
-                attestation: None,
-            }) {
+            if mesh
+                .merge_delta(&ClusterBlockDelta {
+                    ip: addr,
+                    dot: ClusterDot {
+                        node_id: 9,
+                        incarnation: inc,
+                        counter: 1,
+                    },
+                    created_at_ms: 0,
+                    expires_at_ms: u64::MAX,
+                    tier: 2,
+                    attestation: None,
+                })
+                .is_applied()
+            {
                 added += 1;
             }
         }
@@ -3752,18 +3846,21 @@ mod gc_lsn_tests {
             let addr: IpAddr =
                 IpAddr::V4(Ipv4Addr::new(10, (n >> 16) as u8, (n >> 8) as u8, n as u8));
             n += 1;
-            if mesh.merge_delta(&ClusterBlockDelta {
-                ip: addr,
-                dot: ClusterDot {
-                    node_id: 9,
-                    incarnation: inc,
-                    counter: 1,
-                },
-                created_at_ms: 0,
-                expires_at_ms: u64::MAX,
-                tier: 2,
-                attestation: None,
-            }) {
+            if mesh
+                .merge_delta(&ClusterBlockDelta {
+                    ip: addr,
+                    dot: ClusterDot {
+                        node_id: 9,
+                        incarnation: inc,
+                        counter: 1,
+                    },
+                    created_at_ms: 0,
+                    expires_at_ms: u64::MAX,
+                    tier: 2,
+                    attestation: None,
+                })
+                .is_applied()
+            {
                 added += 1;
             }
         }
@@ -3792,22 +3889,26 @@ mod gc_lsn_tests {
             tier: 2,
             attestation: None,
         };
-        assert!(mesh.merge_delta_reserved(&delta_c, &c));
+        assert!(mesh.merge_delta_reserved(&delta_c, &c).is_applied());
         c.commit();
         assert_eq!(mesh.occupied_capacity(), MAX_RECOVERY_ENTRIES);
         // B never admitted; if it had proceeded, merge would have failed now.
-        assert!(!mesh.merge_delta(&ClusterBlockDelta {
-            ip: k1.0,
-            dot: ClusterDot {
-                node_id: 9,
-                incarnation: inc,
-                counter: 1,
-            },
-            created_at_ms: 0,
-            expires_at_ms: u64::MAX,
-            tier: 2,
-            attestation: None,
-        }));
+        assert!(
+            !mesh
+                .merge_delta(&ClusterBlockDelta {
+                    ip: k1.0,
+                    dot: ClusterDot {
+                        node_id: 9,
+                        incarnation: inc,
+                        counter: 1,
+                    },
+                    created_at_ms: 0,
+                    expires_at_ms: u64::MAX,
+                    tier: 2,
+                    attestation: None,
+                })
+                .is_applied()
+        );
         assert_eq!(mesh.reserved_entries.load(Ordering::SeqCst), 0);
         assert_eq!(mesh.reserved_keys.len(), 0);
     }

@@ -2142,14 +2142,17 @@ async fn unblock_only_wal_failure_reopens_without_daemon_restart() {
         incarnation: Uuid::new_v4(),
         counter: 1,
     };
-    assert!(mesh.merge_delta(&ClusterBlockDelta {
-        ip: target,
-        dot: foreign_dot,
-        created_at_ms: 1,
-        expires_at_ms: u64::MAX,
-        tier: 2,
-        attestation: None,
-    }));
+    assert!(
+        mesh.merge_delta(&ClusterBlockDelta {
+            ip: target,
+            dot: foreign_dot,
+            created_at_ms: 1,
+            expires_at_ms: u64::MAX,
+            tier: 2,
+            attestation: None,
+        })
+        .is_applied()
+    );
     let delta = ClusterUnblockDelta {
         ip: target,
         dot: foreign_dot,
@@ -2517,18 +2520,21 @@ mod pending_projection_tests {
                 (n >> 8) as u8,
                 n as u8,
             ));
-            assert!(mesh.merge_delta(&ClusterBlockDelta {
-                ip,
-                dot: ClusterDot {
-                    node_id: 11,
-                    incarnation: uuid::Uuid::from_u128(0xC0FFEE),
-                    counter: 1,
-                },
-                created_at_ms: 0,
-                expires_at_ms: u64::MAX,
-                tier: 2,
-                attestation: None,
-            }));
+            assert!(
+                mesh.merge_delta(&ClusterBlockDelta {
+                    ip,
+                    dot: ClusterDot {
+                        node_id: 11,
+                        incarnation: uuid::Uuid::from_u128(0xC0FFEE),
+                        counter: 1,
+                    },
+                    created_at_ms: 0,
+                    expires_at_ms: u64::MAX,
+                    tier: 2,
+                    attestation: None,
+                })
+                .is_applied()
+            );
         }
         let mut s = svc(Box::new(RecordingApplier::new()))
             .with_wal(Arc::clone(&wal))

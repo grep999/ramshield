@@ -3028,6 +3028,8 @@ fn next_nonce() -> u64 {
 #[derive(Default)]
 struct ReplayCache {
     seen: HashMap<u32, VecDeque<(u64, u64)>>,
+    /// O(1) nonce membership per peer, kept in sync with `seen` eviction.
+    nonces: HashMap<u32, HashSet<u64>>,
 }
 
 /// F-10 Part A: admission outcome distinguishes a plain duplicate (normal
@@ -3056,16 +3058,22 @@ impl ReplayCache {
     /// evicted on insert, so the cache cannot grow without bound.
     fn insert(&mut self, node_id: u32, ts_ms: u64, nonce: u64, now: u64) -> ReplayAdmission {
         let entries = self.seen.entry(node_id).or_default();
+        let nonces = self.nonces.entry(node_id).or_default();
         let cutoff = now.saturating_sub(MAX_CLOCK_SKEW_MS);
-        while entries.front().is_some_and(|(ts, _)| *ts < cutoff) {
+        while let Some((ts, old_nonce)) = entries.front().copied() {
+            if ts >= cutoff {
+                break;
+            }
             entries.pop_front();
+            nonces.remove(&old_nonce);
         }
-        if entries.iter().any(|(_, n)| *n == nonce) {
+        if !nonces.insert(nonce) {
             return ReplayAdmission::Duplicate;
         }
         if entries.len() >= MAX_REPLAY_CACHE {
             // All remaining entries are inside the skew window; dropping one
             // would let its replay pass the timestamp check.
+            nonces.remove(&nonce);
             REPLAY_CACHE_FULL_REJECTIONS.fetch_add(1, Ordering::Relaxed);
             return ReplayAdmission::CacheFull;
         }
