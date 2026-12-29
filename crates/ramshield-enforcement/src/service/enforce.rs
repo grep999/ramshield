@@ -821,10 +821,10 @@ impl EnforcementService {
         let mut local_unblock_deltas: Vec<ramshield_mesh::aworset::ClusterUnblockDelta> =
             Vec::new();
         #[cfg(feature = "mesh")]
-        if cmd.source != "mesh" && self.mesh_blocklist.is_some() && cmd.cidr.is_none() {
-            let mesh = self.mesh_blocklist.clone().unwrap_or_else(|| {
-                unreachable!("mesh_blocklist is guaranteed is_some() in this branch")
-            });
+        if cmd.source != "mesh"
+            && cmd.cidr.is_none()
+            && let Some(mesh) = self.mesh_blocklist.clone()
+        {
             match cmd.action {
                 EnforceAction::Block => {
                     let (ttl_ms, tier) = if cmd.ttl_seconds > 0 {

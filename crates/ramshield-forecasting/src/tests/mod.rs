@@ -137,6 +137,46 @@ fn forecast_is_prior_and_non_mutating() {
 }
 
 #[test]
+fn tick_hw_scores_prior_forecast_before_update() {
+    // Kill the old ordering (`let f = hw.update(rps)`): on a cold-start tick
+    // update(100) returns 100, leaking the sample into its own baseline.
+    // Correct order scores forecast() first: cold-start prior is 0.0.
+    let store = Arc::new(Store::new(4));
+    let cfg = ramshield_config::Config::default();
+    let (tx, _rx) = mpsc::channel(8);
+    let metrics = Arc::new(Metrics::new());
+    let fc = Forecaster::new(store.clone(), cfg.into_handle(), tx, metrics.clone());
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    store
+        .traffic
+        .events_last_second
+        .store(100, Ordering::Relaxed);
+    store.traffic.last_flush_ns.store(now_ns, Ordering::Relaxed);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(fc.tick_hw());
+    let forecast = f64::from_bits(metrics.hw_forecast_bits.load(Ordering::Relaxed));
+    assert_eq!(
+        forecast, 0.0,
+        "first tick must score against cold-start prior, not the sample just consumed"
+    );
+    // Positive control: a second tick must score the now-updated prior (> 0),
+    // so an early-return or missing metric write cannot pass this test.
+    store.traffic.last_flush_ns.store(now_ns, Ordering::Relaxed);
+    rt.block_on(fc.tick_hw());
+    let second = f64::from_bits(metrics.hw_forecast_bits.load(Ordering::Relaxed));
+    assert!(
+        second > 0.0,
+        "second tick must score the updated prior, got {second}"
+    );
+}
+
+#[test]
 fn all_zero_window_skipped() {
     let store = Arc::new(Store::new(4));
     let cfg = ramshield_config::Config::default();
