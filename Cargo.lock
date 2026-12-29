@@ -1358,6 +1358,7 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "hmac",
+ "proptest",
  "ramshield-bgp-intel",
  "ramshield-metrics",
  "ramshield-types",
@@ -1379,6 +1380,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "memmap2",
+ "proptest",
  "ramshield-mesh",
 ]
 

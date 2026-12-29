@@ -16,3 +16,6 @@ toml = "1"
 ramshield-types = { path = "../ramshield-types" }
 ramshield-metrics = { path = "../ramshield-metrics" }
 ramshield-bgp-intel = { path = "../ramshield-bgp-intel" }
+
+[dev-dependencies]
+proptest = "1"
