@@ -87,8 +87,13 @@ impl Feed {
         }
         for e in &mut self.entries {
             e.domain = Self::canonical_domain(&e.domain)?;
-            if e.category.is_empty() || e.category.len() > 32
-                || !e.category.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
+            if e.category.is_empty()
+                || e.category.len() > 32
+                || !e
+                    .category
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+            {
                 return Err(FeedError::Category(e.category.clone()));
             }
             if e.expires_at != 0
