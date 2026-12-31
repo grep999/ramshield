@@ -1329,6 +1329,7 @@ dependencies = [
  "ramshield-config",
  "ramshield-detection",
  "ramshield-discovery",
+ "ramshield-domain-intel",
  "ramshield-enforcement",
  "ramshield-forecasting",
  "ramshield-mesh",
