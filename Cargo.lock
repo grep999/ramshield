@@ -1433,6 +1433,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ramshield-domain-intel"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "thiserror",
+]
+
+[[package]]
 name = "ramshield-enforcement"
 version = "0.1.0"
 dependencies = [
