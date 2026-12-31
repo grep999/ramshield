@@ -1329,6 +1329,7 @@ dependencies = [
  "ramshield-config",
  "ramshield-detection",
  "ramshield-discovery",
+ "ramshield-domain-intel",
  "ramshield-enforcement",
  "ramshield-forecasting",
  "ramshield-mesh",
@@ -1430,6 +1431,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "ramshield-domain-intel"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "thiserror",
 ]
 
 [[package]]

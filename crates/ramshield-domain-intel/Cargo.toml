@@ -1,0 +1,13 @@
+[package]
+name = "ramshield-domain-intel"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Signed, bounded domain-intelligence feeds for RamShield and edge DNS consumers."
+
+[dependencies]
+ed25519-dalek = "3.0.0"
+thiserror = "2"
+
+[lints]
+workspace = true
